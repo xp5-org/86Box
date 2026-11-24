@@ -275,6 +275,62 @@ static const device_t pcmcia_slots_device = {
     .config        = NULL
 };
 
+#ifdef USE_RMM
+#    include <86box/rmm_snap.h>
+
+extern void te100_rmm_snap(rmm_snap_t *s, void *priv);
+extern void apa1460_rmm_snap(rmm_snap_t *s, void *priv);
+
+/* Monitor snapshots: the cards are hot-pluggable and not in the device list, so this visits them.
+   A CompactFlash card is not covered: its image file is written outside the disk overlay. */
+const char *
+pcmcia_rmm_snap_blocked(void)
+{
+    if (!slots_running)
+        return NULL;
+    for (int s = 0; s < PCMCIA_SOCKETS; s++) {
+        if (want_pending[s] || want_again[s] || swap_wait[s] || (live_type[s] != pcmcia_card_type[s]))
+            return "a PC Card is being inserted or removed";
+        if (live_type[s] && pcmcia_card_is_cf(live_type[s]))
+            return "a CompactFlash PC Card's image is not covered";
+    }
+    return NULL;
+}
+
+rmm_snap_fn
+pcmcia_rmm_snap_fn(const device_t *dev)
+{
+    return (dev == &pcmcia_slots_device) ? pcmcia_slots_rmm_snap : NULL;
+}
+
+void
+pcmcia_slots_rmm_snap(rmm_snap_t *s, UNUSED(void *priv))
+{
+    int types[PCMCIA_SOCKETS];
+
+    for (int i = 0; i < PCMCIA_SOCKETS; i++)
+        types[i] = live_type[i];
+    RMM_SNAP_VAR(s, types);
+    for (int i = 0; i < PCMCIA_SOCKETS; i++) {
+        if (types[i] != live_type[i]) {
+            /* a different card than the one saved: its state is not in the file */
+            rmm_snap_fail(s);
+            return;
+        }
+        if (!live_type[i] || !live_priv[i])
+            continue;
+        if (cards[live_type[i]].dev == &te100pc16_device)
+            te100_rmm_snap(s, live_priv[i]);
+        else if (cards[live_type[i]].dev == &apa1460_device)
+            apa1460_rmm_snap(s, live_priv[i]);
+        else if (cards[live_type[i]].dev == &threec589d_device)
+            net_3c509b_rmm_snap(s, live_priv[i]);
+        else
+            rmm_snap_fail(s);
+    }
+}
+#endif
+
 void
 pcmcia_reset(void)
 {

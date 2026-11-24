@@ -896,3 +896,53 @@ const device_t emu8008_ct4655_device = {
     .force_redraw  = NULL,
     .config        = emu8008_config
 };
+
+#ifdef USE_RMM
+#    include <86box/rmm_snap.h>
+
+/* Monitor snapshots: the card, its MPU-401 and EMU8000 core with the sample RAM by value. The codec,
+   gameport and legacy SB16 are devices of their own. Host audio buffers and positions stay live. */
+void
+emu8008_rmm_snap(rmm_snap_t *s, void *priv)
+{
+    emu8008_t     *dev       = (emu8008_t *) priv;
+    ac97_codec_t  *codec     = dev->ac97_codec;
+    emu8k_t       *emu8k     = dev->emu8k;
+    mpu_t         *mpu       = dev->mpu;
+    sb_t          *sb_legacy = dev->sb_legacy;
+    void          *gameport  = dev->gameport;
+    void          *log       = dev->log;
+    int16_t        cap_input[EMU8008_CAP_INPUT_FRAMES][2];
+    uint32_t       cap_rd    = dev->cap_input_read;
+    uint32_t       cap_wr    = dev->cap_input_write;
+    uint32_t       cap_phase = dev->cap_input_phase;
+    uint8_t        cap_ready = dev->cap_input_ready;
+
+    memcpy(cap_input, dev->cap_input, sizeof(cap_input));
+    rmm_snap_raw(s, dev, sizeof(emu8008_t));
+    dev->ac97_codec = codec;
+    dev->emu8k      = emu8k;
+    dev->mpu        = mpu;
+    dev->sb_legacy  = sb_legacy;
+    dev->gameport   = gameport;
+    dev->log        = log;
+    memcpy(dev->cap_input, cap_input, sizeof(cap_input));
+    dev->cap_input_read  = cap_rd;
+    dev->cap_input_write = cap_wr;
+    dev->cap_input_phase = cap_phase;
+    dev->cap_input_ready = cap_ready;
+
+    if (dev->mpu)
+        rmm_snap_raw(s, dev->mpu, sizeof(mpu_t));
+    if (dev->emu8k) {
+        int     emu_pos = dev->emu8k->pos;
+        int32_t emu_buf[WTBUFLEN * 2];
+
+        memcpy(emu_buf, dev->emu8k->buffer, sizeof(emu_buf));
+        rmm_snap_raw(s, dev->emu8k, sizeof(emu8k_t));
+        dev->emu8k->pos = emu_pos;
+        memcpy(dev->emu8k->buffer, emu_buf, sizeof(emu_buf));
+        emu8k_rmm_snap_ram(s, dev->emu8k);
+    }
+}
+#endif

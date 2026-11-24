@@ -107,6 +107,9 @@ int rmm_port_cmdline     = 0;
 int rmm_pause_on_connect = 1;
 int rmm_sticky_pause     = 0;
 int rmm_sticky_cmdline   = 0;
+char rmm_listen_addr[64] = "127.0.0.1";
+char rmm_allow_addr[64]  = "";
+char rmm_allow_mask[64]  = "";
 volatile int rmm_hard_resets = 0;
 
 static rmm_socket_t   listen_socket = RMM_BAD_SOCKET;
@@ -5787,6 +5790,57 @@ rmm_client_session(void)
     rmm_session_end();
 }
 
+int
+rmm_parse_ipv4(const char *s, uint32_t *out)
+{
+    unsigned a, b, c, d;
+    char     tail;
+
+    if (s == NULL || sscanf(s, "%u.%u.%u.%u%c", &a, &b, &c, &d, &tail) != 4)
+        return 0;
+    if (a > 255 || b > 255 || c > 255 || d > 255)
+        return 0;
+    *out = (a << 24) | (b << 16) | (c << 8) | d;
+    return 1;
+}
+
+int
+rmm_parse_mask(const char *s, uint32_t *out)
+{
+    unsigned n;
+    char     tail;
+
+    if (s == NULL || *s == '\0')
+        return 0;
+    if (sscanf(s, "%u%c", &n, &tail) == 1) {
+        if (n > 32)
+            return 0;
+        *out = n ? (0xFFFFFFFFu << (32 - n)) : 0;
+        return 1;
+    }
+    return rmm_parse_ipv4(s, out);
+}
+
+/* Loopback clients are always let in; otherwise rmm_allow_addr/rmm_allow_mask
+   restrict who may connect. An empty allow address means any host. */
+static int
+rmm_client_allowed(uint32_t ip)
+{
+    uint32_t net, mask;
+
+    if ((ip >> 24) == 127)
+        return 1;
+    if (rmm_allow_addr[0] == '\0')
+        return 1;
+    if (!rmm_parse_ipv4(rmm_allow_addr, &net))
+        return 0; /* unparsable restriction: fail closed */
+    if (rmm_allow_mask[0] == '\0')
+        mask = 0xFFFFFFFFu;
+    else if (!rmm_parse_mask(rmm_allow_mask, &mask))
+        return 0;
+    return (ip & mask) == (net & mask);
+}
+
 static void
 rmm_server_thread(UNUSED(void *priv))
 {
@@ -5805,6 +5859,16 @@ rmm_server_thread(UNUSED(void *priv))
             if (!rmm_running || (listen_socket == RMM_BAD_SOCKET))
                 break;
             plat_delay_ms(50);
+            continue;
+        }
+
+        if (!rmm_client_allowed(ntohl(addr.sin_addr.s_addr))) {
+            pclog("RMM: refused client %u.%u.%u.%u (not in the allowed network)\n",
+                  (unsigned) (ntohl(addr.sin_addr.s_addr) >> 24) & 0xFF,
+                  (unsigned) (ntohl(addr.sin_addr.s_addr) >> 16) & 0xFF,
+                  (unsigned) (ntohl(addr.sin_addr.s_addr) >> 8) & 0xFF,
+                  (unsigned) ntohl(addr.sin_addr.s_addr) & 0xFF);
+            rmm_closesocket(sock);
             continue;
         }
 
@@ -5864,15 +5928,25 @@ rmm_init(void)
     setsockopt(listen_socket, SOL_SOCKET, SO_REUSEADDR, (const char *) &yes, sizeof(yes));
 #endif
 
+    uint32_t           listen_ip = INADDR_LOOPBACK;
+    const char        *listen_s  = "127.0.0.1";
+    if (rmm_listen_addr[0] != '\0') {
+        if (rmm_parse_ipv4(rmm_listen_addr, &listen_ip))
+            listen_s = rmm_listen_addr;
+        else {
+            pclog("RMM: bad listen address '%s', using 127.0.0.1\n", rmm_listen_addr);
+            listen_ip = INADDR_LOOPBACK;
+        }
+    }
     struct sockaddr_in bind_addr = {
         .sin_family = AF_INET,
-        .sin_addr   = { .s_addr = htonl(INADDR_LOOPBACK) },
+        .sin_addr   = { .s_addr = htonl(listen_ip) },
         .sin_port   = htons(port)
     };
     if (bind(listen_socket, (struct sockaddr *) &bind_addr, sizeof(bind_addr)) != 0) {
-        pclog("RMM: failed to bind 127.0.0.1:%d\n", port);
+        pclog("RMM: failed to bind %s:%d\n", listen_s, port);
         /* pclog is silent without a log file; launchers also see stderr */
-        fprintf(stderr, "RMM: failed to bind 127.0.0.1:%d\n", port);
+        fprintf(stderr, "RMM: failed to bind %s:%d\n", listen_s, port);
         rmm_closesocket(listen_socket);
         listen_socket = RMM_BAD_SOCKET;
         return;
@@ -5881,7 +5955,7 @@ rmm_init(void)
     rmm_pending_reset_apply_lock = thread_create_mutex();
     video_rmm_capture_init();
     rmm_running = 1;
-    pclog("RMM: listening on 127.0.0.1:%d (pause on connect: %s, sticky pause: %s)\n", port,
+    pclog("RMM: listening on %s:%d (pause on connect: %s, sticky pause: %s)\n", listen_s, port,
           (rmm_pause_on_connect && !rmm_port_cmdline) ? "yes" : "no", rmm_sticky_pause ? "yes" : "no");
     thread_create(rmm_server_thread, NULL);
 }

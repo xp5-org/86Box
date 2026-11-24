@@ -1215,3 +1215,14 @@ const device_t i386ex_dma_device = {
     .force_redraw  = NULL,
     .config        = NULL
 };
+
+#ifdef USE_RMM
+#    include <86box/rmm_snap.h>
+
+/* Monitor snapshots: the whole controller, timer included. */
+void
+i386ex_dma_rmm_snap(rmm_snap_t *s, void *priv)
+{
+    rmm_snap_raw(s, priv, sizeof(i386ex_dma_t));
+}
+#endif

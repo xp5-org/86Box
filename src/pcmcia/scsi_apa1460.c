@@ -251,3 +251,22 @@ const device_t apa1460_device = {
     .config        = NULL,
     .short_name    = "APA-1460"
 };
+
+#ifdef USE_RMM
+#    include <86box/rmm_snap.h>
+
+/* Monitor snapshots: the card and its AIC-6360. The card is hot-pluggable and not in the device
+   list, so pcmcia.c visits it. */
+void
+apa1460_rmm_snap(rmm_snap_t *s, void *priv)
+{
+    apa1460_t *dev    = (apa1460_t *) priv;
+    void      *aic    = dev->aic;
+    pccard_t   pccard = dev->pccard;
+
+    rmm_snap_raw(s, dev, sizeof(apa1460_t));
+    dev->aic    = aic;
+    dev->pccard = pccard;
+    aic6360_chip_rmm_snap(s, dev->aic);
+}
+#endif

@@ -2878,3 +2878,17 @@ v2_debug_source_live(v2_chip_t *c, int addr)
 {
     return c->sstate[addr & 0xff] == 2;
 }
+
+#ifdef USE_RMM
+#    include <86box/rmm_snap.h>
+
+/* Monitor snapshots: the whole chip, engines and mixing state. The host callbacks stay the live ones. */
+void
+v2_rmm_snap(rmm_snap_t *s, v2_chip_t *c)
+{
+    v2_host_t host = c->host;
+
+    rmm_snap_raw(s, c, sizeof(v2_chip_t));
+    c->host = host;
+}
+#endif

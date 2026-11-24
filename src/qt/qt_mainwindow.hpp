@@ -142,6 +142,7 @@ private slots:
     void on_actionMute_Unmute_triggered();
     void on_actionSound_gain_triggered();
     void on_actionPreferences_triggered();
+    void on_actionRemote_monitor_triggered();
     void on_actionRenderer_options_triggered();
     void on_actionFast_forward_triggered();
     void on_actionFast_forward_on_start_triggered();

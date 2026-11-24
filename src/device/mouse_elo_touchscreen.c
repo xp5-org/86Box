@@ -1552,3 +1552,21 @@ const device_t mouse_elo_device = {
     .force_redraw  = NULL,
     .config        = elo_config
 };
+
+#ifdef USE_RMM
+#    include <86box/rmm_snap.h>
+
+/* Monitor snapshots: the controller, its response FIFO and timers. The serial port is the live one. */
+void
+mouse_elo_rmm_snap(rmm_snap_t *s, void *priv)
+{
+    mouse_elo_t *dev    = (mouse_elo_t *) priv;
+    Fifo8        resp   = dev->resp;
+    ser_port_t  *serial = dev->serial;
+
+    rmm_snap_raw(s, dev, sizeof(mouse_elo_t));
+    dev->resp   = resp;
+    dev->serial = serial;
+    rmm_snap_fifo8(s, &dev->resp);
+}
+#endif

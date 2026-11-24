@@ -475,3 +475,28 @@ const device_t lpt_msound_device = {
     .force_redraw  = NULL,
     .config        = NULL
 };
+
+#ifdef USE_RMM
+#    include <86box/rmm_snap.h>
+
+/* Monitor snapshots: the board and its FIFO. The host audio buffer and its position stay live. */
+void
+snd_lpt_msound_rmm_snap(rmm_snap_t *s, void *priv)
+{
+    msound_t *dev = (msound_t *) priv;
+    Fifo8     fifo = dev->fifo;
+    void     *lpt  = dev->lpt;
+    void     *log  = dev->log;
+    uint16_t  pos  = dev->pos;
+    int16_t   buf[sizeof(dev->buffer) / sizeof(int16_t)];
+
+    memcpy(buf, dev->buffer, sizeof(buf));
+    rmm_snap_raw(s, dev, sizeof(msound_t));
+    dev->fifo = fifo;
+    dev->lpt  = lpt;
+    dev->log  = log;
+    dev->pos  = pos;
+    memcpy(dev->buffer, buf, sizeof(buf));
+    rmm_snap_fifo8(s, &dev->fifo);
+}
+#endif

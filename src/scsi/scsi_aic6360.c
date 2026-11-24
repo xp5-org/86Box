@@ -797,4 +797,17 @@ aic6360_rmm_snap(rmm_snap_t *s, void *priv)
 {
     rmm_snap_raw(s, priv, sizeof(aic6360_t));
 }
+
+/* A chip a hot-pluggable card owns: its interrupt wiring stays the live one. */
+void
+aic6360_chip_rmm_snap(rmm_snap_t *s, void *priv)
+{
+    aic6360_t *dev     = (aic6360_t *) priv;
+    void     (*irq_out)(void *priv, int level) = dev->irq_out;
+    void      *irq_priv = dev->irq_priv;
+
+    rmm_snap_raw(s, dev, sizeof(aic6360_t));
+    dev->irq_out  = irq_out;
+    dev->irq_priv = irq_priv;
+}
 #endif

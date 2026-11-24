@@ -1532,3 +1532,68 @@ const device_t vortex2_device = {
     .force_redraw  = NULL,
     .config        = vortex2_config
 };
+
+#ifdef USE_RMM
+#    include <86box/rmm_snap.h>
+
+/* Monitor snapshots: the card, its chip and its MPU-401. The codec and gameport are devices of their
+   own. The host's audio rings and the output buffer stay live. */
+void
+vortex2_rmm_snap(rmm_snap_t *s, void *priv)
+{
+    vortex2_t    *dev      = (vortex2_t *) priv;
+    v2_chip_t    *chip     = dev->chip;
+    ac97_codec_t *codec    = dev->codec;
+    mpu_t        *mpu      = dev->mpu;
+    void         *gameport = dev->gameport;
+    mem_mapping_t mmio     = dev->mmio;
+    uint32_t      cd_wr    = dev->cd_wr;
+    uint32_t      cd_rd    = dev->cd_rd;
+    uint32_t      in_wr    = dev->in_wr;
+    uint32_t      in_rd    = dev->in_rd;
+    int           pos      = dev->pos;
+    int16_t      *cd_ring  = (int16_t *) malloc(sizeof(dev->cd_ring));
+    int16_t      *in_ring  = (int16_t *) malloc(sizeof(dev->in_ring));
+    int32_t       buffer[SOUNDBUFLEN * 2];
+#ifdef ENABLE_VORTEX2_LOG
+    FILE         *logf     = dev->logf;
+    FILE         *tracef   = dev->tracef;
+    FILE         *dmaf     = dev->dmaf;
+#endif
+
+    if (!cd_ring || !in_ring) {
+        free(cd_ring);
+        free(in_ring);
+        rmm_snap_fail(s);
+        return;
+    }
+    memcpy(cd_ring, dev->cd_ring, sizeof(dev->cd_ring));
+    memcpy(in_ring, dev->in_ring, sizeof(dev->in_ring));
+    memcpy(buffer, dev->buffer, sizeof(buffer));
+    rmm_snap_raw(s, dev, sizeof(vortex2_t));
+    dev->chip     = chip;
+    dev->codec    = codec;
+    dev->mpu      = mpu;
+    dev->gameport = gameport;
+    dev->mmio     = mmio;
+    dev->cd_wr    = cd_wr;
+    dev->cd_rd    = cd_rd;
+    dev->in_wr    = in_wr;
+    dev->in_rd    = in_rd;
+    dev->pos      = pos;
+    memcpy(dev->cd_ring, cd_ring, sizeof(dev->cd_ring));
+    memcpy(dev->in_ring, in_ring, sizeof(dev->in_ring));
+    memcpy(dev->buffer, buffer, sizeof(buffer));
+#ifdef ENABLE_VORTEX2_LOG
+    dev->logf   = logf;
+    dev->tracef = tracef;
+    dev->dmaf   = dmaf;
+#endif
+    free(cd_ring);
+    free(in_ring);
+
+    v2_rmm_snap(s, dev->chip);
+    if (dev->mpu)
+        rmm_snap_raw(s, dev->mpu, sizeof(mpu_t));
+}
+#endif

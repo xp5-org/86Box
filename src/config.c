@@ -469,6 +469,9 @@ load_general(void)
     rmm_pause_on_connect = ini_section_get_int(cat, "rmm_pause_on_connect", 1);
     rmm_sticky_pause     = ini_section_get_int(cat, "rmm_sticky_pause", 0);
     rmm_disk_track       = ini_section_get_int(cat, "rmm_disk_track", 0);
+    strncpy(rmm_listen_addr, ini_section_get_string(cat, "rmm_listen_addr", "127.0.0.1"), sizeof(rmm_listen_addr) - 1);
+    strncpy(rmm_allow_addr, ini_section_get_string(cat, "rmm_allow_addr", ""), sizeof(rmm_allow_addr) - 1);
+    strncpy(rmm_allow_mask, ini_section_get_string(cat, "rmm_allow_mask", ""), sizeof(rmm_allow_mask) - 1);
 #endif
 }
 
@@ -3799,6 +3802,22 @@ save_general(void)
         ini_section_delete_var(cat, "rmm_disk_track");
     else
         ini_section_set_int(cat, "rmm_disk_track", rmm_disk_track);
+
+    if (!strcmp(rmm_listen_addr, "127.0.0.1") || rmm_listen_addr[0] == '\0')
+        ini_section_delete_var(cat, "rmm_listen_addr");
+    else
+        ini_section_set_string(cat, "rmm_listen_addr", rmm_listen_addr);
+
+    if (rmm_allow_addr[0] == '\0') {
+        ini_section_delete_var(cat, "rmm_allow_addr");
+        ini_section_delete_var(cat, "rmm_allow_mask");
+    } else {
+        ini_section_set_string(cat, "rmm_allow_addr", rmm_allow_addr);
+        if (rmm_allow_mask[0] == '\0')
+            ini_section_delete_var(cat, "rmm_allow_mask");
+        else
+            ini_section_set_string(cat, "rmm_allow_mask", rmm_allow_mask);
+    }
 #endif
 
     ini_delete_section_if_empty(config, cat);

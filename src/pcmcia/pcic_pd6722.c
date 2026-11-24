@@ -739,3 +739,30 @@ pcmcia_controller_add(void)
     if (pcic_inst == NULL)
         device_add(&pcic_pd6722_device);
 }
+
+#ifdef USE_RMM
+#    include <86box/rmm_snap.h>
+
+/* Monitor snapshots: the whole controller. Its memory windows are mem.c's to restore. The cards the
+   sockets hold are visited by pcmcia.c; the socket's card pointer follows the relocation. */
+void
+pcic_rmm_snap(rmm_snap_t *s, void *priv)
+{
+    pcic_t        *dev = (pcic_t *) priv;
+    mem_mapping_t  maps[PCIC_SOCKETS][PCIC_MEMWIN];
+
+    for (int i = 0; i < PCIC_SOCKETS; i++)
+        for (int w = 0; w < PCIC_MEMWIN; w++)
+            maps[i][w] = dev->sock[i].mem[w];
+    rmm_snap_raw(s, dev, sizeof(pcic_t));
+    for (int i = 0; i < PCIC_SOCKETS; i++)
+        for (int w = 0; w < PCIC_MEMWIN; w++)
+            dev->sock[i].mem[w] = maps[i][w];
+}
+
+rmm_snap_fn
+pcic_rmm_snap_fn(const device_t *dev)
+{
+    return (dev == &pcic_pd6722_device) ? pcic_rmm_snap : NULL;
+}
+#endif

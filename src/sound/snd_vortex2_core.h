@@ -79,4 +79,9 @@ extern uint32_t v2_debug_flags(v2_chip_t *c);
 extern const float *v2_debug_source(v2_chip_t *c, int addr);
 extern int          v2_debug_source_live(v2_chip_t *c, int addr);
 
+#ifdef USE_RMM
+struct rmm_snap_t;
+extern void v2_rmm_snap(struct rmm_snap_t *s, v2_chip_t *c);
+#endif
+
 #endif

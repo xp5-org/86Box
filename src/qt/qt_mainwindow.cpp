@@ -119,6 +119,7 @@ void qt_set_sequence_auto_mnemonic(bool b);
 #include "qt_settings.hpp"
 #include "qt_about.hpp"
 #include "qt_pccard_menu.hpp"
+#include "qt_rmmdialog.hpp"
 #include "qt_machinestatus.hpp"
 #include "qt_mediamenu.hpp"
 #include "qt_util.hpp"
@@ -229,6 +230,9 @@ MainWindow::MainWindow(QWidget *parent)
     main_window = this;
     ui->setupUi(this);
     updateMenuKeyboardState();
+#ifndef USE_RMM
+    ui->actionRemote_monitor->setVisible(false);
+#endif
     status->setSoundMenu(ui->menuSound);
     midiOutGroup = new QActionGroup(this);
     midiOutGroup->setExclusive(true);
@@ -2821,6 +2825,15 @@ MainWindow::updateStatusEmptyIcons()
 {
     if (status != nullptr)
         status->refreshEmptyIcons();
+}
+
+void
+MainWindow::on_actionRemote_monitor_triggered()
+{
+#ifdef USE_RMM
+    RmmDialog dlg(this);
+    dlg.exec();
+#endif
 }
 
 void

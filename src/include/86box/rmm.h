@@ -24,6 +24,13 @@ extern int rmm_sticky_cmdline;   /* --monitor-sticky-pause, never saved */
 extern int rmm_sticky_pause;     /* [General] rmm_sticky_pause */
 extern volatile int rmm_hard_resets; /* bumped at the end of pc_reset_hard_init() */
 extern int rmm_disk_track;      /* [General] rmm_disk_track */
+extern char rmm_listen_addr[64]; /* [General] rmm_listen_addr, IPv4 to bind, default 127.0.0.1 */
+extern char rmm_allow_addr[64];  /* [General] rmm_allow_addr, client network, "" = any host */
+extern char rmm_allow_mask[64];  /* [General] rmm_allow_mask, dotted mask or prefix length */
+/* Parse a dotted IPv4 address into host order; 1 on success. */
+extern int rmm_parse_ipv4(const char *s, uint32_t *out);
+/* Parse a mask given as dotted quad or prefix length 0-32 into host order; 1 on success. */
+extern int rmm_parse_mask(const char *s, uint32_t *out);
 
 extern void rmm_init(void);
 extern void rmm_close(void);

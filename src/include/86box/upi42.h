@@ -46,6 +46,10 @@ typedef struct {
 upi42_t *upi42_create(uint32_t type, uint8_t *rom);
 void     upi42_close(upi42_t *upi42);
 void     upi42_reset(upi42_t *upi42);
+#ifdef USE_RMM
+struct rmm_snap_t;
+extern void upi42_rmm_snap(struct rmm_snap_t *s, upi42_t *upi42);
+#endif
 void     upi42_attach(upi42_t *upi42, const upi42_hooks *hooks, void *priv);
 
 /* Executes one instruction and returns the number of machine cycles consumed

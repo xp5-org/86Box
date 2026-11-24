@@ -737,3 +737,23 @@ const device_t kbc_at_upi42_device = {
     .force_redraw  = NULL,
     .config        = NULL
 };
+
+#ifdef USE_RMM
+#    include <86box/rmm_snap.h>
+
+/* Monitor snapshots: the board's state, the 8042 core and the keyboard port. The ROM is read from a file. */
+void
+kbc_at_upi42_rmm_snap(rmm_snap_t *s, void *priv)
+{
+    kbc_upi42_t *dev = (kbc_upi42_t *) priv;
+    upi42_t     *mcu = dev->mcu;
+    uint8_t     *rom = dev->rom;
+
+    rmm_snap_raw(s, dev, sizeof(kbc_upi42_t));
+    dev->mcu = mcu;
+    dev->rom = rom;
+    upi42_rmm_snap(s, dev->mcu);
+    if (kbc_at_ports[DEV_KBD])
+        rmm_snap_raw(s, kbc_at_ports[DEV_KBD], sizeof(kbc_at_port_t));
+}
+#endif

@@ -28,6 +28,13 @@ typedef void (*rmm_snap_fn)(rmm_snap_t *s, void *priv);
 
 extern void rmm_snap_raw(rmm_snap_t *s, void *p, size_t n);
 extern int  rmm_snap_restoring(const rmm_snap_t *s);
+/* The state cannot be saved or restored: the snapshot fails. */
+extern void rmm_snap_fail(rmm_snap_t *s);
+struct Fifo8;
+extern void rmm_snap_fifo8(rmm_snap_t *s, struct Fifo8 *f);
+extern const char *pcmcia_rmm_snap_blocked(void);
+extern void        pcmcia_slots_rmm_snap(rmm_snap_t *s, void *priv);
+extern void        pcic_rmm_snap(rmm_snap_t *s, void *priv);
 /* The next rmm_snap_raw is of a local variable: fixed up at once. */
 extern void rmm_snap_local(rmm_snap_t *s, const void *tmpl);
 /* The next rmm_snap_raw is guest data: not scanned for pointers. */
@@ -194,6 +201,16 @@ extern void snd_opl_esfm_rmm_snap(rmm_snap_t *s, void *priv);
 extern void snd_lpt_adlipt_rmm_snap(rmm_snap_t *s, void *priv);
 extern void snd_lpt_cms_rmm_snap(rmm_snap_t *s, void *priv);
 extern void snd_lpt_tndlpt_rmm_snap(rmm_snap_t *s, void *priv);
+extern void snd_lpt_msound_rmm_snap(rmm_snap_t *s, void *priv);
+extern void i386ex_dma_rmm_snap(rmm_snap_t *s, void *priv);
+extern void kbc_at_upi42_rmm_snap(rmm_snap_t *s, void *priv);
+extern void mouse_elo_rmm_snap(rmm_snap_t *s, void *priv);
+extern void maynard_rmm_snap(rmm_snap_t *s, void *priv);
+extern void weitek_rmm_snap(rmm_snap_t *s, void *priv);
+extern void emu8008_rmm_snap(rmm_snap_t *s, void *priv);
+extern void acpa_rmm_snap(rmm_snap_t *s, void *priv);
+extern void sscape_rmm_snap(rmm_snap_t *s, void *priv);
+extern void vortex2_rmm_snap(rmm_snap_t *s, void *priv);
 extern void vid_cga_rmm_snap(rmm_snap_t *s, void *priv);
 extern void vid_cga_colorplus_rmm_snap(rmm_snap_t *s, void *priv);
 extern void vid_cga_compaq_rmm_snap(rmm_snap_t *s, void *priv);
@@ -463,6 +480,7 @@ extern void xtide_rmm_snap(rmm_snap_t *s, void *priv);
 extern void aha_rmm_snap(rmm_snap_t *s, void *priv);
 extern void buslogic_rmm_snap(rmm_snap_t *s, void *priv);
 extern void aic6360_rmm_snap(rmm_snap_t *s, void *priv);
+extern void aic6360_chip_rmm_snap(rmm_snap_t *s, void *priv);
 extern void ncr53c400_rmm_snap(rmm_snap_t *s, void *priv);
 extern void t128_rmm_snap(rmm_snap_t *s, void *priv);
 extern void ncr53c8xx_rmm_snap(rmm_snap_t *s, void *priv);

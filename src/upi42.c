@@ -1671,3 +1671,24 @@ upi42_read(uint16_t port, void *priv)
 }
 #endif /* UPI42_DEBUG_PORTS */
 #endif
+
+#ifdef USE_RMM
+#    include <86box/rmm_snap.h>
+
+/* Monitor snapshots: the core's registers and RAM. Its code table, ROM and hooks stay the live ones. */
+void
+upi42_rmm_snap(rmm_snap_t *s, upi42_t *upi42)
+{
+    uint8_t    *rom   = upi42->rom;
+    void       *hpriv = upi42->hpriv;
+    upi42_hooks hooks = upi42->hooks;
+    int       (*ops[256])(struct upi42 *upi42, uint32_t fetchdat);
+
+    memcpy(ops, upi42->ops, sizeof(ops));
+    rmm_snap_raw(s, upi42, sizeof(upi42_t));
+    memcpy(upi42->ops, ops, sizeof(ops));
+    upi42->rom   = rom;
+    upi42->hpriv = hpriv;
+    upi42->hooks = hooks;
+}
+#endif

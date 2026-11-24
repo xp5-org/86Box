@@ -35,6 +35,7 @@
 #include <86box/thread.h>
 #include "cpu.h"
 #include <86box/device.h>
+#include <86box/fifo8.h>
 #include <86box/timer.h>
 #include <86box/nmi.h>
 #include <86box/pit.h>
@@ -76,6 +77,23 @@
 #include <86box/machine.h>
 #include <86box/chipset.h>
 #include <86box/sio.h>
+
+extern const device_t threec589d_device;
+extern const device_t threec562_lan_device;
+extern const device_t kbc_at_upi42_device;
+extern const device_t mouse_elo_device;
+extern const device_t i386ex_dma_device;
+extern const device_t lpt_msound_device;
+extern const device_t maynard_wd33c93_device;
+extern const device_t weitek_3167_device;
+extern const device_t weitek_4167_device;
+extern const device_t acpa_mca_device;
+extern const device_t sscape_device;
+extern const device_t vortex2_device;
+extern const device_t emu8008_ct4600_device;
+extern const device_t emu8008_ct4650_device;
+extern const device_t emu8008_ct4655_device;
+extern const device_t sb_emu8008_legacy_device;
 
 /* Super I/O variants no header declares. */
 extern const device_t pc87307_15c_device;
@@ -449,6 +467,9 @@ static const struct {
 #define AIC7(d) { &d, aic7xxx_rmm_snap, 0 }
     AIC7(aic7880_pci_device), AIC7(aha274x_device), AIC7(aha2940_pci_device),
     AIC7(aha2940u_pci_device), AIC7(aha2944uw_pci_device),
+#ifdef USE_AIC7890
+    AIC7(aic7890_pci_device), AIC7(aha2940u2w_pci_device),
+#endif
     { &philips_cm153_device, cm153_rmm_snap, 0 },
     { &hitachi_cdrom_isa_device, hitachi_rmm_snap, 0 },
     { &hitachi_cdrom_mca_device, hitachi_rmm_snap, 0 },
@@ -1404,6 +1425,23 @@ static const struct {
     { &threec509b_device, net_3c509b_rmm_snap, 0 },
     { &threec529_mc_device, net_3c509b_rmm_snap, 0 },
     { &threec529_tp_device, net_3c509b_rmm_snap, 0 },
+    { &threec589d_device, net_3c509b_rmm_snap, 0 },
+    { &threec562_lan_device, net_3c509b_rmm_snap, 0 },
+    /* Devices added by the 2026-11-23 upstream merge. */
+    { &kbc_at_upi42_device, kbc_at_upi42_rmm_snap, 0 },
+    { &mouse_elo_device, mouse_elo_rmm_snap, 0 },
+    { &i386ex_dma_device, i386ex_dma_rmm_snap, 0 },
+    { &lpt_msound_device, snd_lpt_msound_rmm_snap, 0 },
+    { &maynard_wd33c93_device, maynard_rmm_snap, 0 },
+    { &weitek_3167_device, weitek_rmm_snap, 0 },
+    { &weitek_4167_device, weitek_rmm_snap, 0 },
+    { &acpa_mca_device, acpa_rmm_snap, 0 },
+    { &sscape_device, sscape_rmm_snap, 0 },
+    { &vortex2_device, vortex2_rmm_snap, 0 },
+    { &emu8008_ct4600_device, emu8008_rmm_snap, 0 },
+    { &emu8008_ct4650_device, emu8008_rmm_snap, 0 },
+    { &emu8008_ct4655_device, emu8008_rmm_snap, 0 },
+    { &sb_emu8008_legacy_device, sb16_rmm_snap, 0 },
     { &i82557_device, i8255x_rmm_snap, 0 },
     { &i82557b_onboard_device, i8255x_rmm_snap, 0 },
     { &i82558_device, i8255x_rmm_snap, 0 },
@@ -1730,8 +1768,8 @@ rmm_snap_scan_load_maps(void)
         /* The binary's .bss follows its last mapping; libraries are excluded. */
         if ((k < 5) && scan_nranges && exe[0] && !strcmp(scan_ranges[scan_nranges - 1].path, exe) &&
             (scan_ranges[scan_nranges - 1].hi == lo)) {
-            snprintf(scan_ranges[scan_nranges].path, sizeof(scan_ranges[0].path), "%s",
-                     scan_ranges[scan_nranges - 1].path);
+            memcpy(scan_ranges[scan_nranges].path, scan_ranges[scan_nranges - 1].path,
+                   sizeof(scan_ranges[0].path));
             scan_ranges[scan_nranges].off = scan_ranges[scan_nranges - 1].off + (lo - scan_ranges[scan_nranges - 1].lo);
         }
         scan_nranges++;
@@ -1836,6 +1874,28 @@ rmm_snap_restoring(const rmm_snap_t *s)
     return s->restore;
 }
 
+/* A Fifo8: its indexes and its bytes; the buffer stays the live one. */
+void
+rmm_snap_fifo8(rmm_snap_t *s, Fifo8 *f)
+{
+    uint8_t *data = f->data;
+    uint32_t cap  = f->capacity;
+
+    rmm_snap_raw(s, f, sizeof(Fifo8));
+    f->data     = data;
+    f->capacity = cap;
+    if (data && cap) {
+        rmm_snap_data(s);
+        rmm_snap_raw(s, data, cap);
+    }
+}
+
+void
+rmm_snap_fail(rmm_snap_t *s)
+{
+    s->failed = 1;
+}
+
 /* Modules whose device_t are private to their file answer for them. */
 extern rmm_snap_fn isartc_rmm_snap_fn(const device_t *dev);
 extern rmm_snap_fn isamem_rmm_snap_fn(const device_t *dev);
@@ -1850,11 +1910,13 @@ extern rmm_snap_fn epoch_rmm_snap_fn(const device_t *dev);
 extern rmm_snap_fn ics9xxx_rmm_snap_fn(const device_t *dev);
 extern rmm_snap_fn amstrad_rmm_snap_fn(const device_t *dev);
 extern rmm_snap_fn tandy_rmm_snap_fn(const device_t *dev);
+extern rmm_snap_fn pcmcia_rmm_snap_fn(const device_t *dev);
+extern rmm_snap_fn pcic_rmm_snap_fn(const device_t *dev);
 
 static rmm_snap_fn (*const rmm_snap_private[])(const device_t *dev) = {
     isartc_rmm_snap_fn, isamem_rmm_snap_fn, isarom_rmm_snap_fn, isapnp_rmm_snap_fn, spd_rmm_snap_fn,
     ide_rmm_snap_fn, eep_rmm_snap_fn, ibm5140_power_rmm_snap_fn, ibm5140_lcd_rmm_snap_fn, epoch_rmm_snap_fn, ics9xxx_rmm_snap_fn,
-    amstrad_rmm_snap_fn, tandy_rmm_snap_fn,
+    amstrad_rmm_snap_fn, tandy_rmm_snap_fn, pcmcia_rmm_snap_fn, pcic_rmm_snap_fn,
 };
 
 /* How to save a device: 1 and *fn / *size set, 0 if it has no visitor. */
@@ -1918,6 +1980,8 @@ rmm_snap_unsupported(char *why, size_t n)
             r = char_modem_rmm_snap_blocked();
         if (!r)
             r = cassette_rmm_snap_blocked();
+        if (!r)
+            r = pcmcia_rmm_snap_blocked();
         if (r) {
             snprintf(why, n, "cannot snapshot: %s", r);
             bad = 1;
@@ -3057,7 +3121,7 @@ rmm_snap_write_file(rmm_snapshot_t *snap, const char *path, char *err, size_t n)
     if (!snap->data.buf) {
         if (!(src = plat_fopen(snap->path, "rb")) || fseeko64(src, (int64_t) snap->data_off, SEEK_SET) ||
             !(chunk_buf = malloc(RMM_SNAP_CHUNK))) {
-            snprintf(err, n, "cannot read %s: %s", snap->path, strerror(errno));
+            snprintf(err, n, "cannot read %.180s: %s", snap->path, strerror(errno));
             if (src)
                 fclose(src);
             return -1;
@@ -3097,7 +3161,7 @@ rmm_snap_write_file(rmm_snapshot_t *snap, const char *path, char *err, size_t n)
             break;
         }
         if (src && (fread(chunk_buf, 1, chunk, src) != chunk)) {
-            snprintf(err, n, "%s is truncated", snap->path);
+            snprintf(err, n, "%.200s is truncated", snap->path);
             rc = -1;
             break;
         }

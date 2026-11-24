@@ -609,3 +609,34 @@ const device_t acpa_mca_device = {
     .force_redraw  = NULL,
     .config        = NULL
 };
+
+#ifdef USE_RMM
+#    include <86box/rmm_snap.h>
+
+/* Monitor snapshots: the card, its TMS320C25 and shared RAM. The host's audio buffers and their
+   positions stay live. */
+void
+acpa_rmm_snap(rmm_snap_t *s, void *priv)
+{
+    acpa_t   *dev = (acpa_t *) priv;
+    int16_t   out_l[ACPA_OUT_LEN];
+    int16_t   out_r[ACPA_OUT_LEN];
+    int16_t   in_ring[ACPA_IN_RING * 2];
+    int       out_wr = dev->out_wr;
+    uint32_t  in_wr  = dev->in_wr;
+    uint32_t  in_rd  = dev->in_rd;
+    double    in_phase = dev->in_phase;
+
+    memcpy(out_l, dev->out_l, sizeof(out_l));
+    memcpy(out_r, dev->out_r, sizeof(out_r));
+    memcpy(in_ring, dev->in_ring, sizeof(in_ring));
+    rmm_snap_raw(s, dev, sizeof(acpa_t));
+    memcpy(dev->out_l, out_l, sizeof(out_l));
+    memcpy(dev->out_r, out_r, sizeof(out_r));
+    memcpy(dev->in_ring, in_ring, sizeof(in_ring));
+    dev->out_wr   = out_wr;
+    dev->in_wr    = in_wr;
+    dev->in_rd    = in_rd;
+    dev->in_phase = in_phase;
+}
+#endif

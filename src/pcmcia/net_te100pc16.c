@@ -603,3 +603,34 @@ const device_t te100pc16_device = {
     .force_redraw  = NULL,
     .config        = te100_config
 };
+
+#ifdef USE_RMM
+#    include <86box/rmm_snap.h>
+
+/* Monitor snapshots: the card and its 8390 with the packet memory. The card is hot-pluggable and
+   not in the device list, so pcmcia.c visits it. Live pointers and handlers stay as they are. */
+void
+te100_rmm_snap(rmm_snap_t *s, void *priv)
+{
+    te100_t       *dev       = (te100_t *) priv;
+    dp8390_t      *dp        = dev->dp8390;
+    pccard_t       pccard    = dev->pccard;
+    uint8_t       *mem       = dp->mem;
+    void          *dp_priv   = dp->priv;
+    netcard_t     *dp_card   = dp->card;
+    void         (*dp_irq)(void *priv, int set) = dp->interrupt;
+
+    rmm_snap_raw(s, dev, sizeof(te100_t));
+    dev->dp8390 = dp;
+    dev->pccard = pccard;
+    rmm_snap_raw(s, dp, sizeof(dp8390_t));
+    dp->mem       = mem;
+    dp->priv      = dp_priv;
+    dp->card      = dp_card;
+    dp->interrupt = dp_irq;
+    if (dp->mem && dp->mem_size) {
+        rmm_snap_data(s);
+        rmm_snap_raw(s, dp->mem, dp->mem_size);
+    }
+}
+#endif

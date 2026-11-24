@@ -2025,3 +2025,38 @@ const device_t sscape_device = {
     .force_redraw  = NULL,
     .config        = sscape_config
 };
+
+#ifdef USE_RMM
+#    include <86box/rmm_snap.h>
+
+/* Monitor snapshots: the card with its AD1848, the OBP's 68000 context and the shared DRAM by value.
+   The sample ROM is constant. The memory and gameport pointers stay the live ones. */
+void
+sscape_rmm_snap(rmm_snap_t *s, void *priv)
+{
+    sscape_t *dev      = (sscape_t *) priv;
+    uint16_t *dram     = dev->dram;
+    uint8_t  *rom      = dev->rom;
+    void     *gameport = dev->gameport;
+    uint8_t  *ctx      = (uint8_t *) malloc(m68k_context_size());
+
+    if (ctx == NULL) {
+        rmm_snap_fail(s);
+        return;
+    }
+    ad1848_rmm_snap_embedded(s, &dev->ad1848, dev, sizeof(sscape_t));
+    dev->dram     = dram;
+    dev->rom      = rom;
+    dev->gameport = gameport;
+
+    if (!rmm_snap_restoring(s))
+        m68k_get_context(ctx);
+    rmm_snap_raw(s, ctx, m68k_context_size());
+    if (rmm_snap_restoring(s))
+        m68k_set_context(ctx);
+    free(ctx);
+
+    rmm_snap_data(s);
+    rmm_snap_raw(s, dev->dram, DRAM_WORDS * sizeof(uint16_t));
+}
+#endif

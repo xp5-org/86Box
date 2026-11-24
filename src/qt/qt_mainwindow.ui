@@ -147,6 +147,7 @@
     <addaction name="menuSound"/>
     <addaction name="separator"/>
     <addaction name="actionPreferences"/>
+    <addaction name="actionRemote_monitor"/>
     <addaction name="separator"/>
     <addaction name="actionBegin_trace"/>
     <addaction name="actionEnd_trace"/>
@@ -828,6 +829,11 @@
    </property>
    <property name="menuRole">
     <enum>QAction::PreferencesRole</enum>
+   </property>
+  </action>
+  <action name="actionRemote_monitor">
+   <property name="text">
+    <string>&amp;Remote monitor…</string>
    </property>
   </action>
   <action name="actionHide_tool_bar">

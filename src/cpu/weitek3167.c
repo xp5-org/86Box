@@ -805,3 +805,18 @@ const device_t weitek_4167_device = {
     .close         = weitek_close,
     .reset         = weitek_reset
 };
+
+#ifdef USE_RMM
+#    include <86box/rmm_snap.h>
+
+/* Monitor snapshots: the registers and condition state. The memory window is mem.c's to restore. */
+void
+weitek_rmm_snap(rmm_snap_t *s, void *priv)
+{
+    weitek_t      *dev = (weitek_t *) priv;
+    mem_mapping_t  mapping = dev->mapping;
+
+    rmm_snap_raw(s, dev, sizeof(weitek_t));
+    dev->mapping = mapping;
+}
+#endif

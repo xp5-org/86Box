@@ -406,3 +406,14 @@ const device_t maynard_wd33c93_device = {
     .force_redraw  = NULL,
     .config        = maynard_config,
 };
+
+#ifdef USE_RMM
+#    include <86box/rmm_snap.h>
+
+/* Monitor snapshots: the board and its WD33C93, bus engine and DMA word included. */
+void
+maynard_rmm_snap(rmm_snap_t *s, void *priv)
+{
+    rmm_snap_raw(s, priv, sizeof(maynard_t));
+}
+#endif

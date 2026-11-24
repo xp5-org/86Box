@@ -3108,11 +3108,22 @@ const device_t threec529_tp_device = {
 void
 net_3c509b_rmm_snap(rmm_snap_t *s, void *priv)
 {
-    el3_t   *dev  = (el3_t *) priv;
-    uint8_t *prom = dev->prom;
+    el3_t        *dev      = (el3_t *) priv;
+    uint8_t      *prom     = dev->prom;
+    netcard_t    *card     = dev->card;
+    void         *pnp_card = dev->pnp_card;
+    pccard_mfc_t *pc_mfc   = dev->pc_mfc;
+    pccard_t      pc       = dev->pc;
+    pccard_func_t pc_fn    = dev->pc_fn;
 
     rmm_snap_raw(s, dev, sizeof(el3_t));
-    dev->prom = prom;
+    /* A PC Card is hot-pluggable: its own addresses and handlers stay the live ones. */
+    dev->prom     = prom;
+    dev->card     = card;
+    dev->pnp_card = pnp_card;
+    dev->pc_mfc   = pc_mfc;
+    dev->pc       = pc;
+    dev->pc_fn    = pc_fn;
 }
 #endif
 
