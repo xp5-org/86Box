@@ -70,6 +70,12 @@ uint32_t  mem_size = 8192; /* KB; GART tables and rings live in ram[] */
 uint8_t  *ram;
 monitor_t monitors[MONITORS_NUM];
 int       monitor_index_global = 0;
+/* The emulator's CPU-thread mark, set on that thread when it starts. No
+   harness thread is the emulator's CPU thread, so it stays 0 on all of
+   them: device code that keys work to it, such as the write-back
+   hand-off answered from the vertical blank callbacks, leaves that work
+   to the harness's own register reads and engine waits. */
+__thread int is_cpu_thread = 0;
 uint32_t *video_15to32;
 uint32_t *video_16to32;
 
@@ -719,10 +725,19 @@ rom_present(const char *fn)
 /* ---- DDC / I2C: the real bus (src/device/i2c.c, i2c_gpio.c,
    src/mem/i2c_eeprom.c, src/video/vid_ddc.c) is linked, so the GPIO_MONID
    pad drive reaches an EDID EEPROM at 0x50 exactly as in the emulator.
-   Only vid_ddc.c's custom-EDID plumbing is stubbed: the built-in default
-   EDID is always used. ---- */
+   Only the custom EDID file reader is stubbed. With monitor_edid left at
+   0, as every unit but the EDID one leaves it, vid_ddc.c never calls the
+   reader and no file is opened. The EDID unit sets monitor_edid and a
+   path, and points harness_edid_file at the bytes the reader returns;
+   with harness_edid_file NULL the reader fails, as for a missing file,
+   and vid_ddc.c raises its error box, counted in harness_msgbox_count.
+   ---- */
 int  monitor_edid            = 0;
 char monitor_edid_path[1024] = { 0 };
+
+const uint8_t *harness_edid_file     = NULL;
+size_t         harness_edid_file_len = 0;
+int            harness_msgbox_count  = 0;
 
 char *
 plat_get_string(int id)
@@ -734,14 +749,18 @@ plat_get_string(int id)
 size_t
 ddc_load_edid(char *path, uint8_t *buf, size_t size)
 {
-    (void) path; (void) buf; (void) size;
-    return 0;
+    (void) path;
+    if (!harness_edid_file)
+        return 0;
+    memcpy(buf, harness_edid_file, (harness_edid_file_len < size) ? harness_edid_file_len : size);
+    return harness_edid_file_len;
 }
 
 int
 ui_msgbox_header(int flags, char *header, char *message)
 {
     (void) flags; (void) header; (void) message;
+    harness_msgbox_count++;
     return 0;
 }
 
@@ -749,7 +768,11 @@ ui_msgbox_header(int flags, char *header, char *message)
 void
 video_inform_monitor(int type, const video_timings_t *ptr, int monitor_index)
 {
-    (void) type; (void) ptr; (void) monitor_index;
+    /* Records the board's timing table as the core does, so a row can
+       derive the per-access cycle counts from it. The counts stay zero
+       until a row sets them. */
+    monitors[monitor_index].mon_vid_type    = type;
+    monitors[monitor_index].mon_vid_timings = ptr;
 }
 
 /* ---- SVGA core shell. Allocates what the device owns and wires the

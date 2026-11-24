@@ -47,6 +47,7 @@
 #include <86box/cdrom.h>
 #include <86box/cdrom_image.h>
 #include <86box/cdrom_image_viso.h>
+#include <86box/media_archive.h>
 
 #include <sndfile.h>
 
@@ -145,7 +146,7 @@ typedef struct blindwrite_block_t {
     track_file_t *file;
 } blindwrite_block_t;
 
-typedef struct cd_image_t {
+typedef struct cd_image_writable_t {
     cdrom_t      *dev;
     void         *log;
     int           is_dvd;
@@ -158,6 +159,7 @@ typedef struct cd_image_t {
     uint32_t      bad_sectors_num;
     track_t      *tracks;
     uint32_t     *bad_sectors;
+    mds_dpm_t     dpm;
     dstruct_t     dstruct;
 
     sbi_replacement_ent* sector_subs;
@@ -298,7 +300,8 @@ typedef struct
 typedef struct
 {
     uint32_t type;
-    uint32_t pad[2];
+    uint32_t start;
+    uint32_t resolution;
     uint32_t entries;
 } mds_dpm_block_t;
 #pragma pack(pop)
@@ -567,6 +570,14 @@ index_file_init(const uint8_t id, const char *filename, int *error, int *is_viso
     track_file_t *tf = NULL;
 
     *is_viso = 0;
+
+#ifndef IS_TEST
+    if (media_archive_is_archive(filename)) {
+        tf = viso_init(id, filename, error);
+        *is_viso = !*error;
+        return tf;
+    }
+#endif
 
     /* Current we only support .BIN files, either combined or one per
        track. In the future, more is planned. */
@@ -1742,7 +1753,7 @@ image_load_nrg_fp(cd_image_t *img, FILE* file, const char* nrgfile)
             // Parse SINF chunks first to identify the sessions.
             // Also parse CUEX chunks to identify useful information.
             chunk_pos = ftello64(file);
-            *(uint32_t*)idbuffer = read_uint32_nrg(file); 
+            *(uint32_t*)idbuffer = read_uint32_nrg(file);
             uint32_t chunk_size = read_uint32_nrg(file);
             if (memcmp(idbuffer, "XOAD", 4) == 0) {
                 uint64_t lead_out_length = 0;
@@ -2230,20 +2241,56 @@ typedef struct toc_track_t {
 
 static int image_load_cue_fp(cd_image_t *img, const char *cuefile, FILE *fp);
 
+/* Convert a cdrdao length or position to frames.  MM:SS:FF is already in
+   frames; a bare number counts units of unit_size bytes (4-byte samples for
+   audio positions, single bytes for DATAFILE lengths). */
 static uint64_t
-image_toc_get_frame(char **line, const uint32_t sector_size)
+image_toc_get_frame(char **line, const uint32_t unit_size, const uint32_t sector_size)
 {
     char value[64] = { 0 };
     unsigned int m, s, f;
-    uint64_t bytes;
+    uint64_t count;
 
     if (!image_cue_get_buffer(value, line, 0))
         return 0;
     if (sscanf(value, "%u:%u:%u", &m, &s, &f) == 3)
         return ((uint64_t) m * 60 + s) * 75 + f;
-    if (sscanf(value, "%" SCNu64, &bytes) == 1)
-        return sector_size ? bytes / sector_size : 0;
+    if (sscanf(value, "%" SCNu64, &count) == 1)
+        return sector_size ? (count * unit_size) / sector_size : 0;
     return 0;
+}
+
+/* Parse the arguments after the file name of a TOC file directive:
+       DATAFILE "file" [#byte-offset] [length]
+       FILE|AUDIOFILE "file" [#byte-offset] start [length]
+   and return the position of the track's first sector in the file. The
+   length is not needed, the CUE loader ends each track at the next index in
+   the same file or at the end of the file. */
+static int
+image_toc_get_file_start(char **line, const int is_data, const uint32_t sector_size,
+                         uint64_t *start)
+{
+    char     value[64] = { 0 };
+    char    *next      = *line;
+    uint64_t offset    = 0;
+    uint64_t bytes;
+    char     extra;
+
+    *start = 0;
+    if (image_cue_get_buffer(value, &next, 0) && (value[0] == '#')) {
+        /* The CUE model addresses files in whole sectors, a byte offset
+           that splits a sector cannot be represented. */
+        if ((sscanf(value + 1, "%" SCNu64 "%c", &bytes, &extra) != 1) ||
+            (sector_size == 0) || (bytes % sector_size))
+            return 0;
+        offset = bytes / sector_size;
+        *line  = next;
+    }
+    /* A DATAFILE's only positional argument is its length. */
+    if (!is_data)
+        *start = image_toc_get_frame(line, 4, 2352);
+    *start += offset;
+    return 1;
 }
 
 /* Read the cdrdao TOC format and feed its normalized layout to the CUE
@@ -2270,6 +2317,9 @@ image_load_toc(cd_image_t *img, const char *tocfile)
         char *type;
         if (comment != NULL)
             *comment = '\0';
+        /* The tokenizer only splits on blanks, keep line ends out of the
+           last argument. */
+        buf[strcspn(buf, "\r\n")] = '\0';
         if (!image_cue_get_keyword(&command, &line)) {
             success = 0;
             break;
@@ -2308,14 +2358,18 @@ image_load_toc(cd_image_t *img, const char *tocfile)
                 strcpy(track->file_type, "WAVE");
             uint32_t sector_size = !strcmp(track->cue_type, "AUDIO") ? 2352 :
                                    (strrchr(track->cue_type, '/') ? atoi(strrchr(track->cue_type, '/') + 1) : 2352);
-            track->offset = image_toc_get_frame(&line, sector_size);
+            if (!image_toc_get_file_start(&line, !strcmp(command, "DATAFILE"), sector_size,
+                                          &track->offset)) {
+                success = 0;
+                break;
+            }
         } else if (!strcmp(command, "START")) {
             if (track != NULL)
-                track->start = image_toc_get_frame(&line, 2352);
+                track->start = image_toc_get_frame(&line, 4, 2352);
         } else if (!strcmp(command, "PREGAP") || !strcmp(command, "SILENCE") ||
                    !strcmp(command, "ZERO")) {
             if (track != NULL)
-                track->pregap += image_toc_get_frame(&line, 2352);
+                track->pregap += image_toc_get_frame(&line, 4, 2352);
         } else if (!strcmp(command, "COPY")) {
             if (track != NULL)
                 track->flags |= 1;
@@ -3570,6 +3624,102 @@ mds_decrypt_track_data(cd_image_t *img, const char *mdsfile, FILE **fp)
     return isDVD + 1;
 }
 
+/*
+   DPM blocks are a u32 count and a u32 offset per block; each block is an
+   mds_dpm_block_t header and entries u32 values. Type 1 is the angle table,
+   type 2 the bad sector list; the first block of each type is used.
+ */
+int
+mds_load_dpm_blocks(FILE *fp, const uint32_t offs, mds_dpm_t *dpm,
+                    uint32_t **bad_sectors, uint32_t *bad_sectors_num)
+{
+    mds_dpm_block_t block      = { 0 };
+    uint32_t        blocks_num = 0x00000000;
+    uint32_t        block_offs = 0x00000000;
+    size_t          read_size;
+
+    fseek(fp, offs, SEEK_SET);
+    if (fread(&blocks_num, 1, sizeof(uint32_t), fp) != sizeof(uint32_t))
+        return 0;
+
+    for (uint32_t b = 0; b < blocks_num; b++) {
+        /* A damaged block after the bad sector list does not fail the image. */
+        fseek(fp, offs + 4 + (b * 4), SEEK_SET);
+        if (fread(&block_offs, 1, sizeof(uint32_t), fp) != sizeof(uint32_t))
+            return (*bad_sectors != NULL);
+
+        fseek(fp, block_offs, SEEK_SET);
+        if (fread(&block, 1, sizeof(mds_dpm_block_t), fp) != sizeof(mds_dpm_block_t))
+            return (*bad_sectors != NULL);
+
+        read_size = (size_t) block.entries * sizeof(uint32_t);
+
+        if ((block.type == 0x00000001) && (dpm->data == NULL) && (block.resolution != 0) && (block.entries != 0)) {
+            dpm->data = (uint32_t *) malloc(read_size);
+            /* The table only affects timing, the image stays usable without it. */
+            if ((dpm->data == NULL) || (fread(dpm->data, 1, read_size, fp) != read_size))
+                mds_dpm_free(dpm);
+            else {
+                dpm->start      = block.start;
+                dpm->resolution = block.resolution;
+                dpm->count      = block.entries;
+            }
+        } else if ((block.type == 0x00000002) && (*bad_sectors == NULL)) {
+            *bad_sectors_num = block.entries;
+            *bad_sectors     = (uint32_t *) calloc(*bad_sectors_num, sizeof(uint32_t));
+            if ((read_size != 0) &&
+                ((*bad_sectors == NULL) || (fread(*bad_sectors, 1, read_size, fp) != read_size)))
+                return 0;
+        }
+    }
+
+    return 1;
+}
+
+/* Angle in turns from the table start and density in turns per sector. */
+int
+mds_dpm_get(const mds_dpm_t *dpm, const uint32_t sector, double *angle, double *density)
+{
+    const int64_t rel = (int64_t) sector - (int64_t) dpm->start;
+    uint32_t      lo;
+    uint32_t      diff;
+    int64_t       i;
+
+    if ((dpm->data == NULL) || (rel < 0) ||
+        (rel >= (((int64_t) dpm->count + 1) * dpm->resolution)))
+        return 0;
+
+    i = rel / dpm->resolution;
+
+    if (i >= dpm->count) {
+        /* Past the last value, the last interval continues. */
+        i    = dpm->count;
+        lo   = dpm->data[dpm->count - 1];
+        diff = (dpm->count > 1) ? (lo - dpm->data[dpm->count - 2]) : lo;
+    } else {
+        lo   = (i == 0) ? 0 : dpm->data[i - 1];
+        diff = dpm->data[i] - lo;
+    }
+
+    const double d = ((double) diff) / 256.0 / (double) dpm->resolution;
+
+    if (density != NULL)
+        *density = d;
+    if (angle != NULL)
+        *angle = (((double) lo) / 256.0) + (((double) (rel - (i * dpm->resolution))) * d);
+
+    return 1;
+}
+
+void
+mds_dpm_free(mds_dpm_t *dpm)
+{
+    if (dpm->data != NULL)
+        free(dpm->data);
+
+    memset(dpm, 0x00, sizeof(mds_dpm_t));
+}
+
 static int
 image_load_mds(cd_image_t *img, const char *mdsfile)
 {
@@ -3590,9 +3740,6 @@ image_load_mds(cd_image_t *img, const char *mdsfile)
     mds_trk_ex_block_t    mds_trk_ex_block    = { 0 };
     mds_footer_t          mds_footer          = { 0 };
     mds_v2_footer_t       mds_v2_footer       = { 0 };
-    mds_dpm_block_t       mds_dpm_block       = { 0 };
-    uint32_t              mds_dpm_blocks_num  = 0x00000000;
-    uint32_t              mds_dpm_block_offs  = 0x00000000;
 
     img->tracks     = NULL;
     img->tracks_num = 0;
@@ -3730,48 +3877,13 @@ image_load_mds(cd_image_t *img, const char *mdsfile)
         }
     }
 
-    if (mds_hdr.dpm_blocks_offs != 0x00) {
-        fseek(fp, mds_hdr.dpm_blocks_offs, SEEK_SET);
-        if (LOG_VAR(dbnret) fread(&mds_dpm_blocks_num, 1, sizeof(uint32_t), fp) != sizeof(uint32_t)) {
-            image_log(img->log, "dbnret = %i (expected: %i)\n", (int) dbnret, (int) sizeof(uint32_t));
-            if (fp != NULL)
-                fclose(fp);
-            return 0;
-        }
-
-        if (mds_dpm_blocks_num > 0)  for (int b = 0; b < mds_dpm_blocks_num; b++) {
-            fseek(fp, mds_hdr.dpm_blocks_offs + 4 + (b * 4), SEEK_SET);
-            if (LOG_VAR(dboret) fread(&mds_dpm_block_offs, 1, sizeof(uint32_t), fp) != sizeof(uint32_t)) {
-                image_log(img->log, "dboret = %i (expected: %i)\n", (int) dboret, (int) sizeof(uint32_t));
-                if (fp != NULL)
-                    fclose(fp);
-                return 0;
-            }
-
-            fseek(fp, mds_dpm_block_offs, SEEK_SET);
-            if (LOG_VAR(dbret) fread(&mds_dpm_block, 1, sizeof(mds_dpm_block_t), fp) != sizeof(mds_dpm_block_t)) {
-                image_log(img->log, "dbret = %i (expected: %i)\n", (int) dbret, (int) sizeof(mds_dpm_block_t));
-                if (fp != NULL)
-                    fclose(fp);
-                return 0;
-            }
-
-            /* We currently only support the bad sectors block and not (yet) actual DPM. */
-            if (mds_dpm_block.type == 0x00000002) {
-                /* Bad sectors. */
-                img->bad_sectors_num = mds_dpm_block.entries;
-                img->bad_sectors     = (uint32_t *) calloc(img->bad_sectors_num, sizeof(uint32_t));
-                fseek(fp, mds_dpm_block_offs + sizeof(mds_dpm_block_t), SEEK_SET);
-                int read_size = img->bad_sectors_num * sizeof(uint32_t);
-                if (LOG_VAR(dbtret) fread(img->bad_sectors, 1, read_size, fp) != read_size) {
-                    image_log(img->log, "dbtret = %i (expected: %i)\n", (int) dbtret, (int) read_size);
-                    if (fp != NULL)
-                        fclose(fp);
-                    return 0;
-                }
-                break;
-            }
-        }
+    if ((mds_hdr.dpm_blocks_offs != 0x00) &&
+        !mds_load_dpm_blocks(fp, mds_hdr.dpm_blocks_offs, &img->dpm,
+                             &img->bad_sectors, &img->bad_sectors_num)) {
+        image_log(img->log, "Unable to read the DPM blocks\n");
+        if (fp != NULL)
+            fclose(fp);
+        return 0;
     }
 
     for (int s = 0; s < mds_hdr.sess_num; s++) {
@@ -4285,17 +4397,13 @@ image_read_sector(const void *local, uint8_t *buffer,
                     /* Construct Q. */
                     q[0] = (trk->attr >> 4) | ((trk->attr & 0xf) << 4);
                     q[1] = bin2bcd(trk->point);
-                    q[2] = index;
-                    if (index == 0) {
-                        /*
-                           Pre-gap sector relative frame addresses count from
-                           00:01:74 downwards.
-                         */
-                        const uint64_t pregap = img->blindwrite_blocks ? idx->length : 150;
-                        FRAMES_TO_MSF((int32_t) (pregap - 1 - (lba + 150 - idx->start)), &m, &s, &f);
-                    } else {
-                        FRAMES_TO_MSF((int32_t) (lba + 150 - idx->start), &m, &s, &f);
-                    }
+                    q[2] = bin2bcd(index);
+                    const uint64_t track_start = trk->idx[1].start;
+                    const uint64_t frame = (uint32_t) (lba + 150);
+                    /* Track-relative time counts down through index 00 and up from index 01. */
+                    const int32_t relative = (index == 0) ? (track_start - frame - 1) :
+                                                           (frame - track_start);
+                    FRAMES_TO_MSF(relative, &m, &s, &f);
                     q[3] = bin2bcd(m & 0xff);
                     q[4] = bin2bcd(s & 0xff);
                     q[5] = bin2bcd(f & 0xff);
@@ -4456,6 +4564,17 @@ image_has_audio(const void *local)
     return img->has_audio;
 }
 
+static int
+image_get_dpm(const void *local, const uint32_t sector, double *angle, double *density)
+{
+    const cd_image_t *img = (const cd_image_t *) local;
+
+    if (img->dpm.data == NULL)
+        return -1;
+
+    return mds_dpm_get(&img->dpm, sector, angle, density);
+}
+
 static void
 image_close(void *local)
 {
@@ -4482,6 +4601,8 @@ image_close(void *local)
 
         if (img->bad_sectors != NULL)
             free(img->bad_sectors);
+
+        mds_dpm_free(&img->dpm);
 
         free(img);
 
@@ -4523,7 +4644,15 @@ static const cdrom_ops_t image_ops = {
     NULL,
     image_close,
     NULL,
-    image_get_mcn
+    image_get_mcn,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    image_get_dpm
 };
 
 /* Public functions. */

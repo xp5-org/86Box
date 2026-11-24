@@ -1,6 +1,6 @@
 msgid ""
 msgstr ""
-"PO-Revision-Date: 2026-11-12 21:11+0000\n"
+"PO-Revision-Date: 2026-11-23 14:41+0000\n"
 "Last-Translator: Nelson Kerber Hennemann Filho <nelsonhf@outlook.com>\n"
 "Language-Team: Portuguese (Brazil) <https://weblate.86box.net/projects/86box/"
 "86box/pt_BR/>\n"
@@ -49,10 +49,13 @@ msgstr "&Exibir"
 msgid "&Hide status bar"
 msgstr "Ocultar barra de &status"
 
+msgid "Show US&B activity"
+msgstr "Mostrar atividade &USB"
+
 msgid "Hide &toolbar"
 msgstr "Ocultar barra de &ferramentas"
 
-msgid "&Resizeable window"
+msgid "&Resizable window"
 msgstr "&Janela redimensionável"
 
 msgid "R&emember size && position"
@@ -81,6 +84,9 @@ msgstr "Especificar as dime&nsões…"
 
 msgid "Force &4:3 display ratio"
 msgstr "Forçar proporção de tela em &4:3"
+
+msgid "Force &machine display ratio"
+msgstr "Forçar proporção de tela da &máquina"
 
 msgid "Force &%1:%2 display ratio"
 msgstr "Forçar proporção de tela em &%1:%2"
@@ -247,6 +253,42 @@ msgstr "&Preferências…"
 msgid "Sound &gain…"
 msgstr "&Ganho de som…"
 
+msgid "M&IDI output device"
+msgstr "Dispositivo de saída M&IDI"
+
+msgid "Restart &device"
+msgstr "Reiniciar &dispositivo"
+
+msgid "Send MIDI &command"
+msgstr "Enviar &comando MIDI"
+
+msgid "&GM System On"
+msgstr "Liga &GM System"
+
+msgid "G&S Reset"
+msgstr "Resetar G&S"
+
+msgid "&XG System On"
+msgstr "Liga &XG System"
+
+msgid "&MT-32 Reset"
+msgstr "Resetar &MT-32"
+
+msgid "All &notes off"
+msgstr "Desligar todas &notas"
+
+msgid "Show MIDI &LCD"
+msgstr "Mostrar &LCD MIDI"
+
+msgid "MIDI LCD"
+msgstr "LCD MIDI"
+
+msgid "Always on &top"
+msgstr "Sempre &visível"
+
+msgid "&Close"
+msgstr "&Fechar"
+
 msgid "Begin trace"
 msgstr "Inicio do rastreamento"
 
@@ -301,8 +343,8 @@ msgstr "&Vazio"
 msgid "Reload previous image"
 msgstr "Recarregar imagem anterior"
 
-msgid "&Folder…"
-msgstr "&Pasta…"
+msgid "Mount &folder…"
+msgstr "Montar &pasta…"
 
 msgid "Preferences"
 msgstr "Preferências"
@@ -312,6 +354,12 @@ msgstr "Ganho de som"
 
 msgid "New Image"
 msgstr "Nova imagem"
+
+msgid "Removable disk type:"
+msgstr "Tipo de disco removível:"
+
+msgid "MO type:"
+msgstr "Tipo de magneto-óptica:"
 
 msgid "Settings"
 msgstr "Configurações"
@@ -406,6 +454,18 @@ msgstr "%1 MHz"
 msgid "FPU:"
 msgstr "FPU:"
 
+msgid "Memory-mapped floating-point coprocessor at C0000000h. Compatible programs can use it alongside or in place of a 387."
+msgstr "Co-processador de ponto flutuante mapeado na memória em C0000000h. Programas compatíveis podem usá-lo em conjunto ou no lugar de um 387."
+
+msgid "Weitek WTL 3167 coprocessor"
+msgstr "Co-processador Weitek WTL 3167"
+
+msgid "Memory-mapped floating-point coprocessor at C0000000h for compatible 486 software."
+msgstr "Co-processador de ponto flutuante mapeado na memória em C0000000h para software compatível com 486."
+
+msgid "Weitek WTL 4167 coprocessor"
+msgstr "Co-processador Weitek WTL 4167"
+
 msgid "Internal"
 msgstr "Interno"
 
@@ -414,6 +474,15 @@ msgstr "Estados de espera:"
 
 msgid "MB"
 msgstr "MB"
+
+msgid "GB"
+msgstr "GB"
+
+msgid "%1 MB"
+msgstr "%1 MB"
+
+msgid "%1 GB"
+msgstr "%1 GB"
 
 msgid "Memory:"
 msgstr "Memória:"
@@ -453,6 +522,12 @@ msgstr "Usar o interpretador 486 para processadores 286 e 386"
 
 msgid "Dynamic recompiler"
 msgstr "Recompilador dinâmico"
+
+msgid "Dynamic recompiler is active"
+msgstr "Recompilador dinâmico está ativo"
+
+msgid "Dynamic recompiler is inactive"
+msgstr "Recompilador dinâmico está inativo"
 
 msgid "Accurate FPU environment on the dynamic recompiler"
 msgstr "Ambiente FPU preciso no recompilador dinâmico"
@@ -690,6 +765,30 @@ msgstr "Barramento:"
 msgid "Channel:"
 msgstr "Canal:"
 
+msgid "%1 (Onboard)"
+msgstr "%1 (Integrado)"
+
+msgid "(none)"
+msgstr "(nenhum)"
+
+msgid "Onboard"
+msgstr "Integrado"
+
+msgid "%1: no free channels"
+msgstr "%1: sem canais livres"
+
+msgid "%1: channels %2 in use"
+msgstr "%1: canais %2 em uso"
+
+msgid "IDE Conflict"
+msgstr "Conflito IDE"
+
+msgid "These IDE controllers need channels that another device already has, and will not work:"
+msgstr "Esses controladores IDE precisam de canais que outro dispositivo já possui, e não irão funcionar:"
+
+msgid "Do you want to save the configuration anyway?"
+msgstr "Deseja salvar a configuração mesmo assim?"
+
 msgid "ID:"
 msgstr "ID:"
 
@@ -768,6 +867,9 @@ msgstr "CD-ROM:"
 msgid "MO drives"
 msgstr "Unidades magneto-ópticas"
 
+msgid "MD DATA drives"
+msgstr "Drives MD DATA"
+
 msgid "MO:"
 msgstr "Magneto-ópticas:"
 
@@ -786,8 +888,8 @@ msgstr "Drives de fita:"
 msgid "ISA RTC:"
 msgstr "RTC ISA:"
 
-msgid "ISA Memory Expansion"
-msgstr "Expansão de memória ISA"
+msgid "ISA/MCA Memory Expansion"
+msgstr "Expansão de memória ISA/MCA"
 
 msgid "ISA ROM Cards"
 msgstr "Placas ROM ISA"
@@ -806,6 +908,27 @@ msgstr "Placa 4:"
 
 msgid "Generic ISA ROM Board"
 msgstr "Placa de ROM ISA Genérica"
+
+msgid "No devices found. Make sure VT-d or IOMMU is enabled on your system."
+msgstr "Dispositivos não encontrados. Verifique se o VT-d ou IOMMU está habilitado no seu sistema."
+
+msgid "Custom ROM:"
+msgstr "ROM customizada:"
+
+msgid "Group"
+msgstr "Grupo"
+
+msgid "Location"
+msgstr "Localização"
+
+msgid "Name"
+msgstr "Nome"
+
+msgid "ROM images"
+msgstr "Imagens de ROM"
+
+msgid "Unknown device"
+msgstr "Dispositivo desconhecido"
 
 msgid "Generic Dual ISA ROM Board"
 msgstr "Placa de ROM ISA Dupla Genérica"
@@ -858,6 +981,9 @@ msgstr "O %1 não conseguiu encontrar nenhuma imagem de ROM utilizável.\n\nPor 
 msgid "(empty)"
 msgstr "(vazio)"
 
+msgid "(not available)"
+msgstr "(não disponível)"
+
 msgid "All files"
 msgstr "Todos os arquivos"
 
@@ -903,8 +1029,17 @@ msgstr "D&ispositivo de entrada"
 msgid "Sound"
 msgstr "Som"
 
+msgid "%1 (not detected)"
+msgstr "%1 (não detectado)"
+
+msgid "%1 Hz (host will resample)"
+msgstr "%1 Hz (host irá reamostrar)"
+
 msgid "Network"
 msgstr "Rede"
+
+msgid "Receive IPv4 and ARP as 802.3 LLC/SNAP"
+msgstr "Receber IPv4 e ARP como 802.3 LLC/SNAP"
 
 msgid "Ports (COM & LPT)"
 msgstr "Portas (COM & LPT)"
@@ -974,6 +1109,75 @@ msgstr "Outros dispositivos removíveis"
 
 msgid "Other peripherals"
 msgstr "Outros periféricos"
+
+msgid "empty"
+msgstr "vazio"
+
+msgid "CompactFlash: %1 (write-protected)"
+msgstr "CompactFlash: %1 (protegida contra gravação)"
+
+msgid "CompactFlash: %1"
+msgstr "CompactFlash: %1"
+
+msgid "Empty (take the card out)"
+msgstr "Vazio (retire o cartão)"
+
+msgid "CompactFlash"
+msgstr "CompactFlash"
+
+msgid "&New CompactFlash card…"
+msgstr "&Novo cartão CompactFlash…"
+
+msgid "New CompactFlash card"
+msgstr "Novo cartão CompactFlash"
+
+msgid "Insert CompactFlash card"
+msgstr "Insira cartão CompactFlash"
+
+msgid "&Remove CompactFlash card"
+msgstr "&Remover cartão CompactFlash"
+
+msgid "Could not use %1 as a CompactFlash image."
+msgstr "Não é possível usar %1 como uma imagem CompactFlash."
+
+msgid "PCMCIA"
+msgstr "PCMCIA"
+
+msgid "PC Card controller (Cirrus Logic CL-PD6722, ISA, ports 3E0h-3E1h)"
+msgstr "Controlador PC Card (Cirrus Logic CL-PD6722, ISA, portas 3E0h-3E1h)"
+
+msgid "An Intel 82365SL-compatible PC Card (PCMCIA) controller with two sockets, as found in laptops and on PC Card adapter cards.\nDOS card and socket services, Windows 95/98 and Linux (i82365) find it."
+msgstr "Um controlador Intel 82365SL PC Card (PCMCIA) com dois soquetes, como encontrado em laptops e em adaptadores PC Card.\nOs serviços de cartão e soquete do DOS, o Windows 95/98 e o Linux (i82365) o detectam."
+
+msgid "Network:"
+msgstr "Rede:"
+
+msgid "Socket %1"
+msgstr "Soquete %1"
+
+msgid "Socket %1: %2"
+msgstr "Soquete %1: %2"
+
+msgid "The PC Card controller is an ISA card, and this machine has no ISA slot."
+msgstr "O controlador PC Card é uma placa ISA, e essa máquina não tem slot ISA."
+
+msgid "Choose a machine with ISA slots on the Machine page to fit one."
+msgstr "Escolha uma máquina com slots ISA na página de Máquina para inserí-la."
+
+msgid "The sockets are unavailable while the controller is not fitted."
+msgstr "Os soquetes não estão disponíveis enquanto a controladora não for inserida."
+
+msgid "Tick the box above to fit it."
+msgstr "Marque a caixa acima para inserí-la."
+
+msgid "Configure is unavailable because the socket is empty.\nSelect a card first."
+msgstr "Configuração não está disponível porque o soquete está vazio.\nSelecione um cartão primeiro."
+
+msgid "Configure the %1."
+msgstr "Configurar o %1."
+
+msgid "This card has no settings to configure."
+msgstr "Este cartão não tem ajustes para configurar."
 
 msgid "Other devices"
 msgstr "Outros dispositivos"
@@ -1142,11 +1346,23 @@ msgstr "&Magneto-óptico %1 (%2): %3"
 msgid "MO images"
 msgstr "Imagens magneto-ópticas"
 
+msgid "MD DATA images"
+msgstr "Imagens MD DATA"
+
+msgid "&MD DATA %1 (%2): %3"
+msgstr "&MD DATA %1 (%2): %3"
+
+msgid "MD DATA %1 (%2): %3"
+msgstr "MD DATA %1 (%2): %3"
+
 msgid "Welcome to 86Box!"
 msgstr "Bem-vindo ao 86Box!"
 
 msgid "Internal device"
 msgstr "Dispositivo interno"
+
+msgid "External"
+msgstr "Externo"
 
 msgid "&File"
 msgstr "&Arquivo"
@@ -1168,6 +1384,96 @@ msgstr "Sair"
 
 msgid "No ROMs found"
 msgstr "Nenhuma ROM encontrada"
+
+msgid "Unsupported Hardware"
+msgstr "Hardware não suportado"
+
+msgid "Hardware in this machine profile is not supported by this current build of 86Box."
+msgstr "O hardware neste perfil de máquina não é suportado por esta versão atual do 86Box."
+
+msgid "(and %i others)"
+msgstr "(e %1 outros)"
+
+msgid "Loading the configuration anyway will replace the machine and overwrite the existing configuration."
+msgstr "Carregar a configuração mesmo assim, substituirá a máquina e sobrescreverá a configuração existente."
+
+msgid "Loading the configuration anyway will remove these components and overwrite the existing configuration."
+msgstr "Carregar a configuração mesmo assim, removerá esses componentes e substituirá a configuração existente."
+
+msgid "Loading the configuration anyway will replace the machine, remove the other components and overwrite the existing configuration."
+msgstr "Carregar a configuração mesmo assim, substituirá a máquina, removerá os outros componentes e sobrescreverá a configuração existente."
+
+msgid "Do you want to continue?"
+msgstr "Você quer continuar?"
+
+msgid "Machine type \"%s\""
+msgstr "Tipo de máquina \"%s\""
+
+msgid "Video card \"%s\""
+msgstr "Placa de vídeo \"%s\""
+
+msgid "Keyboard \"%s\""
+msgstr "Teclado \"%s\""
+
+msgid "Mouse \"%s\""
+msgstr "Mouse \"%s\""
+
+msgid "Tablet \"%s\""
+msgstr "Tablet \"%s\""
+
+msgid "Joystick \"%s\""
+msgstr "Joystick \"%s\""
+
+msgid "Sound card \"%s\""
+msgstr "Placa de som \"%s\""
+
+msgid "MIDI output device \"%s\""
+msgstr "Dispositivo de saída MIDI \"%s\""
+
+msgid "MIDI input device \"%s\""
+msgstr "Dispositivo de entrada MIDI \"%s\""
+
+msgid "Network card \"%s\""
+msgstr "Placa de rede \"%s\""
+
+msgid "Serial port device \"%s\""
+msgstr "Dispositivo de porta serial \"%s\""
+
+msgid "Parallel port device \"%s\""
+msgstr "Dispositivo de porta paralela \"%s\""
+
+msgid "Game port \"%s\""
+msgstr "Porta de jogo \"%s\""
+
+msgid "SCSI card \"%s\""
+msgstr "Placa SCSI \"%s\""
+
+msgid "Floppy controller \"%s\""
+msgstr "Controlador de disquete \"%s\""
+
+msgid "Disk controller \"%s\""
+msgstr "Controlador de disco \"%s\""
+
+msgid "CD-ROM interface \"%s\""
+msgstr "Interface de CD-ROM \"%s\""
+
+msgid "Memory expansion card \"%s\""
+msgstr "Placa de expansão de memória \"%s\""
+
+msgid "ROM expansion card \"%s\""
+msgstr "Placa de expansão de ROM \"%s\""
+
+msgid "RTC card \"%s\""
+msgstr "Placa de RTC \"%s\""
+
+msgid "The image \"%s\" exceeds the maximum capacity of this drive and will be ignored."
+msgstr "A imagem \"%s\" excede a capacidade máxima deste drive e será ignorada."
+
+msgid "%s was not connected: every USB port of this machine is in use."
+msgstr "%s não foi conectado: cada porta USB dessa máquina está em uso."
+
+msgid "%s was not connected: this machine has no USB controller that can take devices."
+msgstr "%s não foi conectado: esta máquina não tem um controlador USB que aceita dispositivos."
 
 msgid "Do you want to save the settings?"
 msgstr "Você deseja salvar as configurações?"
@@ -1192,6 +1498,24 @@ msgstr "Não exibir esta mensagem novamente"
 
 msgid "CD-ROM images"
 msgstr "Imagens de CD-ROM"
+
+msgid "&New CD-R image…"
+msgstr "&Nova imagem CD-R…"
+
+msgid "New CD-R&W image…"
+msgstr "Nova imagem CD-R&W…"
+
+msgid "CD-RW image"
+msgstr "Imagem CD-RW"
+
+msgid "CD-R image"
+msgstr "Imagem CD-R"
+
+msgid "Aaru images"
+msgstr "Imagens Aaru"
+
+msgid "Unable to create image"
+msgstr "Não foi possível criar a imagem"
 
 msgid "%1 Device Configuration"
 msgstr "Configuração do dispositivo %1"
@@ -1342,7 +1666,7 @@ msgstr "Usando %1"
 
 msgid "%n machine(s) active"
 msgid_plural "%n machines active"
-msgstr[0] "%n máquina(s) ativa(s)"
+msgstr[0] "%n máquina ativa"
 msgstr[1] "%n máquinas ativas"
 
 msgid " (+%n more)"
@@ -1576,6 +1900,12 @@ msgstr "&Desligar…"
 
 msgid "Power &off"
 msgstr "&Desligar"
+
+msgid "Power &off (soft)"
+msgstr "&Desligar (soft)"
+
+msgid "Power off (soft)"
+msgstr "Desligar (soft)"
 
 msgid "Powering off the emulated machine may cause data loss. Are you sure you want to continue?"
 msgstr "Desligar a máquina virtual pode causar perda de dados. Você tem certeza que deseja continuar?"
@@ -2054,6 +2384,9 @@ msgstr "Teclado PS/2"
 msgid "PS/55 Keyboard"
 msgstr "Teclado PS/55"
 
+msgid "USB Keyboard"
+msgstr "Teclado USB"
+
 msgid "Keys"
 msgstr "Teclas"
 
@@ -2084,8 +2417,14 @@ msgstr "Mouse PS/2"
 msgid "PS/2 QuickPort Mouse"
 msgstr "Mouse PS/2 QuickPort"
 
+msgid "USB Mouse"
+msgstr "Mouse USB"
+
 msgid "3M MicroTouch (Serial)"
 msgstr "3M MicroTouch (serial)"
+
+msgid "USB Tablet"
+msgstr "Tablet USB"
 
 msgid "Default Baud rate"
 msgstr "Taxa de transmissão padrão"
@@ -2110,6 +2449,9 @@ msgstr "Placa-filha OPL4-ML"
 
 msgid "System MIDI"
 msgstr "Sistema MIDI"
+
+msgid "USB Speaker"
+msgstr "Alto-falante USB"
 
 msgid "MIDI Input Device"
 msgstr "Dispositivo de entrada MIDI"
@@ -2545,6 +2887,9 @@ msgstr "SLI"
 
 msgid "Start Address"
 msgstr "Endereço inicial"
+
+msgid "Allow RAM up to the system ROM"
+msgstr "Permitir RAM até a ROM do sistema"
 
 msgid "Contiguous Size"
 msgstr "Tamanho contíguo"
@@ -3397,6 +3742,18 @@ msgstr "Claro"
 msgid "Dark"
 msgstr "Escuro"
 
+msgid "Style:"
+msgstr "Estilo:"
+
+msgid "Windows 11"
+msgstr "Windows 11"
+
+msgid "Windows Native"
+msgstr "Windows Nativo"
+
+msgid "Windows Classic"
+msgstr "Windows Clássico"
+
 msgid "Force interpretation"
 msgstr "Forçar interpretação"
 
@@ -3783,8 +4140,8 @@ msgstr "Não há memória mapeada no intervalo requerido."
 msgid "The search is limited to %1 bytes."
 msgstr "A pesquisa é limitada a %1 bytes."
 
-msgid "Searching memory..."
-msgstr "Pesquisando memória..."
+msgid "Searching memory…"
+msgstr "Pesquisando memória…"
 
 msgid "The search was cancelled. The selection did not move."
 msgstr "A pesquisa foi cancelada. A seleção não se moveu."
@@ -3819,8 +4176,8 @@ msgstr "Copiar seleção (hex)"
 msgid "Copy selection (ASCII)"
 msgstr "Copiar seleção (ASCII)"
 
-msgid "Fill selection..."
-msgstr "Preencher seleção..."
+msgid "Fill selection…"
+msgstr "Preencher seleção…"
 
 msgid "Copy address"
 msgstr "Copiar endereço"
@@ -3828,8 +4185,8 @@ msgstr "Copiar endereço"
 msgid "Disassemble here"
 msgstr "Desmontar aqui"
 
-msgid "Dump memory from here..."
-msgstr "Despejar memória daqui..."
+msgid "Dump memory from here…"
+msgstr "Despejar memória daqui…"
 
 msgid "Memory viewer"
 msgstr "Visualizador de memória"
@@ -3858,8 +4215,8 @@ msgstr "Ir"
 msgid "Live update"
 msgstr "Atualização em tempo real"
 
-msgid "Dump..."
-msgstr "Despejo..."
+msgid "Dump…"
+msgstr "Despejo…"
 
 msgid "Commands"
 msgstr "Comandos"
@@ -3903,8 +4260,8 @@ msgstr "Encontrar próximo"
 msgid "Search downwards from the selection (F3)"
 msgstr "Procurar para baixo da seleção (F3)"
 
-msgid "Range..."
-msgstr "Intervalo..."
+msgid "Range…"
+msgstr "Intervalo…"
 
 msgid "Search within an address range instead of all memory"
 msgstr "Procura dentro de um intervalo de endereço ao invés de toda a memória"
@@ -4011,8 +4368,8 @@ msgstr "Parado após dar um passo."
 msgid "Stopped."
 msgstr "Parado."
 
-msgid "Stepping..."
-msgstr "Dando um passo..."
+msgid "Stepping…"
+msgstr "Dando um passo…"
 
 msgid "Running."
 msgstr "Executando."
@@ -4083,8 +4440,10 @@ msgstr "setar"
 msgid "cleared"
 msgstr "limpo"
 
-msgid "%1 breakpoint(s), linear addresses:"
-msgstr "%1 breakpoint(s), endereços lineares:"
+msgid "%n breakpoint(s), linear addresses:"
+msgid_plural "%n breakpoints, linear addresses:"
+msgstr[0] "%1 breakpoint, endereços lineares:"
+msgstr[1] "%1 breakpoints, endereços lineares:"
 
 msgid "Pause the processor before accessing I/O ports."
 msgstr "Pause o processador antes de acessar portas de I/O."
@@ -4094,9 +4453,6 @@ msgstr "Comando desconhecido ou argumentos inválidos. Digite help para sintaxe.
 
 msgid "Dump memory"
 msgstr "Despejar memória"
-
-msgid "Browse..."
-msgstr "Navegar..."
 
 msgid "Start (hex, register or seg:off):"
 msgstr "Início (hex, registrador ou seg:off):"
@@ -4116,8 +4472,8 @@ msgstr "Arquivo:"
 msgid "Only RAM and other directly mapped memory is read. Unmapped and inaccessible bytes are not read; the fill byte is written in their place."
 msgstr "Apenas RAM e outra memória diretamente mapeada é lida. Bytes inacessíveis e não mapeados não são lidos; o byte de preenchimento é escrito no seu lugar."
 
-msgid "Binary files (*.bin);;All files (*)"
-msgstr "Arquivos binários (*.bin);;Todos os arquivos (*)"
+msgid "Binary files"
+msgstr "Arquivos binários"
 
 msgid "The length must be a hex number above 0."
 msgstr "O comprimento precisa ser um número hex acima de 0."
@@ -4128,8 +4484,8 @@ msgstr "O byte de preenchimento precisa ser um número hex de 00 a FF."
 msgid "Could not open %1 for writing."
 msgstr "Não foi possível abrir %1 para gravação."
 
-msgid "Dumping memory..."
-msgstr "Despejando memória..."
+msgid "Dumping memory…"
+msgstr "Despejando memória…"
 
 msgid "Could not write to %1."
 msgstr "Não foi possível gravar para %1."
@@ -4266,7 +4622,7 @@ msgstr "Desligado (apenas com +VDR=1)"
 msgid "Caller ID between emulator instances (enable on both)"
 msgstr "ID do chamador entre instâncias do emulador (habilitado em ambos)"
 
-msgid "Caller ID sent when dialling (number,name)"
+msgid "Caller ID sent when dialing (number,name)"
 msgstr "ID do chamador enviado quando discando (número,nome)"
 
 msgid "Network to guest queue limit (back-pressure)"
@@ -4316,3 +4672,113 @@ msgstr "Hub 4-portas USB 1.1"
 
 msgid "USB Mass Storage"
 msgstr "Armazenamento em massa USB"
+
+msgid "Mount folder as a temporary floppy"
+msgstr "Montar pasta como um disquete temporário"
+
+msgid "The selected drive does not support folder mounting."
+msgstr "O drive selecionado não suporta montagem de pasta."
+
+msgid "The contents exceed the capacity of the configured floppy drive."
+msgstr "O conteúdo excede a capacidade do drive de disquete configurado."
+
+msgid "Mount folder as a temporary removable disk"
+msgstr "Montar pasta como um disco removível temporário"
+
+msgid "Unable to mount folder or archive"
+msgstr "Não foi possível montar a pasta ou arquivo"
+
+msgid "The contents don't fit on any medium the drive takes, or a file is 4 GB or larger."
+msgstr ""
+"O conteúdo não cabe em qualquer mídia que o drive aceita, ou um arquivo é de "
+"4GB ou maior."
+
+msgid "There are too many files in the top folder for the root directory of the medium."
+msgstr "Há muitos arquivos na pasta principal para o diretório root da mídia."
+
+msgid "The temporary image could not be written."
+msgstr "A imagem temporária não pode ser escrita."
+
+msgid "There is not enough memory to build the image."
+msgstr "Não há memória suficiente para criar a imagem."
+
+msgid "The folder or archive could not be read."
+msgstr "Não foi possível ler a pasta ou o arquivo."
+
+msgid "Archives"
+msgstr "Arquivos"
+
+msgid "New USB flash drive"
+msgstr "Novo disco flash USB"
+
+msgid "&New USB flash drive…"
+msgstr "&Novo disco flash USB…"
+
+msgid "unplugged"
+msgstr "desconectado"
+
+msgid "&Unplug"
+msgstr "&Desconectar"
+
+msgid "&Unplug %1"
+msgstr "&Desconectar %1"
+
+msgid "Plug in %1 (%2)"
+msgstr "Conectar em %1 (%2)"
+
+msgid "&Move %1 to"
+msgstr "&Mover %1 para"
+
+msgid "Size:"
+msgstr "Tamanho:"
+
+msgid "Custom size:"
+msgstr "Tamanho personalizado:"
+
+msgid "None (blank)"
+msgstr "Nenhum (em branco)"
+
+msgid "FAT16"
+msgstr "FAT16"
+
+msgid "FAT32"
+msgstr "FAT32"
+
+msgid "Format:"
+msgstr "Formato:"
+
+msgid "Could not create %1."
+msgstr "Não foi possível criar %1."
+
+msgid "%1 already exists. Replace it?"
+msgstr "%1 já existe. Substituir?"
+
+msgid "USB port %1 (%2)"
+msgstr "Porta USB %1 (%2)"
+
+msgid "USB port"
+msgstr "Porta USB"
+
+msgid "%1 (write-protected)"
+msgstr "%1 (protegida contra gravação)"
+
+msgid "USB flash drive"
+msgstr "Drive USB flash"
+
+msgid "%1 is not a disk image."
+msgstr "%1 não é uma imagem de disco."
+
+msgid "Flash drive images"
+msgstr "Imagens de drive Flash"
+
+msgid "PCI card"
+msgstr "Placa PCI"
+
+msgid "hub"
+msgstr "hub"
+
+msgid "board"
+msgstr "placa"
+
+msgid "now in port %1"
+msgstr "agora na porta %1"

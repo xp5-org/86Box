@@ -1,6 +1,6 @@
 msgid ""
 msgstr ""
-"PO-Revision-Date: 2026-11-11 07:33+0000\n"
+"PO-Revision-Date: 2026-11-19 23:29+0000\n"
 "Last-Translator: bozoscum <bozoscum@users.noreply.weblate.86box.net>\n"
 "Language-Team: Chinese (Traditional Han script) <https://weblate.86box.net/"
 "projects/86box/86box/zh_Hant/>\n"
@@ -49,10 +49,13 @@ msgstr "檢視(&V)"
 msgid "&Hide status bar"
 msgstr "隱藏狀態列(&H)"
 
+msgid "Show US&B activity"
+msgstr ""
+
 msgid "Hide &toolbar"
 msgstr "隱藏工具列(&T)"
 
-msgid "&Resizeable window"
+msgid "&Resizable window"
 msgstr "視窗大小可調(&R)"
 
 msgid "R&emember size && position"
@@ -81,6 +84,9 @@ msgstr "指定視窗大小(&D)…"
 
 msgid "Force &4:3 display ratio"
 msgstr "強制 4:3 顯示比例(&4)"
+
+msgid "Force &machine display ratio"
+msgstr ""
 
 msgid "Force &%1:%2 display ratio"
 msgstr "強制 %1:%2 顯示比例(&%1)"
@@ -247,6 +253,42 @@ msgstr "偏好設定(&P)…"
 msgid "Sound &gain…"
 msgstr "音量增益(&G)…"
 
+msgid "M&IDI output device"
+msgstr "MIDI 輸出裝置(&I)"
+
+msgid "Restart &device"
+msgstr "重新啟動機器(&D)"
+
+msgid "Send MIDI &command"
+msgstr "傳送 MIDI 命令(&C)"
+
+msgid "&GM System On"
+msgstr "開啟 GM 系統(&G)"
+
+msgid "G&S Reset"
+msgstr "重設 GS (&S)"
+
+msgid "&XG System On"
+msgstr "開啟 XG 系統(&X)"
+
+msgid "&MT-32 Reset"
+msgstr "重設 MT-32 (&M)"
+
+msgid "All &notes off"
+msgstr "關閉所有音符(&N)"
+
+msgid "Show MIDI &LCD"
+msgstr "顯示 MIDI LCD (&L)"
+
+msgid "MIDI LCD"
+msgstr "MIDI LCD"
+
+msgid "Always on &top"
+msgstr "固定最上層顯示 (&T)"
+
+msgid "&Close"
+msgstr "闗閉 (&C)"
+
 msgid "Begin trace"
 msgstr "開始追踪"
 
@@ -281,7 +323,7 @@ msgid "&Rewind to the beginning"
 msgstr "倒迴至起頭(&R)"
 
 msgid "&Fast forward to the end"
-msgstr "快進至結尾(&F)"
+msgstr "快轉至結尾(&F)"
 
 msgid "E&ject"
 msgstr "退出(&J)"
@@ -301,8 +343,8 @@ msgstr "卸載(&M)"
 msgid "Reload previous image"
 msgstr "載入上一個映像"
 
-msgid "&Folder…"
-msgstr "資料夾(&F)…"
+msgid "Mount &folder…"
+msgstr "掛載資料夾(&F)…"
 
 msgid "Preferences"
 msgstr "偏好設定"
@@ -312,6 +354,12 @@ msgstr "音量增益"
 
 msgid "New Image"
 msgstr "新增映像"
+
+msgid "Removable disk type:"
+msgstr ""
+
+msgid "MO type:"
+msgstr ""
 
 msgid "Settings"
 msgstr "設定"
@@ -406,6 +454,18 @@ msgstr "%1 MHz"
 msgid "FPU:"
 msgstr "浮點運算器 (FPU):"
 
+msgid "Memory-mapped floating-point coprocessor at C0000000h. Compatible programs can use it alongside or in place of a 387."
+msgstr ""
+
+msgid "Weitek WTL 3167 coprocessor"
+msgstr ""
+
+msgid "Memory-mapped floating-point coprocessor at C0000000h for compatible 486 software."
+msgstr ""
+
+msgid "Weitek WTL 4167 coprocessor"
+msgstr ""
+
 msgid "Internal"
 msgstr "內建"
 
@@ -414,6 +474,15 @@ msgstr "等待狀態 (WS):"
 
 msgid "MB"
 msgstr "MB"
+
+msgid "GB"
+msgstr "GB"
+
+msgid "%1 MB"
+msgstr "%1 MB"
+
+msgid "%1 GB"
+msgstr "%1 GB"
 
 msgid "Memory:"
 msgstr "記憶體:"
@@ -453,6 +522,12 @@ msgstr "啟用 486 直譯器於 286 及 386 處理器"
 
 msgid "Dynamic recompiler"
 msgstr "動態重編譯器"
+
+msgid "Dynamic recompiler is active"
+msgstr ""
+
+msgid "Dynamic recompiler is inactive"
+msgstr ""
 
 msgid "Accurate FPU environment on the dynamic recompiler"
 msgstr "動態重編譯時精確的浮點運算器模擬"
@@ -688,6 +763,30 @@ msgstr "匯流排:"
 msgid "Channel:"
 msgstr "通道:"
 
+msgid "%1 (Onboard)"
+msgstr ""
+
+msgid "(none)"
+msgstr ""
+
+msgid "Onboard"
+msgstr ""
+
+msgid "%1: no free channels"
+msgstr ""
+
+msgid "%1: channels %2 in use"
+msgstr ""
+
+msgid "IDE Conflict"
+msgstr ""
+
+msgid "These IDE controllers need channels that another device already has, and will not work:"
+msgstr ""
+
+msgid "Do you want to save the configuration anyway?"
+msgstr ""
+
 msgid "ID:"
 msgstr "ID:"
 
@@ -766,6 +865,9 @@ msgstr "光碟:"
 msgid "MO drives"
 msgstr "磁光碟機"
 
+msgid "MD DATA drives"
+msgstr ""
+
 msgid "MO:"
 msgstr "磁光碟:"
 
@@ -784,8 +886,8 @@ msgstr "磁帶機:"
 msgid "ISA RTC:"
 msgstr "ISA 實時時鐘:"
 
-msgid "ISA Memory Expansion"
-msgstr "ISA 記憶體擴充"
+msgid "ISA/MCA Memory Expansion"
+msgstr "ISA/MCA 記憶體擴充"
 
 msgid "ISA ROM Cards"
 msgstr "ISA ROM 擴充卡"
@@ -804,6 +906,27 @@ msgstr "擴充卡 4:"
 
 msgid "Generic ISA ROM Board"
 msgstr "通用 ISA 單 ROM 板"
+
+msgid "No devices found. Make sure VT-d or IOMMU is enabled on your system."
+msgstr ""
+
+msgid "Custom ROM:"
+msgstr ""
+
+msgid "Group"
+msgstr ""
+
+msgid "Location"
+msgstr ""
+
+msgid "Name"
+msgstr ""
+
+msgid "ROM images"
+msgstr ""
+
+msgid "Unknown device"
+msgstr ""
 
 msgid "Generic Dual ISA ROM Board"
 msgstr "通用 ISA 雙 ROM 板"
@@ -859,6 +982,9 @@ msgstr ""
 msgid "(empty)"
 msgstr "(空)"
 
+msgid "(not available)"
+msgstr "(無法使用)"
+
 msgid "All files"
 msgstr "所有檔案"
 
@@ -906,8 +1032,17 @@ msgstr "輸入裝置(&D)"
 msgid "Sound"
 msgstr "聲音"
 
+msgid "%1 (not detected)"
+msgstr ""
+
+msgid "%1 Hz (host will resample)"
+msgstr ""
+
 msgid "Network"
 msgstr "網路"
+
+msgid "Receive IPv4 and ARP as 802.3 LLC/SNAP"
+msgstr ""
 
 msgid "Ports (COM & LPT)"
 msgstr "連接埠 (COM 和 LPT)"
@@ -977,6 +1112,75 @@ msgstr "其他抽取式裝置"
 
 msgid "Other peripherals"
 msgstr "其他周邊裝置"
+
+msgid "empty"
+msgstr ""
+
+msgid "CompactFlash: %1 (write-protected)"
+msgstr ""
+
+msgid "CompactFlash: %1"
+msgstr ""
+
+msgid "Empty (take the card out)"
+msgstr ""
+
+msgid "CompactFlash"
+msgstr ""
+
+msgid "&New CompactFlash card…"
+msgstr ""
+
+msgid "New CompactFlash card"
+msgstr ""
+
+msgid "Insert CompactFlash card"
+msgstr ""
+
+msgid "&Remove CompactFlash card"
+msgstr ""
+
+msgid "Could not use %1 as a CompactFlash image."
+msgstr ""
+
+msgid "PCMCIA"
+msgstr ""
+
+msgid "PC Card controller (Cirrus Logic CL-PD6722, ISA, ports 3E0h-3E1h)"
+msgstr ""
+
+msgid "An Intel 82365SL-compatible PC Card (PCMCIA) controller with two sockets, as found in laptops and on PC Card adapter cards.\nDOS card and socket services, Windows 95/98 and Linux (i82365) find it."
+msgstr ""
+
+msgid "Network:"
+msgstr ""
+
+msgid "Socket %1"
+msgstr ""
+
+msgid "Socket %1: %2"
+msgstr ""
+
+msgid "The PC Card controller is an ISA card, and this machine has no ISA slot."
+msgstr ""
+
+msgid "Choose a machine with ISA slots on the Machine page to fit one."
+msgstr ""
+
+msgid "The sockets are unavailable while the controller is not fitted."
+msgstr ""
+
+msgid "Tick the box above to fit it."
+msgstr ""
+
+msgid "Configure is unavailable because the socket is empty.\nSelect a card first."
+msgstr ""
+
+msgid "Configure the %1."
+msgstr ""
+
+msgid "This card has no settings to configure."
+msgstr ""
 
 msgid "Other devices"
 msgstr "其他裝置"
@@ -1144,11 +1348,23 @@ msgstr "磁光碟 %1 (%2): %3(&M)"
 msgid "MO images"
 msgstr "磁光碟映像"
 
+msgid "MD DATA images"
+msgstr ""
+
+msgid "&MD DATA %1 (%2): %3"
+msgstr ""
+
+msgid "MD DATA %1 (%2): %3"
+msgstr ""
+
 msgid "Welcome to 86Box!"
 msgstr "歡迎使用 86Box！"
 
 msgid "Internal device"
 msgstr "內部裝置"
+
+msgid "External"
+msgstr ""
 
 msgid "&File"
 msgstr "檔案(&F)"
@@ -1170,6 +1386,96 @@ msgstr "退出"
 
 msgid "No ROMs found"
 msgstr "找不到 ROM"
+
+msgid "Unsupported Hardware"
+msgstr ""
+
+msgid "Hardware in this machine profile is not supported by this current build of 86Box."
+msgstr ""
+
+msgid "(and %i others)"
+msgstr ""
+
+msgid "Loading the configuration anyway will replace the machine and overwrite the existing configuration."
+msgstr ""
+
+msgid "Loading the configuration anyway will remove these components and overwrite the existing configuration."
+msgstr ""
+
+msgid "Loading the configuration anyway will replace the machine, remove the other components and overwrite the existing configuration."
+msgstr ""
+
+msgid "Do you want to continue?"
+msgstr ""
+
+msgid "Machine type \"%s\""
+msgstr ""
+
+msgid "Video card \"%s\""
+msgstr ""
+
+msgid "Keyboard \"%s\""
+msgstr ""
+
+msgid "Mouse \"%s\""
+msgstr ""
+
+msgid "Tablet \"%s\""
+msgstr ""
+
+msgid "Joystick \"%s\""
+msgstr ""
+
+msgid "Sound card \"%s\""
+msgstr ""
+
+msgid "MIDI output device \"%s\""
+msgstr ""
+
+msgid "MIDI input device \"%s\""
+msgstr ""
+
+msgid "Network card \"%s\""
+msgstr ""
+
+msgid "Serial port device \"%s\""
+msgstr ""
+
+msgid "Parallel port device \"%s\""
+msgstr ""
+
+msgid "Game port \"%s\""
+msgstr ""
+
+msgid "SCSI card \"%s\""
+msgstr ""
+
+msgid "Floppy controller \"%s\""
+msgstr ""
+
+msgid "Disk controller \"%s\""
+msgstr ""
+
+msgid "CD-ROM interface \"%s\""
+msgstr ""
+
+msgid "Memory expansion card \"%s\""
+msgstr ""
+
+msgid "ROM expansion card \"%s\""
+msgstr ""
+
+msgid "RTC card \"%s\""
+msgstr ""
+
+msgid "The image \"%s\" exceeds the maximum capacity of this drive and will be ignored."
+msgstr ""
+
+msgid "%s was not connected: every USB port of this machine is in use."
+msgstr ""
+
+msgid "%s was not connected: this machine has no USB controller that can take devices."
+msgstr ""
 
 msgid "Do you want to save the settings?"
 msgstr "要儲存設定嗎？"
@@ -1204,6 +1510,24 @@ msgstr "不要再顯示此訊息"
 
 msgid "CD-ROM images"
 msgstr "光碟映像"
+
+msgid "&New CD-R image…"
+msgstr ""
+
+msgid "New CD-R&W image…"
+msgstr ""
+
+msgid "CD-RW image"
+msgstr ""
+
+msgid "CD-R image"
+msgstr ""
+
+msgid "Aaru images"
+msgstr ""
+
+msgid "Unable to create image"
+msgstr ""
 
 msgid "%1 Device Configuration"
 msgstr "%1 裝置組態"
@@ -1582,6 +1906,12 @@ msgstr "關閉電源(&O)…"
 
 msgid "Power &off"
 msgstr "關閉電源(&O)"
+
+msgid "Power &off (soft)"
+msgstr ""
+
+msgid "Power off (soft)"
+msgstr ""
 
 msgid "Powering off the emulated machine may cause data loss. Are you sure you want to continue?"
 msgstr "強制關閉電源可能導致模擬機資料流失，確定要繼續嗎？"
@@ -2068,6 +2398,9 @@ msgstr "PS/2 鍵盤"
 msgid "PS/55 Keyboard"
 msgstr "PS/55 鍵盤"
 
+msgid "USB Keyboard"
+msgstr ""
+
 msgid "Keys"
 msgstr "按鍵"
 
@@ -2098,8 +2431,14 @@ msgstr "PS/2 滑鼠"
 msgid "PS/2 QuickPort Mouse"
 msgstr "PS/2 QuickPort 滑鼠"
 
+msgid "USB Mouse"
+msgstr ""
+
 msgid "3M MicroTouch (Serial)"
 msgstr "3M MicroTouch (序列埠)"
+
+msgid "USB Tablet"
+msgstr ""
 
 msgid "Default Baud rate"
 msgstr "預設鮑率"
@@ -2124,6 +2463,9 @@ msgstr "OPL4-ML 子板"
 
 msgid "System MIDI"
 msgstr "系統的 MIDI"
+
+msgid "USB Speaker"
+msgstr ""
 
 msgid "MIDI Input Device"
 msgstr "MIDI 輸入裝置"
@@ -2559,6 +2901,9 @@ msgstr "SLI"
 
 msgid "Start Address"
 msgstr "起始位址"
+
+msgid "Allow RAM up to the system ROM"
+msgstr "允許主記憶體覆蓋系統 ROM"
 
 msgid "Contiguous Size"
 msgstr "連續大小"
@@ -3417,6 +3762,18 @@ msgstr "亮色"
 msgid "Dark"
 msgstr "暗色"
 
+msgid "Style:"
+msgstr ""
+
+msgid "Windows 11"
+msgstr ""
+
+msgid "Windows Native"
+msgstr ""
+
+msgid "Windows Classic"
+msgstr ""
+
 msgid "Force interpretation"
 msgstr "強制解譯執行"
 
@@ -3433,16 +3790,16 @@ msgid "&Fast forward"
 msgstr "快轉(&F)"
 
 msgid "Fast forward at startup"
-msgstr ""
+msgstr "啟動時快轉"
 
 msgid "Start new machines in fast forward"
-msgstr ""
+msgstr "開始新機器時快轉"
 
 msgid "Only affects machines created from now on. Each machine can be changed in its settings, under Machine > Performance."
-msgstr ""
+msgstr "僅影響現在及之後創建的機器。各別機器可於「機器 > 效能」設定頁中修改此一設定。"
 
 msgid "Fast forward at &startup"
-msgstr ""
+msgstr "啟動時快轉(&S)"
 
 msgid "Fast forward"
 msgstr "快轉"
@@ -3776,7 +4133,7 @@ msgstr "要求範圍內無映射記憶體。"
 msgid "The search is limited to %1 bytes."
 msgstr "限制於 %1 位元組中搜尋。"
 
-msgid "Searching memory..."
+msgid "Searching memory…"
 msgstr "搜尋記憶體…"
 
 msgid "The search was cancelled. The selection did not move."
@@ -3812,7 +4169,7 @@ msgstr "拷貝選取 (hex)"
 msgid "Copy selection (ASCII)"
 msgstr "拷貝選取 (ASCII)"
 
-msgid "Fill selection..."
+msgid "Fill selection…"
 msgstr "填入選取…"
 
 msgid "Copy address"
@@ -3821,7 +4178,7 @@ msgstr "拷貝位址"
 msgid "Disassemble here"
 msgstr "反組譯此處"
 
-msgid "Dump memory from here..."
+msgid "Dump memory from here…"
 msgstr "從此處傾印記憶體…"
 
 msgid "Memory viewer"
@@ -3851,7 +4208,7 @@ msgstr "執行"
 msgid "Live update"
 msgstr "實時更新"
 
-msgid "Dump..."
+msgid "Dump…"
 msgstr "傾印…"
 
 msgid "Commands"
@@ -3896,7 +4253,7 @@ msgstr "找尋下一個"
 msgid "Search downwards from the selection (F3)"
 msgstr "在選取中往後搜尋 (F3)"
 
-msgid "Range..."
+msgid "Range…"
 msgstr "範圍…"
 
 msgid "Search within an address range instead of all memory"
@@ -4006,7 +4363,7 @@ msgstr "單步執行後停止。"
 msgid "Stopped."
 msgstr "停止。"
 
-msgid "Stepping..."
+msgid "Stepping…"
 msgstr "單步執行…"
 
 msgid "Running."
@@ -4102,8 +4459,9 @@ msgstr "設置"
 msgid "cleared"
 msgstr "已清除"
 
-msgid "%1 breakpoint(s), linear addresses:"
-msgstr "%1 中斷點，線性位址:"
+msgid "%n breakpoint(s), linear addresses:"
+msgid_plural "%n breakpoints, linear addresses:"
+msgstr[0] "%1 中斷點，線性位址:"
 
 msgid "Pause the processor before accessing I/O ports."
 msgstr "存取 I/O 埠前暫停處理器。"
@@ -4113,9 +4471,6 @@ msgstr "未知的命令或不可用的參數。輸入 help 以取得語法。"
 
 msgid "Dump memory"
 msgstr "傾印記憶體"
-
-msgid "Browse..."
-msgstr "瀏覽…"
 
 msgid "Start (hex, register or seg:off):"
 msgstr "起始 (16 進制，暫存器或區段:偏移):"
@@ -4136,8 +4491,8 @@ msgid "Only RAM and other directly mapped memory is read. Unmapped and inaccessi
 msgstr "僅主記憶體及其他直接映射記憶體被讀取。未映射及不可存取之位元組未被讀取；在其"
 "位置以充填位元組顯示。"
 
-msgid "Binary files (*.bin);;All files (*)"
-msgstr "二進位檔 (*.bin)；全部檔案 (*)"
+msgid "Binary files"
+msgstr "二進位檔"
 
 msgid "The length must be a hex number above 0."
 msgstr "長度必須為非 0 之 16 進制數。"
@@ -4148,7 +4503,7 @@ msgstr "充填位元組必須為從 00 到 FF 的 16 進制數值。"
 msgid "Could not open %1 for writing."
 msgstr "無法開啟 %1 以寫入。"
 
-msgid "Dumping memory..."
+msgid "Dumping memory…"
 msgstr "記憶體傾印中…"
 
 msgid "Could not write to %1."
@@ -4286,8 +4641,8 @@ msgstr "關閉 (僅與 +VDR=1)"
 msgid "Caller ID between emulator instances (enable on both)"
 msgstr "模擬器實例間呼叫者識別 (雙方皆啟用)"
 
-msgid "Caller ID sent when dialling (number,name)"
-msgstr "撥號時傳送呼叫者識別 (門號，名稱)"
+msgid "Caller ID sent when dialing (number,name)"
+msgstr "撥號時傳送呼叫者識別 (門號,名稱)"
 
 msgid "Network to guest queue limit (back-pressure)"
 msgstr "網路至客戶端佇列限制 (回壓機制)"
@@ -4339,3 +4694,111 @@ msgstr "四埠 USB 1.1 集線器"
 
 msgid "USB Mass Storage"
 msgstr "USB 大容量儲存裝置"
+
+msgid "Mount folder as a temporary floppy"
+msgstr "將資料夾載掛成臨時軟碟機"
+
+msgid "The selected drive does not support folder mounting."
+msgstr "選取的磁碟機不支援資料夾載掛。"
+
+msgid "The contents exceed the capacity of the configured floppy drive."
+msgstr "內容超出軟碟機組態的容量。"
+
+msgid "Mount folder as a temporary removable disk"
+msgstr "將資料夾載掛成臨時抽取式磁碟"
+
+msgid "Unable to mount folder or archive"
+msgstr "無法載掛資料夾或壓縮檔"
+
+msgid "The contents don't fit on any medium the drive takes, or a file is 4 GB or larger."
+msgstr "內容大小不適用選定磁碟機的可用媒體大小，或有單一檔案等於或大於 4GB。"
+
+msgid "There are too many files in the top folder for the root directory of the medium."
+msgstr "最上層資料夾檔案過多，超出媒體根目錄最大項目數。"
+
+msgid "The temporary image could not be written."
+msgstr "臨時映像檔無法被寫入。"
+
+msgid "There is not enough memory to build the image."
+msgstr "記體不足無法創建映像檔。"
+
+msgid "The folder or archive could not be read."
+msgstr "資料夾或壓縮檔無法被讀取。"
+
+msgid "Archives"
+msgstr "壓縮檔"
+
+msgid "New USB flash drive"
+msgstr "新 USB 快閃碟"
+
+msgid "&New USB flash drive…"
+msgstr "新 USB 快閃碟(&N)…"
+
+msgid "unplugged"
+msgstr "已拔除"
+
+msgid "&Unplug"
+msgstr "拔除(&U)"
+
+msgid "&Unplug %1"
+msgstr "拔除 %1 (&U)"
+
+msgid "Plug in %1 (%2)"
+msgstr "插接 %1 (%2)"
+
+msgid "&Move %1 to"
+msgstr "移動 %1 至"
+
+msgid "Size:"
+msgstr "大小:"
+
+msgid "Custom size:"
+msgstr "客製大小:"
+
+msgid "None (blank)"
+msgstr "無 (空白)"
+
+msgid "FAT16"
+msgstr "FAT16"
+
+msgid "FAT32"
+msgstr "FAT32"
+
+msgid "Format:"
+msgstr "格式:"
+
+msgid "Could not create %1."
+msgstr "無法創建 %1。"
+
+msgid "%1 already exists. Replace it?"
+msgstr "%1 已存在。要取代嗎？"
+
+msgid "USB port %1 (%2)"
+msgstr "USB 埠 %1 (%2)"
+
+msgid "USB port"
+msgstr "USB 埠"
+
+msgid "%1 (write-protected)"
+msgstr ""
+
+msgid "USB flash drive"
+msgstr ""
+
+msgid "%1 is not a disk image."
+msgstr ""
+
+msgid "Flash drive images"
+msgstr ""
+
+msgid "PCI card"
+msgstr "PCI 界面卡"
+
+msgid "hub"
+msgstr "集線器"
+
+msgid "board"
+msgstr "板卡"
+
+msgid "now in port %1"
+msgstr "現位於埠 %1"
