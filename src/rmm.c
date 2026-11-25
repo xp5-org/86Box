@@ -59,6 +59,7 @@ typedef int rmm_socket_t;
 #include <86box/sound.h>
 #include <86box/fdd.h>
 #include <86box/cdrom.h>
+#include <86box/hdd.h>
 #include <86box/machine.h>
 #include <86box/ini.h>
 #include <86box/config.h>
@@ -83,7 +84,7 @@ typedef int rmm_socket_t;
 #define RMM_VERSION  "0.1"
 /* Wire protocol, negotiated by rpc.hello. Bump RMM_PROTOCOL when methods or events are
    added; raise RMM_PROTOCOL_MIN only when an older client can no longer work. */
-#define RMM_PROTOCOL     1
+#define RMM_PROTOCOL     2
 #define RMM_PROTOCOL_MIN 1
 #define RMM_LINE_MAX 16384
 #define RMM_MEM_MAX  4096
@@ -107,6 +108,7 @@ int rmm_port_cmdline     = 0;
 int rmm_pause_on_connect = 1;
 int rmm_sticky_pause     = 0;
 int rmm_sticky_cmdline   = 0;
+int rmm_start_paused_cmdline = 0;
 char rmm_listen_addr[64] = "127.0.0.1";
 char rmm_allow_addr[64]  = "";
 char rmm_allow_mask[64]  = "";
@@ -637,6 +639,7 @@ rpc_need_paused(rmm_rpc_err_t *err)
 #define RMM_STOP_BREAK 1
 #define RMM_STOP_STEP  2
 #define RMM_STOP_WATCH 3
+#define RMM_STOP_DEV   4 /* a device-space watch or a device event, rmm_dev_stop_* say which */
 
 /* Function contract for debug.break.set pre/post: clauses "lhs op rhs" joined by &&.
    A side is a constant, a register, argN or dargN. A violated clause is a hit. */
@@ -773,6 +776,258 @@ static int         rmm_watch_hit_kind;
 static int         rmm_watch_hit_vals; /* old/new below are valid for write watches of 1, 2 or 4 bytes */
 static uint32_t    rmm_watch_hit_old;
 static uint32_t    rmm_watch_hit_new;
+
+/* -- device spaces --------------------------------------------------------------
+   A device registers named spaces, such as its VRAM or its register file, addressed by
+   device offset, with peek and poke callbacks the monitor uses while the machine is paused.
+   Guest accesses reach the watch engine only through the device's RMM_DEV_ACCESS calls,
+   which cost one test of rmm_dev_armed while no device watch or event is set. A hit is
+   recorded on the CPU thread like a memory watch hit and stops at the next instruction;
+   a count action only counts and logs, and needs no debug executor. See releasenotes.txt. */
+
+#define RMM_DEV_SPACES   32
+#define RMM_DWATCH_MAX   64
+#define RMM_DEVENT_MAX   32
+#define RMM_DEV_DECL_MAX 64
+#define RMM_DLOG_SIZE    256 /* power of two */
+
+typedef struct {
+    int             used;
+    char            name[48];
+    uint32_t        size;
+    int             unit; /* access width in bytes: 1, 2 or 4 */
+    rmm_dev_peek_fn peek;
+    rmm_dev_poke_fn poke;
+    void           *priv;
+    const char     *doc;
+} rmm_dspace_t;
+
+typedef struct {
+    int      id;
+    int      space;
+    uint32_t off;
+    uint32_t len;
+    int      kind; /* RMM_DEV_R | RMM_DEV_W */
+    int      stop; /* 1 stop, 0 count */
+    int      has_from;
+    int      has_to;
+    uint32_t from;
+    uint32_t to;
+    uint32_t hits;
+} rmm_dwatch_t;
+
+typedef struct {
+    int      id;
+    char     name[48];
+    int      stop;
+    uint32_t hits;
+    uint32_t a;
+    uint32_t b;
+} rmm_devent_t;
+
+/* One count or stop hit, oldest overwritten first. ins_eip is the accessing instruction. */
+typedef struct {
+    uint64_t tsc;
+    int      id;
+    int      space; /* -1 for an event */
+    uint32_t off;   /* event: a */
+    uint32_t val;   /* event: b */
+    uint32_t old;
+    int      kind;  /* RMM_DEV_R or RMM_DEV_W; 0 for an event */
+    int      has_old;
+    uint16_t cs_sel;
+    uint32_t ins_eip;
+} rmm_dlog_t;
+
+static rmm_dspace_t rmm_dspaces[RMM_DEV_SPACES];
+static rmm_dwatch_t rmm_dwatches[RMM_DWATCH_MAX];
+static int          rmm_dwatch_count = 0;
+static rmm_devent_t rmm_devents[RMM_DEVENT_MAX];
+static int          rmm_devent_count = 0;
+static int          rmm_dev_stops    = 0; /* stop-action watches and events: these need the debug executor */
+volatile int        rmm_dev_armed    = 0;
+static struct {
+    const char *name;
+    const char *doc;
+} rmm_dev_decl[RMM_DEV_DECL_MAX];
+static int          rmm_dev_decl_count = 0;
+static rmm_dlog_t   rmm_dlog[RMM_DLOG_SIZE];
+static uint32_t     rmm_dlog_next = 0; /* entries written, ever */
+/* the stop of the instruction in progress, CPU thread only */
+static int          rmm_dev_hit_id = 0;
+static rmm_dlog_t   rmm_dev_hit;
+static char         rmm_dev_hit_event[48];
+/* taken by rmm_debug_poll */
+static rmm_dlog_t   rmm_dev_stop;
+static char         rmm_dev_stop_event[48];
+
+static void
+rmm_dev_rearm(void)
+{
+    int stops = 0;
+
+    for (int i = 0; i < rmm_dwatch_count; i++)
+        stops += rmm_dwatches[i].stop;
+    for (int i = 0; i < rmm_devent_count; i++)
+        stops += rmm_devents[i].stop;
+    rmm_dev_stops = stops;
+    rmm_dev_armed = rmm_dwatch_count || rmm_devent_count;
+}
+
+int
+rmm_dev_space_add(const char *name, uint32_t size, int unit, rmm_dev_peek_fn peek, rmm_dev_poke_fn poke, void *priv,
+                  const char *doc)
+{
+    int free_slot = -1;
+    int dup       = 0;
+
+    if (!name || !size || !peek || ((unit != 1) && (unit != 2) && (unit != 4)))
+        return -1;
+    for (int i = 0; i < RMM_DEV_SPACES; i++) {
+        if (!rmm_dspaces[i].used) {
+            if (free_slot < 0)
+                free_slot = i;
+        } else if (!strncmp(rmm_dspaces[i].name, name, strlen(name)))
+            dup++;
+    }
+    if (free_slot < 0)
+        return -1;
+    rmm_dspace_t *sp = &rmm_dspaces[free_slot];
+    if (dup)
+        snprintf(sp->name, sizeof(sp->name), "%s#%d", name, dup + 1);
+    else
+        snprintf(sp->name, sizeof(sp->name), "%s", name);
+    sp->size = size;
+    sp->unit = unit;
+    sp->peek = peek;
+    sp->poke = poke;
+    sp->priv = priv;
+    sp->doc  = doc ? doc : "";
+    sp->used = 1;
+    return free_slot;
+}
+
+/* Device close: the space goes, and every watch on it with it. */
+void
+rmm_dev_space_remove(int h)
+{
+    if ((h < 0) || (h >= RMM_DEV_SPACES))
+        return;
+    for (int i = rmm_dwatch_count - 1; i >= 0; i--)
+        if (rmm_dwatches[i].space == h)
+            rmm_dwatches[i] = rmm_dwatches[--rmm_dwatch_count];
+    if (rmm_dev_hit_id && (rmm_dev_hit.space == h))
+        rmm_dev_hit_id = 0;
+    memset(&rmm_dspaces[h], 0, sizeof(rmm_dspace_t));
+    rmm_dev_rearm();
+}
+
+void
+rmm_dev_event_declare(const char *name, const char *doc)
+{
+    for (int i = 0; i < rmm_dev_decl_count; i++)
+        if (!strcmp(rmm_dev_decl[i].name, name))
+            return;
+    if (rmm_dev_decl_count < RMM_DEV_DECL_MAX) {
+        rmm_dev_decl[rmm_dev_decl_count].name = name;
+        rmm_dev_decl[rmm_dev_decl_count].doc  = doc ? doc : "";
+        rmm_dev_decl_count++;
+    }
+}
+
+static void
+rmm_dlog_add(const rmm_dlog_t *e)
+{
+    rmm_dlog[rmm_dlog_next & (RMM_DLOG_SIZE - 1)] = *e;
+    rmm_dlog_next++;
+}
+
+/* Little-endian value of the `len` bytes at off in space h, through its peek. */
+static uint32_t
+rmm_dev_peek_bytes(int h, uint32_t off, uint32_t len)
+{
+    const rmm_dspace_t *sp  = &rmm_dspaces[h];
+    uint32_t            v   = 0;
+    const uint32_t      u   = (uint32_t) sp->unit;
+
+    for (uint32_t j = 0; j < len; j++) {
+        const uint32_t at = off + j;
+        const uint32_t w  = sp->peek(sp->priv, at & ~(u - 1), sp->unit);
+
+        v |= ((w >> (8 * (at & (u - 1)))) & 0xff) << (8 * j);
+    }
+    return v;
+}
+
+/* CPU thread. A write is reported before the device applies it, so old is what peek sees. */
+void
+rmm_dev_access(int h, uint32_t off, int len, int kind, uint32_t val)
+{
+    if ((h < 0) || (h >= RMM_DEV_SPACES) || !rmm_dspaces[h].used)
+        return;
+    for (int i = 0; i < rmm_dwatch_count; i++) {
+        rmm_dwatch_t *w = &rmm_dwatches[i];
+        rmm_dlog_t    e;
+
+        if ((w->space != h) || !(w->kind & kind) || ((uint64_t) off >= (uint64_t) w->off + w->len) ||
+            ((uint64_t) w->off >= (uint64_t) off + (uint32_t) len))
+            continue;
+        memset(&e, 0, sizeof(e));
+        e.tsc     = tsc;
+        e.id      = w->id;
+        e.space   = h;
+        e.off     = off;
+        e.val     = val;
+        e.kind    = kind;
+        e.cs_sel  = CS;
+        e.ins_eip = cpu_state.oldpc;
+        if (kind == RMM_DEV_W) {
+            e.old     = rmm_dev_peek_bytes(h, off, (uint32_t) len);
+            e.has_old = 1;
+        }
+        if ((w->has_from && (!e.has_old || (e.old != w->from))) || (w->has_to && (val != w->to)))
+            continue; /* not the transition asked for */
+        w->hits++;
+        rmm_dlog_add(&e);
+        if (w->stop && !rmm_dev_hit_id && !rmm_watch_hit_id) {
+            rmm_dev_hit          = e;
+            rmm_dev_hit_event[0] = 0;
+            rmm_dev_hit_id       = w->id;
+            cpu_end_block_after_ins = 2;
+        }
+    }
+}
+
+/* CPU thread: a device reports a named condition, such as a method it does not model. */
+void
+rmm_dev_event(const char *name, uint32_t a, uint32_t b)
+{
+    for (int i = 0; i < rmm_devent_count; i++) {
+        rmm_devent_t *ev = &rmm_devents[i];
+        rmm_dlog_t    e;
+
+        if (strcmp(ev->name, name) && strcmp(ev->name, "*"))
+            continue;
+        ev->hits++;
+        ev->a = a;
+        ev->b = b;
+        memset(&e, 0, sizeof(e));
+        e.tsc     = tsc;
+        e.id      = ev->id;
+        e.space   = -1;
+        e.off     = a;
+        e.val     = b;
+        e.cs_sel  = CS;
+        e.ins_eip = cpu_state.oldpc;
+        rmm_dlog_add(&e);
+        if (ev->stop && !rmm_dev_hit_id && !rmm_watch_hit_id) {
+            rmm_dev_hit    = e;
+            snprintf(rmm_dev_hit_event, sizeof(rmm_dev_hit_event), "%s", name);
+            rmm_dev_hit_id = ev->id;
+            cpu_end_block_after_ins = 2;
+        }
+    }
+}
 
 /* Little-endian read of `size` bytes at a linear address; 0 if unmapped. */
 static int
@@ -1419,6 +1674,13 @@ rmm_cpu_instruction(void)
     const uint32_t lin = cs + cpu_state.pc;
 
     rmm_stop_viol = 0;
+    if (rmm_dev_hit_id) { /* the previous instruction hit a device watch or event */
+        const int id   = rmm_dev_hit_id;
+        rmm_dev_hit_id = 0;
+        rmm_dev_stop   = rmm_dev_hit;
+        memcpy(rmm_dev_stop_event, rmm_dev_hit_event, sizeof(rmm_dev_stop_event));
+        return rmm_cpu_stop(RMM_STOP_DEV, rmm_dev_hit.off, id, rmm_dev_hit.kind);
+    }
     if (rmm_watch_count) {
         if (rmm_watch_hit_id) { /* the previous instruction touched a watched range */
             const int id       = rmm_watch_hit_id;
@@ -1476,7 +1738,7 @@ rmm_cpu_instruction(void)
 static int
 rmm_debug_armed(void)
 {
-    return (rmm_bp_count > 0) || (rmm_step_left >= 0) || (rmm_watch_count > 0);
+    return (rmm_bp_count > 0) || (rmm_step_left >= 0) || (rmm_watch_count > 0) || (rmm_dev_stops > 0);
 }
 
 /* Machine paused: put the debug executor in front, or the stock one back. */
@@ -1532,13 +1794,18 @@ rmm_debug_reset(void)
 {
     int was;
 
-    if (!rmm_debug_armed() && !rmm_cpu_halted && (cpu_exec != exec386_rmm) && !rmm_wpage_count && !rmm_rpage_count)
+    if (!rmm_debug_armed() && !rmm_cpu_halted && (cpu_exec != exec386_rmm) && !rmm_wpage_count && !rmm_rpage_count &&
+        !rmm_dev_armed)
         return;
     was              = rmm_quiesce();
     rmm_bp_count     = 0;
     rmm_watch_count  = 0;
     rmm_watch_hit_id = 0;
     rmm_watch_uninstall();
+    rmm_dwatch_count = 0;
+    rmm_devent_count = 0;
+    rmm_dev_hit_id   = 0;
+    rmm_dev_rearm();
     rmm_step_left    = -1;
     rmm_stop_reason  = 0;
     rmm_cpu_halted   = 0;
@@ -1566,7 +1833,31 @@ rmm_debug_poll(void)
     rmm_exec_update(); /* a finished step with no breakpoint left: stock executor back */
 
     ev = cJSON_CreateObject();
-    cJSON_AddStringToObject(ev, "reason", (reason == RMM_STOP_BREAK) ? "breakpoint" : (reason == RMM_STOP_WATCH) ? "watchpoint" : "step");
+    cJSON_AddStringToObject(ev, "reason", (reason == RMM_STOP_BREAK)                                 ? "breakpoint"
+                                          : (reason == RMM_STOP_WATCH)                               ? "watchpoint"
+                                          : ((reason == RMM_STOP_DEV) && rmm_dev_stop_event[0])      ? "devevent"
+                                          : (reason == RMM_STOP_DEV)                                 ? "devwatch"
+                                                                                                     : "step");
+    if (reason == RMM_STOP_DEV) {
+        cJSON_AddNumberToObject(ev, "id", rmm_stop_id);
+        cJSON_AddNumberToObject(ev, "cs", rmm_dev_stop.cs_sel);
+        cJSON_AddNumberToObject(ev, "ins_eip", rmm_dev_stop.ins_eip);
+        cJSON_AddNumberToObject(ev, "eip", cpu_state.pc);
+        if (rmm_dev_stop_event[0]) {
+            cJSON_AddStringToObject(ev, "event", rmm_dev_stop_event);
+            cJSON_AddNumberToObject(ev, "a", rmm_dev_stop.off);
+            cJSON_AddNumberToObject(ev, "b", rmm_dev_stop.val);
+        } else {
+            cJSON_AddStringToObject(ev, "space", rmm_dspaces[rmm_dev_stop.space].name);
+            cJSON_AddNumberToObject(ev, "off", rmm_dev_stop.off);
+            cJSON_AddStringToObject(ev, "kind", (rmm_dev_stop.kind == RMM_DEV_R) ? "r" : "w");
+            cJSON_AddNumberToObject(ev, "new", rmm_dev_stop.val);
+            if (rmm_dev_stop.has_old)
+                cJSON_AddNumberToObject(ev, "old", rmm_dev_stop.old);
+        }
+        rmm_event("machine.stopped", ev);
+        return;
+    }
     cJSON_AddNumberToObject(ev, "addr", rmm_stop_addr);
     if (reason != RMM_STOP_STEP)
         cJSON_AddNumberToObject(ev, "id", rmm_stop_id);
@@ -3953,6 +4244,39 @@ rpc_media_list(UNUSED(cJSON *params), UNUSED(rmm_rpc_err_t *err))
     return reply;
 }
 
+/* Every attached hard disk image; a diff image adds its parent and the sectors it holds. */
+static cJSON *
+rpc_disk_list(UNUSED(cJSON *params), UNUSED(rmm_rpc_err_t *err))
+{
+    static const char *formats[] = { "raw", "hdi", "hdx", "vhd", "diff" };
+    cJSON             *list      = cJSON_CreateArray();
+    cJSON             *reply     = cJSON_CreateObject();
+
+    for (int id = 0; id < HDD_NUM; id++) {
+        cJSON      *entry;
+        const char *parent;
+        uint64_t    held;
+        uint64_t    sectors;
+        uint8_t     type;
+
+        if (!hdd_image_is_loaded(id))
+            continue;
+        type  = hdd_image_get_type(id);
+        entry = cJSON_CreateObject();
+        cJSON_AddNumberToObject(entry, "id", id);
+        cJSON_AddStringToObject(entry, "path", hdd[id].fn);
+        cJSON_AddStringToObject(entry, "format", (type < (sizeof(formats) / sizeof(formats[0]))) ? formats[type] : "?");
+        cJSON_AddNumberToObject(entry, "sectors", (double) hdd_image_get_last_sector(id) + 1);
+        if (hdd_image_diff_info(id, &parent, &held, &sectors)) {
+            cJSON_AddStringToObject(entry, "parent", parent);
+            cJSON_AddNumberToObject(entry, "held", (double) held);
+        }
+        cJSON_AddItemToArray(list, entry);
+    }
+    cJSON_AddItemToObject(reply, "disks", list);
+    return reply;
+}
+
 static void
 rmm_media_event(int dev, int slot, const char *path)
 {
@@ -4430,6 +4754,377 @@ rpc_debug_watch_list(UNUSED(cJSON *params), UNUSED(rmm_rpc_err_t *err))
     return reply;
 }
 
+/* -- device spaces: methods ---------------------------------------------------- */
+
+static int
+rpc_dev_space(cJSON *params, rmm_rpc_err_t *err)
+{
+    const char *name = rpc_string(params, "space", err);
+
+    if (!name)
+        return -1;
+    for (int i = 0; i < RMM_DEV_SPACES; i++)
+        if (rmm_dspaces[i].used && !strcmp(rmm_dspaces[i].name, name))
+            return i;
+    rpc_fail(err, RMM_E_NO_SLOT, "no device space '%s'; dev.spaces lists them", name);
+    return -1;
+}
+
+/* off/len inside the space, both multiples of its unit. */
+static int
+rpc_dev_span(const rmm_dspace_t *sp, uint32_t off, uint32_t len, rmm_rpc_err_t *err)
+{
+    if ((len == 0) || ((uint64_t) off + len > sp->size)) {
+        rpc_fail(err, RPC_INVALID_PARAMS, "range %#x+%#x is outside %s, size %#x", off, len, sp->name, sp->size);
+        return 0;
+    }
+    if ((off | len) & (uint32_t) (sp->unit - 1)) {
+        rpc_fail(err, RPC_INVALID_PARAMS, "%s is accessed %d bytes at a time: off and len must be multiples of %d",
+                 sp->name, sp->unit, sp->unit);
+        return 0;
+    }
+    return 1;
+}
+
+static cJSON *
+rpc_dev_spaces(UNUSED(cJSON *params), UNUSED(rmm_rpc_err_t *err))
+{
+    cJSON *list  = cJSON_CreateArray();
+    cJSON *evs   = cJSON_CreateArray();
+    cJSON *reply = cJSON_CreateObject();
+
+    for (int i = 0; i < RMM_DEV_SPACES; i++) {
+        if (!rmm_dspaces[i].used)
+            continue;
+        cJSON *entry = cJSON_CreateObject();
+        cJSON_AddStringToObject(entry, "name", rmm_dspaces[i].name);
+        cJSON_AddNumberToObject(entry, "size", rmm_dspaces[i].size);
+        cJSON_AddNumberToObject(entry, "unit", rmm_dspaces[i].unit);
+        cJSON_AddBoolToObject(entry, "writable", rmm_dspaces[i].poke != NULL);
+        cJSON_AddStringToObject(entry, "doc", rmm_dspaces[i].doc);
+        cJSON_AddItemToArray(list, entry);
+    }
+    for (int i = 0; i < rmm_dev_decl_count; i++) {
+        cJSON *entry = cJSON_CreateObject();
+        cJSON_AddStringToObject(entry, "name", rmm_dev_decl[i].name);
+        cJSON_AddStringToObject(entry, "doc", rmm_dev_decl[i].doc);
+        cJSON_AddItemToArray(evs, entry);
+    }
+    cJSON_AddItemToObject(reply, "spaces", list);
+    cJSON_AddItemToObject(reply, "events", evs);
+    return reply;
+}
+
+static cJSON *
+rpc_dev_read(cJSON *params, rmm_rpc_err_t *err)
+{
+    int                 h;
+    uint32_t            off;
+    uint32_t            len;
+    const rmm_dspace_t *sp;
+    char                hex[RMM_MEM_MAX * 2 + 1];
+    cJSON              *reply;
+
+    if ((h = rpc_dev_space(params, err)) < 0)
+        return NULL;
+    sp = &rmm_dspaces[h];
+    if (!rpc_uint(params, "off", 4294967295.0, &off, 1, err) || !rpc_uint(params, "len", RMM_MEM_MAX, &len, 1, err) ||
+        !rpc_dev_span(sp, off, len, err) || !rpc_need_paused(err))
+        return NULL;
+    for (uint32_t i = 0; i < len; i += (uint32_t) sp->unit) {
+        const uint32_t v = sp->peek(sp->priv, off + i, sp->unit);
+        for (int j = 0; j < sp->unit; j++)
+            sprintf(&hex[(i + (uint32_t) j) * 2], "%02x", (v >> (8 * j)) & 0xff);
+    }
+    reply = cJSON_CreateObject();
+    cJSON_AddStringToObject(reply, "space", sp->name);
+    cJSON_AddNumberToObject(reply, "off", off);
+    cJSON_AddNumberToObject(reply, "len", len);
+    cJSON_AddStringToObject(reply, "data", hex);
+    return reply;
+}
+
+static cJSON *
+rpc_dev_write(cJSON *params, rmm_rpc_err_t *err)
+{
+    int                 h;
+    uint32_t            off;
+    const char         *hexp;
+    size_t              hlen;
+    uint32_t            len;
+    const rmm_dspace_t *sp;
+    uint8_t             data[RMM_MEM_MAX];
+    cJSON              *reply;
+
+    if ((h = rpc_dev_space(params, err)) < 0)
+        return NULL;
+    sp = &rmm_dspaces[h];
+    if (!sp->poke)
+        return rpc_fail(err, RMM_E_BUSY, "%s is read-only", sp->name);
+    if (!rpc_uint(params, "off", 4294967295.0, &off, 1, err) || !(hexp = rpc_string(params, "data", err)))
+        return NULL;
+    hlen = strlen(hexp);
+    if ((hlen == 0) || (hlen & 1) || (hlen > RMM_MEM_MAX * 2))
+        return rpc_fail(err, RPC_INVALID_PARAMS, "'data' must be 1..%d bytes of hex digit pairs", RMM_MEM_MAX);
+    len = (uint32_t) (hlen / 2);
+    for (uint32_t i = 0; i < len; i++) {
+        const int hi = rmm_hexval(hexp[i * 2]);
+        const int lo = rmm_hexval(hexp[i * 2 + 1]);
+        if ((hi < 0) || (lo < 0))
+            return rpc_fail(err, RPC_INVALID_PARAMS, "'data' must be hex digits");
+        data[i] = (uint8_t) ((hi << 4) | lo);
+    }
+    if (!rpc_dev_span(sp, off, len, err) || !rpc_need_paused(err))
+        return NULL;
+    for (uint32_t i = 0; i < len; i += (uint32_t) sp->unit) {
+        uint32_t v = 0;
+        for (int j = 0; j < sp->unit; j++)
+            v |= (uint32_t) data[i + (uint32_t) j] << (8 * j);
+        sp->poke(sp->priv, off + i, v, sp->unit);
+    }
+    reply = cJSON_CreateObject();
+    cJSON_AddStringToObject(reply, "space", sp->name);
+    cJSON_AddNumberToObject(reply, "off", off);
+    cJSON_AddNumberToObject(reply, "len", len);
+    return reply;
+}
+
+/* action stop or count; 1 = stop. */
+static int
+rpc_dev_action(cJSON *params, int *stop, rmm_rpc_err_t *err)
+{
+    const char *text;
+
+    *stop = 1;
+    if (!cJSON_GetObjectItemCaseSensitive(params, "action"))
+        return 1;
+    if (!(text = rpc_string(params, "action", err)))
+        return 0;
+    if (!strcmp(text, "count"))
+        *stop = 0;
+    else if (strcmp(text, "stop"))
+        return !!rpc_fail(err, RPC_INVALID_PARAMS, "'action' must be stop or count");
+    return 1;
+}
+
+static int
+rpc_dev_install(int stop, rmm_rpc_err_t *err)
+{
+    return !stop || rpc_need_debug_cpu(err);
+}
+
+static cJSON *
+rpc_dev_watch_set(cJSON *params, rmm_rpc_err_t *err)
+{
+    int          h;
+    uint32_t     len;
+    const char  *kind_text;
+    int          was;
+    rmm_dwatch_t nw;
+    cJSON       *reply;
+
+    memset(&nw, 0, sizeof(nw));
+    if ((h = rpc_dev_space(params, err)) < 0)
+        return NULL;
+    if (!rpc_uint(params, "off", 4294967295.0, &nw.off, 1, err) || !rpc_uint(params, "len", 4294967295.0, &len, 1, err) ||
+        !(kind_text = rpc_string(params, "kind", err)))
+        return NULL;
+    if (!strcmp(kind_text, "r"))
+        nw.kind = RMM_DEV_R;
+    else if (!strcmp(kind_text, "w"))
+        nw.kind = RMM_DEV_W;
+    else if (!strcmp(kind_text, "rw"))
+        nw.kind = RMM_DEV_R | RMM_DEV_W;
+    else
+        return rpc_fail(err, RPC_INVALID_PARAMS, "'kind' must be r, w or rw");
+    if ((len == 0) || ((uint64_t) nw.off + len > rmm_dspaces[h].size))
+        return rpc_fail(err, RPC_INVALID_PARAMS, "range is outside %s, size %#x", rmm_dspaces[h].name, rmm_dspaces[h].size);
+    nw.len = len;
+    if (cJSON_GetObjectItemCaseSensitive(params, "from")) {
+        if (!rpc_uint(params, "from", 4294967295.0, &nw.from, 1, err))
+            return NULL;
+        nw.has_from = 1;
+    }
+    if (cJSON_GetObjectItemCaseSensitive(params, "to")) {
+        if (!rpc_uint(params, "to", 4294967295.0, &nw.to, 1, err))
+            return NULL;
+        nw.has_to = 1;
+    }
+    if ((nw.has_from || nw.has_to) && (nw.kind != RMM_DEV_W))
+        return rpc_fail(err, RPC_INVALID_PARAMS, "from/to need kind w");
+    if (!rpc_dev_action(params, &nw.stop, err) || !rpc_dev_install(nw.stop, err))
+        return NULL;
+    if (rmm_dwatch_count >= RMM_DWATCH_MAX)
+        return rpc_fail(err, RMM_E_BUSY, "at most %d device watches", RMM_DWATCH_MAX);
+    was      = rmm_quiesce();
+    nw.id    = rmm_bp_next_id++;
+    nw.space = h;
+    rmm_dwatches[rmm_dwatch_count++] = nw;
+    rmm_dev_rearm();
+    rmm_exec_update();
+    rmm_unquiesce(was);
+    reply = cJSON_CreateObject();
+    cJSON_AddNumberToObject(reply, "id", nw.id);
+    return reply;
+}
+
+static cJSON *
+rpc_dev_clear(cJSON *params, int events, rmm_rpc_err_t *err)
+{
+    uint32_t id;
+    int      was;
+    int     *count = events ? &rmm_devent_count : &rmm_dwatch_count;
+
+    if (!rpc_uint(params, "id", 2147483647.0, &id, 1, err))
+        return NULL;
+    for (int i = 0; i < *count; i++) {
+        if ((events ? rmm_devents[i].id : rmm_dwatches[i].id) != (int) id)
+            continue;
+        was = rmm_quiesce();
+        if (events)
+            rmm_devents[i] = rmm_devents[--rmm_devent_count];
+        else
+            rmm_dwatches[i] = rmm_dwatches[--rmm_dwatch_count];
+        if (rmm_dev_hit_id == (int) id)
+            rmm_dev_hit_id = 0;
+        rmm_dev_rearm();
+        rmm_exec_update();
+        rmm_unquiesce(was);
+        return cJSON_CreateObject();
+    }
+    return rpc_fail(err, RPC_INVALID_PARAMS, "no device %s %u", events ? "event" : "watch", id);
+}
+
+static cJSON *
+rpc_dev_watch_clear(cJSON *params, rmm_rpc_err_t *err)
+{
+    return rpc_dev_clear(params, 0, err);
+}
+
+static cJSON *
+rpc_dev_event_clear(cJSON *params, rmm_rpc_err_t *err)
+{
+    return rpc_dev_clear(params, 1, err);
+}
+
+static cJSON *
+rpc_dev_watch_list(UNUSED(cJSON *params), UNUSED(rmm_rpc_err_t *err))
+{
+    cJSON *list  = cJSON_CreateArray();
+    cJSON *reply = cJSON_CreateObject();
+
+    for (int i = 0; i < rmm_dwatch_count; i++) {
+        const rmm_dwatch_t *w     = &rmm_dwatches[i];
+        cJSON              *entry = cJSON_CreateObject();
+        cJSON_AddNumberToObject(entry, "id", w->id);
+        cJSON_AddStringToObject(entry, "space", rmm_dspaces[w->space].name);
+        cJSON_AddNumberToObject(entry, "off", w->off);
+        cJSON_AddNumberToObject(entry, "len", w->len);
+        cJSON_AddStringToObject(entry, "kind", (w->kind == RMM_DEV_R) ? "r" : (w->kind == RMM_DEV_W) ? "w" : "rw");
+        cJSON_AddStringToObject(entry, "action", w->stop ? "stop" : "count");
+        cJSON_AddNumberToObject(entry, "hits", w->hits);
+        if (w->has_from)
+            cJSON_AddNumberToObject(entry, "from", w->from);
+        if (w->has_to)
+            cJSON_AddNumberToObject(entry, "to", w->to);
+        cJSON_AddItemToArray(list, entry);
+    }
+    cJSON_AddItemToObject(reply, "watches", list);
+    return reply;
+}
+
+static cJSON *
+rpc_dev_event_set(cJSON *params, rmm_rpc_err_t *err)
+{
+    const char  *name;
+    int          was;
+    rmm_devent_t ne;
+    cJSON       *reply;
+
+    memset(&ne, 0, sizeof(ne));
+    if (!(name = rpc_string(params, "name", err)))
+        return NULL;
+    if (!name[0] || (strlen(name) >= sizeof(ne.name)))
+        return rpc_fail(err, RPC_INVALID_PARAMS, "'name' must be 1..%d characters; * is every event", (int) sizeof(ne.name) - 1);
+    if (!rpc_dev_action(params, &ne.stop, err) || !rpc_dev_install(ne.stop, err))
+        return NULL;
+    if (rmm_devent_count >= RMM_DEVENT_MAX)
+        return rpc_fail(err, RMM_E_BUSY, "at most %d device event rules", RMM_DEVENT_MAX);
+    snprintf(ne.name, sizeof(ne.name), "%s", name);
+    was   = rmm_quiesce();
+    ne.id = rmm_bp_next_id++;
+    rmm_devents[rmm_devent_count++] = ne;
+    rmm_dev_rearm();
+    rmm_exec_update();
+    rmm_unquiesce(was);
+    reply = cJSON_CreateObject();
+    cJSON_AddNumberToObject(reply, "id", ne.id);
+    return reply;
+}
+
+static cJSON *
+rpc_dev_event_list(UNUSED(cJSON *params), UNUSED(rmm_rpc_err_t *err))
+{
+    cJSON *list  = cJSON_CreateArray();
+    cJSON *reply = cJSON_CreateObject();
+
+    for (int i = 0; i < rmm_devent_count; i++) {
+        const rmm_devent_t *ev    = &rmm_devents[i];
+        cJSON              *entry = cJSON_CreateObject();
+        cJSON_AddNumberToObject(entry, "id", ev->id);
+        cJSON_AddStringToObject(entry, "name", ev->name);
+        cJSON_AddStringToObject(entry, "action", ev->stop ? "stop" : "count");
+        cJSON_AddNumberToObject(entry, "hits", ev->hits);
+        cJSON_AddNumberToObject(entry, "a", ev->a);
+        cJSON_AddNumberToObject(entry, "b", ev->b);
+        cJSON_AddItemToArray(list, entry);
+    }
+    cJSON_AddItemToObject(reply, "rules", list);
+    return reply;
+}
+
+/* dev.log: the newest hits first, up to max; total counts every hit ever logged. */
+static cJSON *
+rpc_dev_log(cJSON *params, rmm_rpc_err_t *err)
+{
+    uint32_t max = RMM_DLOG_SIZE;
+    uint32_t n;
+    cJSON   *list;
+    cJSON   *reply;
+
+    if (cJSON_GetObjectItemCaseSensitive(params, "max") && !rpc_uint(params, "max", RMM_DLOG_SIZE, &max, 1, err))
+        return NULL;
+    if (!rpc_need_paused(err))
+        return NULL;
+    n     = (rmm_dlog_next < RMM_DLOG_SIZE) ? rmm_dlog_next : RMM_DLOG_SIZE;
+    n     = (n < max) ? n : max;
+    list  = cJSON_CreateArray();
+    reply = cJSON_CreateObject();
+    for (uint32_t i = 0; i < n; i++) {
+        const rmm_dlog_t *e     = &rmm_dlog[(rmm_dlog_next - 1 - i) & (RMM_DLOG_SIZE - 1)];
+        cJSON            *entry = cJSON_CreateObject();
+        cJSON_AddNumberToObject(entry, "id", e->id);
+        cJSON_AddNumberToObject(entry, "tsc", (double) e->tsc);
+        cJSON_AddNumberToObject(entry, "cs", e->cs_sel);
+        cJSON_AddNumberToObject(entry, "ins_eip", e->ins_eip);
+        if (e->space < 0) {
+            cJSON_AddNumberToObject(entry, "a", e->off);
+            cJSON_AddNumberToObject(entry, "b", e->val);
+        } else {
+            cJSON_AddStringToObject(entry, "space", rmm_dspaces[e->space].used ? rmm_dspaces[e->space].name : "");
+            cJSON_AddNumberToObject(entry, "off", e->off);
+            cJSON_AddStringToObject(entry, "kind", (e->kind == RMM_DEV_R) ? "r" : "w");
+            cJSON_AddNumberToObject(entry, "new", e->val);
+            if (e->has_old)
+                cJSON_AddNumberToObject(entry, "old", e->old);
+        }
+        cJSON_AddItemToArray(list, entry);
+    }
+    cJSON_AddItemToObject(reply, "entries", list);
+    cJSON_AddNumberToObject(reply, "total", rmm_dlog_next);
+    return reply;
+}
+
 /* -- snapshots: rmm_snap.c ----------------------------------------------------- */
 
 static const char *
@@ -4525,13 +5220,14 @@ rpc_snapshot_export(cJSON *params, rmm_rpc_err_t *err)
 {
     const char *tag  = rpc_tag(params, err);
     const char *path = tag ? rpc_string(params, "path", err) : NULL;
+    cJSON      *bj   = cJSON_GetObjectItemCaseSensitive(params, "bases");
     int         code;
 
     if (!path || !rpc_need_paused(err))
         return NULL;
     if (!path[0])
         return rpc_fail(err, RPC_INVALID_PARAMS, "'path' must not be empty");
-    if ((code = rmm_snap_export(tag, path, err->msg, sizeof(err->msg))) != 0) {
+    if ((code = rmm_snap_export(tag, path, cJSON_IsTrue(bj), err->msg, sizeof(err->msg))) != 0) {
         err->code = code;
         return NULL;
     }
@@ -4539,13 +5235,16 @@ rpc_snapshot_export(cJSON *params, rmm_rpc_err_t *err)
 }
 
 /* Reads a snapshot file into a slot, its own tag or 'tag'; restore=true restores it
-   too. Pauses first if running; leaves the machine paused. */
+   too. rebase=true first writes the file's base blocks into this machine's hard disk images,
+   for a copy of the images taken when the file was exported with bases; it needs restore.
+   Pauses first if running; leaves the machine paused. */
 static cJSON *
 rpc_snapshot_load(cJSON *params, rmm_rpc_err_t *err)
 {
     const char *path = rpc_string(params, "path", err);
     cJSON      *tj   = cJSON_GetObjectItemCaseSensitive(params, "tag");
     cJSON      *rj   = cJSON_GetObjectItemCaseSensitive(params, "restore");
+    cJSON      *bj   = cJSON_GetObjectItemCaseSensitive(params, "rebase");
     const char *tag  = NULL;
     char        got[64];
     int         code;
@@ -4555,9 +5254,11 @@ rpc_snapshot_load(cJSON *params, rmm_rpc_err_t *err)
         return NULL;
     if (tj && !(tag = rpc_tag(params, err)))
         return NULL;
+    if (cJSON_IsTrue(bj) && rj && !cJSON_IsTrue(rj))
+        return rpc_fail(err, RPC_INVALID_PARAMS, "rebase changes the disks under the guest, so it needs restore");
     if (!dopause && !rmm_machine_run(0))
         return rpc_fail(err, -32603, "pause did not take effect");
-    if ((code = rmm_snap_load(path, tag, got, sizeof(got), err->msg, sizeof(err->msg))) != 0) {
+    if ((code = rmm_snap_load(path, tag, cJSON_IsTrue(bj), got, sizeof(got), err->msg, sizeof(err->msg))) != 0) {
         err->code = code;
         return NULL;
     }
@@ -4826,6 +5527,10 @@ static const rmm_method_t rmm_methods[] = {
       .fn      = rpc_media_list,
       .returns = "slots",
       .doc     = "removable media slots and their images" },
+    { .name    = "disk.list",
+      .fn      = rpc_disk_list,
+      .returns = "disks",
+      .doc     = "attached hard disk images: path, format, and for a diff image its parent and the sectors it holds" },
     { .name = "mem.info", .fn = rpc_mem_info, .returns = "ram_kb", .doc = "RAM size" },
     { .name    = "io.read",
       .fn      = rpc_io_read,
@@ -4917,6 +5622,56 @@ static const rmm_method_t rmm_methods[] = {
       .doc = "clear a watchpoint" },
     { .name = "debug.watch.list", .fn = rpc_debug_watch_list, .returns = "watchpoints",
       .doc = "watchpoints" },
+    { .name    = "dev.spaces",
+      .fn      = rpc_dev_spaces,
+      .returns = "spaces events",
+      .doc     = "device spaces a device registered, with size, access unit and doc, and the event names "
+                 "devices raise" },
+    { .name    = "dev.read",
+      .fn      = rpc_dev_read,
+      .params  = "space:string off:int len:int",
+      .returns = "space off len data",
+      .flags   = RMM_MF_PAUSED,
+      .errors  = RMM_ERR(NO_SLOT),
+      .doc     = "read a device space by device offset through the device's peek, without side effects; "
+                 "off and len are multiples of the space's unit" },
+    { .name    = "dev.write",
+      .fn      = rpc_dev_write,
+      .params  = "space:string off:int data:hex",
+      .returns = "space off len",
+      .flags   = RMM_MF_PAUSED,
+      .errors  = RMM_ERR(NO_SLOT) " " RMM_ERR(BUSY),
+      .doc     = "write a device space through the device's poke, as the guest would: a register write "
+                 "has its effects" },
+    { .name    = "dev.watch.set",
+      .fn      = rpc_dev_watch_set,
+      .params  = "space:string off:int len:int kind:string=r|w|rw from:int? to:int? "
+                 "action:string?=stop|count",
+      .returns = "id",
+      .errors  = RMM_ERR(NO_SLOT) " " RMM_ERR(BUSY),
+      .doc     = "watch guest accesses to a device-space range; from/to filter writes by the value "
+                 "before and after; stop pauses after the accessing instruction, count only counts and "
+                 "logs to dev.log" },
+    { .name = "dev.watch.clear", .fn = rpc_dev_watch_clear, .params = "id:int",
+      .doc = "clear a device watch" },
+    { .name = "dev.watch.list", .fn = rpc_dev_watch_list, .returns = "watches",
+      .doc = "device watches with their hit counts" },
+    { .name    = "dev.event.set",
+      .fn      = rpc_dev_event_set,
+      .params  = "name:string action:string?=stop|count",
+      .returns = "id",
+      .errors  = RMM_ERR(BUSY),
+      .doc     = "act on a named device event, such as nv15.fifo.unmodelled; * matches every event" },
+    { .name = "dev.event.clear", .fn = rpc_dev_event_clear, .params = "id:int",
+      .doc = "clear a device event rule" },
+    { .name = "dev.event.list", .fn = rpc_dev_event_list, .returns = "rules",
+      .doc = "device event rules with their hit counts and the last a, b" },
+    { .name    = "dev.log",
+      .fn      = rpc_dev_log,
+      .params  = "max:int?",
+      .returns = "entries total",
+      .flags   = RMM_MF_PAUSED,
+      .doc     = "the newest device watch and event hits, up to 256, with cs and the accessing eip" },
     { .name    = "snapshot.save",
       .fn      = rpc_snapshot_save,
       .params  = "tag:string",
@@ -4944,16 +5699,16 @@ static const rmm_method_t rmm_methods[] = {
       .doc     = "wait for the writer to put every snapshot on disk" },
     { .name    = "snapshot.export",
       .fn      = rpc_snapshot_export,
-      .params  = "tag:string path:string",
+      .params  = "tag:string path:string bases:bool?",
       .flags   = RMM_MF_PAUSED,
       .errors  = RMM_ERR(NO_SNAP) " " RMM_ERR(SNAP_FAIL),
-      .doc     = "write a snapshot to one file on the 86Box host" },
+      .doc     = "write a snapshot to one file on the 86Box host; bases lets a copy of the disks taken now load it" },
     { .name    = "snapshot.load",
       .fn      = rpc_snapshot_load,
-      .params  = "path:string tag:string? restore:bool?",
+      .params  = "path:string tag:string? restore:bool? rebase:bool?",
       .returns = "tag",
       .errors  = RMM_ERR(SNAP_FAIL),
-      .doc     = "read a snapshot file into a slot and restore it (pauses first)" },
+      .doc     = "read a snapshot file into a slot and restore it (pauses first); rebase for a copy's disks" },
     { .name    = "snapshot.ptrscan",
       .fn      = rpc_snapshot_ptrscan,
       .returns = "hits total",
@@ -4991,9 +5746,11 @@ static const struct {
     const char *doc;
 } rmm_events[] = {
     { "machine.stopped",
-      "reason:string=pause|breakpoint|watchpoint|step addr:int? id:int? kind:string?=r|w eip:int? old:int? "
-      "new:int? rule:int? src:int? violation:string?=pre|post clause:int? lhs:int? rhs:int?",
-      "the guest stopped: a pause, a breakpoint, a watchpoint or the end of a step" },
+      "reason:string=pause|breakpoint|watchpoint|step|devwatch|devevent addr:int? id:int? kind:string?=r|w "
+      "eip:int? old:int? new:int? rule:int? src:int? violation:string?=pre|post clause:int? lhs:int? rhs:int? "
+      "space:string? off:int? cs:int? ins_eip:int? event:string? a:int? b:int?",
+      "the guest stopped: a pause, a breakpoint, a watchpoint, the end of a step, a device watch or a "
+      "device event" },
     { "machine.resumed", "", "the guest is running again" },
     { "machine.reset", "hard:bool", "a hard reset finished" },
     { "machine.exit", "", "86Box is powering off; the socket closes next" },
@@ -5524,8 +6281,8 @@ rmm_cmd_snapfile(const char *verb, char *args)
         return;
     }
     if (tag)
-        code = rmm_snap_export(tag, path, why, sizeof(why));
-    else if (!(code = rmm_snap_load(path, NULL, got, sizeof(got), why, sizeof(why)))) {
+        code = rmm_snap_export(tag, path, 0, why, sizeof(why));
+    else if (!(code = rmm_snap_load(path, NULL, 0, got, sizeof(got), why, sizeof(why)))) {
         rmm_watch_uninstall();
         code = rmm_snap_restore(got, why, sizeof(why));
         if (rmm_watch_count)

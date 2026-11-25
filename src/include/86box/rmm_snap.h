@@ -78,7 +78,12 @@ extern void        hdd_image_rmm_disarm(void);
 extern int         hdd_image_rmm_hash(void *disks, char *why, size_t n);
 extern uint64_t    hdd_image_rmm_file_len(const void *disks);
 extern int         hdd_image_rmm_write(const void *disks, FILE *f);
-extern void       *hdd_image_rmm_import(FILE *f, uint64_t len, char *why, size_t n);
+extern void       *hdd_image_rmm_import(FILE *f, uint64_t len, int rebased, char *why, size_t n);
+/* Base blocks: what every block the overlay holds was before the guest first wrote it, so a copy of
+   the images taken now can be turned back into the images the snapshots are based on. */
+extern uint64_t    hdd_image_rmm_base_len(void);
+extern int         hdd_image_rmm_base_write(FILE *f);
+extern int         hdd_image_rmm_rebase(FILE *f, uint64_t len, char *why, size_t n);
 /* One line per drive appended to out, e.g. "fdd 0 raw 1474560 rw". */
 extern void        fdd_rmm_snap_ident(char *out, size_t n);
 extern void        cdrom_rmm_snap_ident(char *out, size_t n);
@@ -523,8 +528,11 @@ extern int         rmm_snap_slots(void);
 extern const char *rmm_snap_tag(int i, uint64_t *tsc);
 /* Snapshot files: export writes tag to path; load reads one into slot tag without
    changing the machine. */
-extern int         rmm_snap_export(const char *tag, const char *path, char *why, size_t n);
-extern int         rmm_snap_load(const char *path, const char *tag, char *tag_out, size_t tn, char *why, size_t n);
+/* bases adds the disk overlay's base blocks, so a copy of the images taken now can load the file;
+   rebase writes a file's base blocks into this process's images first, which a copy needs. */
+extern int         rmm_snap_export(const char *tag, const char *path, int bases, char *why, size_t n);
+extern int         rmm_snap_load(const char *path, const char *tag, int rebase, char *tag_out, size_t tn, char *why,
+                                 size_t n);
 
 /* Async writer. state is memory, queued, writing, disk or error. */
 extern const char *rmm_snap_state_name(int i, uint64_t *bytes);

@@ -829,6 +829,10 @@ main(int argc, char *argv[])
 
         if (fast_forward_on_start)
             runctl_set_mode(RUN_MODE_FAST);
+#ifdef USE_RMM
+        if (rmm_start_paused_cmdline)
+            runctl_pause(RUN_PAUSE_USER);
+#endif
 
         cpu_thread_running = true;
         runctl_thread_starting();

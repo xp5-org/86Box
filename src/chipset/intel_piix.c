@@ -309,8 +309,10 @@ piix_trap_update_devctl(piix_t *dev, uint8_t trap_id, uint8_t dev_id,
     piix_io_trap_t *trap = &dev->io_traps[trap_id];
     enable               = (dev->acpi->regs.devctl & devctl_mask) && enable;
 
-    /* Set up Device I/O traps dynamically. */
-    if (enable && !trap->trap) {
+    /* Set up Device I/O traps dynamically. A slot holding the placeholder from piix_traps_init()
+       gets its real trap here. */
+    if (enable && (!trap->trap || !trap->dev)) {
+        io_trap_remove(trap->trap);
         trap->dev      = dev;
         trap->trap     = io_trap_add((dev_id <= 3) ? piix_trap_io_ide : piix_trap_io, trap);
         trap->dev_id   = dev_id;
@@ -327,6 +329,16 @@ piix_trap_update_devctl(piix_t *dev, uint8_t trap_id, uint8_t dev_id,
 
     /* Remap I/O trap. */
     io_trap_remap(trap->trap, enable, addr, size);
+}
+
+/* Every trap slot holds a disabled placeholder from power on, so the set of allocated traps does
+   not depend on what the guest enabled: a snapshot taken in one process lays out in another. */
+static void
+piix_traps_init(piix_t *dev)
+{
+    for (int i = 0; i < (int) (sizeof(dev->io_traps) / sizeof(dev->io_traps[0])); i++)
+        if (!dev->io_traps[i].trap)
+            dev->io_traps[i].trap = io_trap_add(piix_trap_io, &dev->io_traps[i]);
 }
 
 static void
@@ -1897,6 +1909,7 @@ piix_init(const device_t *info)
         else
             acpi_set_gpireg2_default(dev->acpi, (dev->type > 4) ? 0xf1 : 0xdd);
         acpi_set_trap_update(dev->acpi, piix_trap_update, dev);
+        piix_traps_init(dev);
         if (dev->type > 4)
             acpi_set_usb_sts_w1c(dev->acpi, 1);
         /* The 82371AB's throttling, before the PIIX4E's (PIIX4

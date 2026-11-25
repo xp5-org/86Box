@@ -25,6 +25,7 @@
 #include <time.h>
 #include <wchar.h>
 #include <errno.h>
+#include <sys/stat.h>
 #if defined(__unix__) || defined(__APPLE__)
 #include <unistd.h>
 #endif
@@ -45,22 +46,56 @@
 #define HDD_IMAGE_HDI 1
 #define HDD_IMAGE_HDX 2
 #define HDD_IMAGE_VHD 3
+#define HDD_IMAGE_DIFF 4
 
 typedef struct hdd_image_t {
-    FILE     *file; /* Used for HDD_IMAGE_RAW, HDD_IMAGE_HDI, and HDD_IMAGE_HDX. */
+    FILE     *file; /* Used for HDD_IMAGE_RAW, HDD_IMAGE_HDI, HDD_IMAGE_HDX, and the diff file of HDD_IMAGE_DIFF. */
     MVHDMeta *vhd;  /* Used for HDD_IMAGE_VHD. */
     uint32_t  base;
     uint32_t  pos;
     uint32_t  last_sector;
-    uint8_t   type; /* HDD_IMAGE_RAW, HDD_IMAGE_HDI, HDD_IMAGE_HDX, or HDD_IMAGE_VHD */
+    uint8_t   type; /* HDD_IMAGE_RAW, HDD_IMAGE_HDI, HDD_IMAGE_HDX, HDD_IMAGE_VHD, or HDD_IMAGE_DIFF */
     uint8_t   loaded;
     uint8_t   is_block_device; /* 1 if this is a raw block device (e.g., /dev/disk4s1) */
     plat_device_vol_locked_t *locked_drives;
+    /* HDD_IMAGE_DIFF: a raw parent image several machines share read only, and per machine a sparse
+       file that holds every sector the machine wrote, with one map bit per sector. */
+    FILE     *parent;
+    char     *parent_fn;
+    uint8_t  *map;
+    uint64_t  map_off;
+    uint64_t  data_off;
+    uint64_t  diff_sectors;
+    uint64_t  held;
 } hdd_image_t;
 
 hdd_image_t hdd_images[HDD_SLOTS];
 
 static char  empty_sector[512];
+
+/* The header of a diff image, little endian, 4096 bytes; the map follows at map_off, sector N's data
+   at data_off + N * 512. parent is absolute, or relative to the diff file's folder. A parent whose
+   size or modification time differs from the header's is refused: the diff only means anything on
+   top of the bytes it was made beside. */
+#define HDD_DIFF_MAGIC   "86BXDIFF"
+#define HDD_DIFF_VERSION 1
+typedef struct {
+    char     magic[8];
+    uint32_t version;
+    uint32_t hdr_size;
+    uint64_t sectors;
+    uint64_t map_off;
+    uint64_t data_off;
+    uint64_t parent_size;
+    int64_t  parent_mtime; /* seconds; 0 skips the check */
+    uint8_t  reserved[8];
+    char     parent[4032];
+} hdd_diff_hdr_t;
+
+static int  hdd_diff_load(int id, const char *fn);
+static void hdd_diff_free(uint8_t id);
+static int  hdd_diff_read(uint8_t id, uint32_t sector, uint32_t count, uint8_t *buffer);
+static int  hdd_diff_write(uint8_t id, uint32_t sector, uint32_t count, const uint8_t *buffer);
 
 #ifdef USE_RMM
 /* Monitor snapshot overlay, at the end of this file. */
@@ -153,6 +188,21 @@ image_is_vhd(const char *s, int check_signature)
             return 1;
     } else
         return 0;
+}
+
+/* A diff image is told by its magic, whatever its extension. */
+static int
+image_is_diff(const char *s)
+{
+    char  magic[8];
+    FILE *fp = plat_fopen(s, "rb");
+    int   ret;
+
+    if (!fp)
+        return 0;
+    ret = (fread(magic, 1, sizeof(magic), fp) == sizeof(magic)) && !memcmp(magic, HDD_DIFF_MAGIC, sizeof(magic));
+    fclose(fp);
+    return ret;
 }
 
 void
@@ -310,6 +360,7 @@ hdd_image_load(int id)
             mvhd_close(hdd_images[id].vhd);
             hdd_images[id].vhd = NULL;
         }
+        hdd_diff_free(id);
         hdd_images[id].loaded = 0;
     }
 
@@ -367,6 +418,8 @@ hdd_image_load(int id)
         memset(hdd[id].fn, 0, sizeof(hdd[id].fn));
         goto fail_raw;
     }
+    if (image_is_diff(fn))
+        return hdd_diff_load(id, fn);
     hdd_images[id].file = plat_fopen(fn, "rb+");
     if (hdd_images[id].file == NULL) {
         /* Failed to open existing hard disk image */
@@ -585,7 +638,7 @@ hdd_image_seek(uint8_t id, uint32_t sector)
     addr         = (uint64_t) sector << 9LL;
 
     hdd_images[id].pos = sector;
-    if (hdd_images[id].type != HDD_IMAGE_VHD) {
+    if ((hdd_images[id].type != HDD_IMAGE_VHD) && (hdd_images[id].type != HDD_IMAGE_DIFF)) {
         if (!hdd_images[id].file || (fseeko64(hdd_images[id].file, addr + hdd_images[id].base, SEEK_SET) == -1)) {
             hdd_image_log("hdd_image_seek(): Error seeking\n");
             return -1;
@@ -606,6 +659,8 @@ hdd_image_read(uint8_t id, uint32_t sector, uint32_t count, uint8_t *buffer)
         return rdisk_ata_read(id - HDD_NUM, sector, count, buffer);
 #endif
 
+    if (hdd_images[id].type == HDD_IMAGE_DIFF)
+        return hdd_diff_read(id, sector, count, buffer);
     if (hdd_images[id].type == HDD_IMAGE_VHD) {
         hdd_images[id].vhd->error = 0;
         non_transferred_sectors   = mvhd_read_sectors(hdd_images[id].vhd, sector, count, buffer);
@@ -677,6 +732,8 @@ hdd_image_write(uint8_t id, uint32_t sector, uint32_t count, uint8_t *buffer)
         rmm_disk_before_write(id, sector, count);
 #endif
 
+    if (hdd_images[id].type == HDD_IMAGE_DIFF)
+        return hdd_diff_write(id, sector, count, buffer);
     if (hdd_images[id].type == HDD_IMAGE_VHD) {
         hdd_images[id].vhd->error = 0;
         non_transferred_sectors   = mvhd_write_sectors(hdd_images[id].vhd, sector, count, buffer);
@@ -730,6 +787,19 @@ hdd_image_zero(uint8_t id, uint32_t sector, uint32_t count)
     if (rmm_disk_armed || rmm_disk_track)
         rmm_disk_before_write(id, sector, count);
 #endif
+    if (hdd_images[id].type == HDD_IMAGE_DIFF) {
+        static const uint8_t zeros[64 * 512];
+
+        while (count) {
+            uint32_t run = (count > 64) ? 64 : count;
+
+            if (hdd_diff_write(id, sector, run, zeros) < 0)
+                return -1;
+            sector += run;
+            count -= run;
+        }
+        return 0;
+    }
     if (hdd_images[id].type == HDD_IMAGE_VHD) {
         hdd_images[id].vhd->error   = 0;
         int non_transferred_sectors = mvhd_format_sectors(hdd_images[id].vhd, sector, count);
@@ -805,6 +875,7 @@ hdd_image_unload(uint8_t id, UNUSED(int fn_preserve))
             mvhd_close(hdd_images[id].vhd);
             hdd_images[id].vhd = NULL;
         }
+        hdd_diff_free(id);
         hdd_images[id].loaded = 0;
     }
 
@@ -837,6 +908,7 @@ hdd_image_close(uint8_t id)
         mvhd_close(hdd_images[id].vhd);
         hdd_images[id].vhd = NULL;
     }
+    hdd_diff_free(id);
 
     memset(&hdd_images[id], 0, sizeof(hdd_image_t));
     hdd_images[id].loaded = 0;
@@ -861,6 +933,192 @@ hdd_image_sync_all(void)
         if (hdd_images[i].loaded)
             hdd_image_sync(i);
     }
+}
+
+/* -- diff images: a shared read only parent and a sparse per machine file of written sectors -- */
+
+static int
+hdd_diff_held(const hdd_image_t *im, uint64_t s)
+{
+    return (im->map[s >> 3] >> (s & 7)) & 1;
+}
+
+static int
+hdd_diff_load(int id, const char *fn)
+{
+    hdd_image_t   *im = &hdd_images[id];
+    hdd_diff_hdr_t *h  = calloc(1, sizeof(hdd_diff_hdr_t));
+    char           *parent;
+    uint64_t        full_size = ((uint64_t) hdd[id].spt) * ((uint64_t) hdd[id].hpc) * ((uint64_t) hdd[id].tracks) << 9LL;
+    uint64_t        map_len;
+    int64_t         psize;
+    struct stat     st;
+
+    parent = calloc(1, sizeof(h->parent) + 1024);
+    if (!h || !parent)
+        fatal("hard disk %i: out of memory opening diff image %s\n", id, fn);
+    im->file = plat_fopen(fn, hdd[id].wp ? "rb" : "rb+");
+    if (!im->file || (fread(h, sizeof(hdd_diff_hdr_t), 1, im->file) != 1) ||
+        memcmp(h->magic, HDD_DIFF_MAGIC, sizeof(h->magic)) || (h->version != HDD_DIFF_VERSION) ||
+        (h->hdr_size != sizeof(hdd_diff_hdr_t)) || (h->map_off < sizeof(hdd_diff_hdr_t)) ||
+        (h->data_off < (h->map_off + ((h->sectors + 7) >> 3))) || (h->sectors > 0xffffffffULL))
+        fatal("hard disk %i: %s is not a diff image this 86Box reads\n", id, fn);
+    h->parent[sizeof(h->parent) - 1] = '\0';
+    path_normalize(h->parent);
+    if (path_abs(h->parent))
+        strcpy(parent, h->parent);
+    else {
+        char dir[1024];
+
+        path_get_dirname(dir, fn);
+        path_append_filename(parent, dir, h->parent);
+    }
+    im->parent = plat_fopen(parent, "rb");
+    if (!im->parent)
+        fatal("hard disk %i: diff image %s: cannot open its parent image %s\n", id, fn, parent);
+    fseeko64(im->parent, 0, SEEK_END);
+    psize = ftello64(im->parent);
+    if ((psize < 0) || ((uint64_t) psize != h->parent_size) ||
+        (h->parent_mtime && !stat(parent, &st) && ((int64_t) st.st_mtime != h->parent_mtime)))
+        fatal("hard disk %i: the parent image %s of diff image %s has changed since the diff was made; the "
+              "diff only holds the sectors written on top of the parent as it was\n", id, parent, fn);
+    if (full_size > (h->sectors << 9))
+        fatal("hard disk %i: the configured geometry is larger than the parent image %s\n", id, parent);
+    map_len = (h->sectors + 7) >> 3;
+    im->map = calloc(1, (size_t) map_len + 1);
+    if (!im->map)
+        fatal("hard disk %i: out of memory for the map of diff image %s\n", id, fn);
+    if (fseeko64(im->file, (int64_t) h->map_off, SEEK_SET) ||
+        (fread(im->map, 1, (size_t) map_len, im->file) != map_len))
+        fatal("hard disk %i: diff image %s: its map is truncated\n", id, fn);
+    im->held = 0;
+    for (uint64_t i = 0; i < map_len; i++)
+        for (uint8_t v = im->map[i]; v; v &= v - 1)
+            im->held++;
+    im->parent_fn    = parent;
+    im->map_off      = h->map_off;
+    im->data_off     = h->data_off;
+    im->diff_sectors = h->sectors;
+    im->type         = HDD_IMAGE_DIFF;
+    im->base         = 0;
+    im->pos          = 0;
+    im->last_sector  = (uint32_t) (full_size >> 9) - 1;
+    im->loaded       = 1;
+    hdd_image_log("hard disk %i: diff image %s on %s, %" PRIu64 " sectors held\n", id, fn, parent, im->held);
+    free(h);
+    return 1;
+}
+
+static void
+hdd_diff_free(uint8_t id)
+{
+    hdd_image_t *im = &hdd_images[id];
+
+    if (im->parent)
+        fclose(im->parent);
+    free(im->map);
+    free(im->parent_fn);
+    im->parent       = NULL;
+    im->map          = NULL;
+    im->parent_fn    = NULL;
+    im->diff_sectors = 0;
+    im->held         = 0;
+}
+
+/* Runs of held sectors come from the diff file, the rest from the parent. Sectors past the parent read
+   as zeros. */
+static int
+hdd_diff_read(uint8_t id, uint32_t sector, uint32_t count, uint8_t *buffer)
+{
+    hdd_image_t *im = &hdd_images[id];
+    uint64_t     s  = sector;
+
+    while (count) {
+        uint32_t run  = 1;
+        int      held;
+        FILE    *f;
+        size_t   got;
+
+        if (s >= im->diff_sectors) {
+            memset(buffer, 0, (size_t) count << 9);
+            s += count;
+            break;
+        }
+        held = hdd_diff_held(im, s);
+        while ((run < count) && ((s + run) < im->diff_sectors) && (hdd_diff_held(im, s + run) == held))
+            run++;
+        f = held ? im->file : im->parent;
+        if (fseeko64(f, (int64_t) ((held ? im->data_off : 0) + (s << 9)), SEEK_SET) == -1)
+            return -1;
+        got = fread(buffer, 512, run, f);
+        if (got < run) {
+            if (ferror(f))
+                return -1;
+            memset(buffer + (got << 9), 0, (size_t) (run - got) << 9);
+            clearerr(f);
+        }
+        s += run;
+        count -= run;
+        buffer += (size_t) run << 9;
+    }
+    im->pos = (uint32_t) s;
+    return 0;
+}
+
+/* The data goes into the diff file first, then the map bytes it changed. */
+static int
+hdd_diff_write(uint8_t id, uint32_t sector, uint32_t count, const uint8_t *buffer)
+{
+    hdd_image_t *im = &hdd_images[id];
+    uint64_t     first;
+    uint64_t     last;
+    int          changed = 0;
+
+    if (!count)
+        return 0;
+    if (((uint64_t) sector + count) > im->diff_sectors)
+        return -1;
+    if ((fseeko64(im->file, (int64_t) (im->data_off + ((uint64_t) sector << 9)), SEEK_SET) == -1) ||
+        (fwrite(buffer, 512, count, im->file) != count))
+        return -1;
+    for (uint64_t s = sector; s < ((uint64_t) sector + count); s++) {
+        if (!hdd_diff_held(im, s)) {
+            im->map[s >> 3] |= 1 << (s & 7);
+            im->held++;
+            changed = 1;
+        }
+    }
+    if (changed) {
+        first = sector >> 3;
+        last  = ((uint64_t) sector + count - 1) >> 3;
+        if ((fseeko64(im->file, (int64_t) (im->map_off + first), SEEK_SET) == -1) ||
+            (fwrite(&im->map[first], 1, (size_t) (last - first + 1), im->file) != (last - first + 1)))
+            return -1;
+    }
+    fflush(im->file);
+    im->pos = sector + count;
+    return 0;
+}
+
+/* 1 and the parent's path and the sectors the diff holds for a diff image, else 0. */
+int
+hdd_image_diff_info(uint8_t id, const char **parent, uint64_t *held, uint64_t *sectors)
+{
+    if (!hdd_images[id].loaded || (hdd_images[id].type != HDD_IMAGE_DIFF))
+        return 0;
+    if (parent)
+        *parent = hdd_images[id].parent_fn;
+    if (held)
+        *held = hdd_images[id].held;
+    if (sectors)
+        *sectors = hdd_images[id].diff_sectors;
+    return 1;
+}
+
+int
+hdd_image_is_loaded(uint8_t id)
+{
+    return hdd_images[id].loaded;
 }
 
 #ifdef USE_RMM
@@ -1271,10 +1529,161 @@ hdd_image_rmm_write(const void *p, FILE *f)
     return 0;
 }
 
-/* A snapshot's images read back from a file. Needs the machine paused.
+typedef struct {
+    uint32_t id;
+    uint32_t n;
+    uint64_t sectors;
+    uint32_t blksize;
+    uint32_t zero;
+} rmm_disk_basehdr_t;
+
+/* Bytes hdd_image_rmm_base_write() writes. */
+uint64_t
+hdd_image_rmm_base_len(void)
+{
+    uint64_t len = sizeof(uint32_t);
+
+    for (int id = 0; id < HDD_NUM; id++)
+        if (hdd_images[id].loaded)
+            len += sizeof(rmm_disk_basehdr_t) + (uint64_t) rmm_disks[id].n * (sizeof(uint32_t) + RMM_DISK_FILE_BLK);
+    return len;
+}
+
+/* The overlay's base blocks of every loaded image. Needs the machine paused. 0, or -1. */
+int
+hdd_image_rmm_base_write(FILE *f)
+{
+    uint32_t cnt = 0;
+
+    for (int id = 0; id < HDD_NUM; id++)
+        cnt += hdd_images[id].loaded;
+    if (fwrite(&cnt, sizeof(cnt), 1, f) != 1)
+        return -1;
+    for (int id = 0; id < HDD_NUM; id++) {
+        rmm_disk_t        *d = &rmm_disks[id];
+        rmm_disk_basehdr_t h = { 0 };
+        uint32_t           k = 0;
+
+        if (!hdd_images[id].loaded)
+            continue;
+        h.id      = id;
+        h.n       = d->n;
+        h.sectors = (uint64_t) hdd_images[id].last_sector + 1;
+        h.blksize = RMM_DISK_FILE_BLK;
+        if (fwrite(&h, sizeof(h), 1, f) != 1)
+            return -1;
+        for (uint32_t i = 0; i < d->cap; i++) {
+            if (!d->e[i].used)
+                continue;
+            if (!d->e[i].base || (fwrite(&d->e[i].blk, sizeof(uint32_t), 1, f) != 1) ||
+                (fwrite(d->e[i].base->data, RMM_DISK_FILE_BLK, 1, f) != 1))
+                return -1;
+            k++;
+        }
+        if (k != h.n)
+            return -1;
+    }
+    return 0;
+}
+
+/* Writes the base blocks of a file's DBAS section into this process's images, turning a copy of
+   the images taken when the file was written back into the images its snapshot is based on. The
+   images must not have been written since they were opened: the overlay is empty. Needs the
+   machine paused; a snapshot restore must follow, since the guest's view of the disk changes.
+   0, or -1 with why and the images untouched. */
+int
+hdd_image_rmm_rebase(FILE *f, uint64_t len, char *why, size_t n)
+{
+    rmm_disk_basehdr_t hdr[HDD_NUM];
+    int64_t            start[HDD_NUM];
+    uint8_t            seen[HDD_NUM] = { 0 };
+    uint32_t           cnt;
+    rmm_blob_t        *b;
+
+    if ((len < sizeof(cnt)) || (fread(&cnt, sizeof(cnt), 1, f) != 1) || (cnt > HDD_NUM)) {
+        snprintf(why, n, "the base block section is damaged");
+        return -1;
+    }
+    len -= sizeof(cnt);
+    for (uint32_t i = 0; i < cnt; i++) {
+        rmm_disk_basehdr_t h;
+        uint64_t           body;
+
+        if ((len < sizeof(h)) || (fread(&h, sizeof(h), 1, f) != 1) || (h.id >= HDD_NUM) || seen[h.id] ||
+            (h.blksize != RMM_DISK_FILE_BLK)) {
+            snprintf(why, n, "the base block section is damaged");
+            return -1;
+        }
+        len -= sizeof(h);
+        body = (uint64_t) h.n * (sizeof(uint32_t) + RMM_DISK_FILE_BLK);
+        if (len < body) {
+            snprintf(why, n, "the base block section is truncated");
+            return -1;
+        }
+        len -= body;
+        seen[h.id]  = 1;
+        hdr[h.id]   = h;
+        start[h.id] = ftello64(f);
+        if (fseeko64(f, (int64_t) body, SEEK_CUR)) {
+            snprintf(why, n, "the base block section is truncated");
+            return -1;
+        }
+    }
+    for (int id = 0; id < HDD_NUM; id++) {
+        if (seen[id] != hdd_images[id].loaded) {
+            snprintf(why, n, "hard disk %i is %s here but %s in the snapshot", id,
+                     hdd_images[id].loaded ? "attached" : "not attached", seen[id] ? "attached" : "not attached");
+            return -1;
+        }
+        if (!seen[id])
+            continue;
+        if (hdr[id].sectors != (uint64_t) hdd_images[id].last_sector + 1) {
+            snprintf(why, n, "hard disk %i has %" PRIu64 " sectors here, %" PRIu64 " in the snapshot", id,
+                     (uint64_t) hdd_images[id].last_sector + 1, hdr[id].sectors);
+            return -1;
+        }
+        if (rmm_disks[id].n) {
+            snprintf(why, n, "hard disk %i was written since this 86Box opened it, so it is no longer the copy "
+                     "the snapshot file was written beside; start the copy paused", id);
+            return -1;
+        }
+        fseeko64(f, start[id], SEEK_SET);
+        for (uint32_t k = 0; k < hdr[id].n; k++) {
+            uint32_t blk;
+
+            if ((fread(&blk, sizeof(blk), 1, f) != 1) || ((uint64_t) blk * RMM_DISK_SECT >= hdr[id].sectors) ||
+                fseeko64(f, RMM_DISK_FILE_BLK, SEEK_CUR)) {
+                snprintf(why, n, "the base block section is damaged");
+                return -1;
+            }
+        }
+    }
+    if (!(b = malloc(sizeof(rmm_blob_t)))) {
+        snprintf(why, n, "out of memory");
+        return -1;
+    }
+    for (int id = 0; id < HDD_NUM; id++) {
+        if (!seen[id])
+            continue;
+        fseeko64(f, start[id], SEEK_SET);
+        for (uint32_t k = 0; k < hdr[id].n; k++) {
+            uint32_t blk;
+
+            if ((fread(&blk, sizeof(blk), 1, f) != 1) || (fread(b->data, RMM_DISK_FILE_BLK, 1, f) != 1))
+                fatal("RMM: hard disk %i: cannot read the snapshot file's base blocks back\n", id);
+            rmm_disk_io(id, blk, b, 1);
+        }
+        rmm_disks[id].hash_ok = 0;
+    }
+    free(b);
+    return 0;
+}
+
+/* A snapshot's images read back from a file. Needs the machine paused; rebased says hdd_image_rmm_rebase()
+   just ran on these images, which replaces the whole-image hash check.
    Returns what hdd_image_rmm_save() would, or NULL with why. */
 void *
-hdd_image_rmm_import(FILE *f, uint64_t len, char *why, size_t n)
+hdd_image_rmm_import(FILE *f, uint64_t len, int rebased, char *why, size_t n)
 {
     rmm_disk_filehdr_t hdr[HDD_NUM];
     int64_t            start[HDD_NUM];
@@ -1329,7 +1738,10 @@ hdd_image_rmm_import(FILE *f, uint64_t len, char *why, size_t n)
             snprintf(why, n, "the snapshot does not say which image hard disk %i was based on", id);
             return NULL;
         }
-        if (rmm_disk_base_hash(id) != hdr[id].hash) {
+        /* A rebased load put the file's own base blocks into images that are copies of the ones it was
+           written beside, still unwritten since they opened: the blocks the snapshot holds match by
+           construction, so reading every other block back to hash it is skipped. */
+        if (!rebased && (rmm_disk_base_hash(id) != hdr[id].hash)) {
             snprintf(why, n, "hard disk %i: the image is not the one the snapshot was based on "
                      "(it must be the image as it was before the guest first wrote to it)", id);
             return NULL;

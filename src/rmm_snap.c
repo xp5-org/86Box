@@ -2142,7 +2142,7 @@ rmm_snap_free(rmm_snapshot_t *snap)
    See releasenotes.txt. */
 
 static void rmm_snap_disarm_if_none(void);
-static int  rmm_snap_write_file(rmm_snapshot_t *snap, const char *path, char *err, size_t n);
+static int  rmm_snap_write_file(rmm_snapshot_t *snap, const char *path, int bases, char *err, size_t n);
 
 static mutex_t        *snap_lock;
 static thread_t       *w_thread;
@@ -2218,7 +2218,7 @@ rmm_snap_writer(UNUSED(void *param))
             if (!snap)
                 break;
 
-            rc = w_quit ? 1 : rmm_snap_write_file(snap, snap->path, err, sizeof(err));
+            rc = w_quit ? 1 : rmm_snap_write_file(snap, snap->path, 0, err, sizeof(err));
 
             rmm_snap_lock();
             if (rc == 1) {
@@ -3101,10 +3101,11 @@ rmm_snap_sect_bytes(FILE *f, const char *id, const void *p, size_t len)
     return (!len || (fwrite(p, 1, len, f) == len)) ? 0 : -1;
 }
 
-/* Writes snap to path through a .part file renamed at the end. Returns 0, 1 if
+/* Writes snap to path through a .part file renamed at the end; bases adds a DBAS section, the
+   overlay's base blocks as they are now, which needs the machine paused. Returns 0, 1 if
    cancelled, -1 on error. */
 static int
-rmm_snap_write_file(rmm_snapshot_t *snap, const char *path, char *err, size_t n)
+rmm_snap_write_file(rmm_snapshot_t *snap, const char *path, int bases, char *err, size_t n)
 {
     char               tmp[sizeof(snap->path) + 8];
     rmm_snap_filehdr_t hdr;
@@ -3172,6 +3173,10 @@ rmm_snap_write_file(rmm_snapshot_t *snap, const char *path, char *err, size_t n)
         }
         done += chunk;
     }
+    if (!rc && bases && (rmm_snap_sect(f, "DBAS", hdd_image_rmm_base_len()) || hdd_image_rmm_base_write(f))) {
+        snprintf(err, n, "write failed: %s", strerror(errno));
+        rc = -1;
+    }
     if (!rc && rmm_snap_sect(f, "END ", 0)) {
         snprintf(err, n, "write failed: %s", strerror(errno));
         rc = -1;
@@ -3204,10 +3209,11 @@ rmm_snap_write_file(rmm_snapshot_t *snap, const char *path, char *err, size_t n)
 /* The sections of a snapshot file, found by id: offset of the bytes and length. */
 typedef struct {
     rmm_snap_filehdr_t hdr;
-    uint64_t           off[5], len[5]; /* IDNT BILD RELC DISK DATA */
+    uint64_t           off[6], len[6]; /* IDNT BILD RELC DISK DATA, then DBAS when the file has one */
 } rmm_snap_layout_t;
 
-static const char rmm_snap_sect_ids[5][5] = { "IDNT", "BILD", "RELC", "DISK", "DATA" };
+#define RMM_SNAP_SECT_DBAS 5
+static const char rmm_snap_sect_ids[6][5] = { "IDNT", "BILD", "RELC", "DISK", "DATA", "DBAS" };
 
 static FILE *
 rmm_snap_open_file(const char *path, rmm_snap_layout_t *lay, char *why, size_t n)
@@ -3250,7 +3256,7 @@ rmm_snap_open_file(const char *path, rmm_snap_layout_t *lay, char *why, size_t n
         }
         if (s.len > size - at)
             break;
-        for (int k = 0; k < 5; k++)
+        for (int k = 0; k < 6; k++)
             if (!memcmp(s.id, rmm_snap_sect_ids[k], 4)) {
                 lay->off[k] = at;
                 lay->len[k] = s.len;
@@ -3258,7 +3264,7 @@ rmm_snap_open_file(const char *path, rmm_snap_layout_t *lay, char *why, size_t n
             }
         fseeko64(f, (int64_t) (at + s.len), SEEK_SET);
     }
-    if (found != 0x11f) {
+    if ((found & 0x11f) != 0x11f) {
         snprintf(why, n, "%s is truncated or damaged", path);
         fclose(f);
         return NULL;
@@ -3607,7 +3613,7 @@ rmm_snap_restore(const char *tag, char *why, size_t n)
 }
 
 int
-rmm_snap_export(const char *tag, const char *path, char *why, size_t n)
+rmm_snap_export(const char *tag, const char *path, int bases, char *why, size_t n)
 {
     rmm_snapshot_t *snap;
     char            err[256] = "";
@@ -3634,7 +3640,7 @@ rmm_snap_export(const char *tag, const char *path, char *why, size_t n)
     if (hdd_image_rmm_hash(snap->disks, why, n))
         return RMM_E_CANNOT;
     rmm_snap_lock(); /* keeps the writer from dropping data.buf meanwhile */
-    rc = rmm_snap_write_file(snap, path, err, sizeof(err));
+    rc = rmm_snap_write_file(snap, path, bases, err, sizeof(err));
     rmm_snap_unlock();
     if (rc) {
         snprintf(why, n, "%s: %s", path, err[0] ? err : "cancelled");
@@ -3644,7 +3650,7 @@ rmm_snap_export(const char *tag, const char *path, char *why, size_t n)
 }
 
 int
-rmm_snap_load(const char *path, const char *tag, char *tag_out, size_t tn, char *why, size_t n)
+rmm_snap_load(const char *path, const char *tag, int rebase, char *tag_out, size_t tn, char *why, size_t n)
 {
     rmm_snap_layout_t lay;
     rmm_snapshot_t   *snap;
@@ -3693,9 +3699,18 @@ rmm_snap_load(const char *path, const char *tag, char *tag_out, size_t tn, char 
     if (!(rl = rmm_reloc_open(reloc, (size_t) lay.len[2], why, n)))
         goto out;
     rmm_reloc_close(rl);
-    /* Last: it reads the whole of every hard disk image. */
+    if (rebase) {
+        if (!lay.len[RMM_SNAP_SECT_DBAS]) {
+            snprintf(why, n, "%s has no base blocks; export it with bases to load it beside a copy of the disks", path);
+            goto out;
+        }
+        fseeko64(f, (int64_t) lay.off[RMM_SNAP_SECT_DBAS], SEEK_SET);
+        if (hdd_image_rmm_rebase(f, lay.len[RMM_SNAP_SECT_DBAS], why, n))
+            goto out;
+    }
+    /* Last: without rebase it reads the whole of every hard disk image to hash it. */
     fseeko64(f, (int64_t) lay.off[3], SEEK_SET);
-    if (!(disks = hdd_image_rmm_import(f, lay.len[3], why, n)))
+    if (!(disks = hdd_image_rmm_import(f, lay.len[3], rebase != 0, why, n)))
         goto out;
 
     snprintf(snap->tag, sizeof(snap->tag), "%s", tag);

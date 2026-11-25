@@ -262,6 +262,8 @@ extern void     hdd_image_close(uint8_t id);
 extern void     hdd_image_sync(uint8_t id);
 extern void     hdd_image_sync_all(void);
 extern void     hdd_image_calc_chs(uint32_t *c, uint32_t *h, uint32_t *s, uint32_t size);
+extern int      hdd_image_is_loaded(uint8_t id);
+extern int      hdd_image_diff_info(uint8_t id, const char **parent, uint64_t *held, uint64_t *sectors);
 
 /* Sector I/O of a removable drive's slot, implemented in rdisk.c. */
 extern int      rdisk_ata_read(int slot, uint32_t sector, uint32_t count, uint8_t *buffer);

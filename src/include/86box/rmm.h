@@ -21,6 +21,7 @@ extern int rmm_port;             /* [General] rmm_port, 0 = off */
 extern int rmm_port_cmdline;     /* --monitor-port, overrides rmm_port, never saved */
 extern int rmm_pause_on_connect; /* [General] rmm_pause_on_connect, default 1 */
 extern int rmm_sticky_cmdline;   /* --monitor-sticky-pause, never saved */
+extern int rmm_start_paused_cmdline; /* --monitor-start-paused: the guest runs only once a client resumes it */
 extern int rmm_sticky_pause;     /* [General] rmm_sticky_pause */
 extern volatile int rmm_hard_resets; /* bumped at the end of pc_reset_hard_init() */
 extern int rmm_disk_track;      /* [General] rmm_disk_track */
@@ -65,12 +66,49 @@ extern void plat_rmm_media(int dev, int slot, const char *path, int wp);
 /* Power the emulator off without the exit confirmation. */
 extern void plat_rmm_quit(void);
 
+/* Device spaces: a device's VRAM, register file or other memory, addressed by device offset.
+   peek reads `len` bytes at a multiple of the space's unit without side effects; poke writes
+   as the guest would. Both are called on the monitor thread with the machine paused. A space
+   name that is taken gets #2, #3 and so on. Returns a handle, or -1. */
+typedef uint32_t (*rmm_dev_peek_fn)(void *priv, uint32_t off, int len);
+typedef void     (*rmm_dev_poke_fn)(void *priv, uint32_t off, uint32_t val, int len);
+extern int  rmm_dev_space_add(const char *name, uint32_t size, int unit, rmm_dev_peek_fn peek, rmm_dev_poke_fn poke,
+                              void *priv, const char *doc);
+extern void rmm_dev_space_remove(int handle);
+/* Names a device event for dev.spaces; name and doc must outlive the device. */
+extern void rmm_dev_event_declare(const char *name, const char *doc);
+/* CPU thread only. A device reports guest accesses to its spaces through RMM_DEV_ACCESS,
+   a write before it is applied, and named conditions through RMM_DEV_EVENT. Both cost one
+   test while nothing is armed. */
+#define RMM_DEV_R 1
+#define RMM_DEV_W 2
+extern volatile int rmm_dev_armed;
+extern void         rmm_dev_access(int handle, uint32_t off, int len, int kind, uint32_t val);
+extern void         rmm_dev_event(const char *name, uint32_t a, uint32_t b);
+#    define RMM_DEV_ACCESS(h, off, len, kind, val)                                   \
+        do {                                                                         \
+            if (rmm_dev_armed)                                                       \
+                rmm_dev_access((h), (uint32_t) (off), (len), (kind), (uint32_t) (val)); \
+        } while (0)
+#    define RMM_DEV_EVENT(name, a, b)                     \
+        do {                                              \
+            if (rmm_dev_armed)                            \
+                rmm_dev_event((name), (uint32_t) (a), (uint32_t) (b)); \
+        } while (0)
+
 #else
 
 #    define rmm_init()
 #    define rmm_close()
 #    define rmm_pending_reset_apply()
 #    define rmm_cpu_init()
+#    define rmm_dev_space_add(name, size, unit, peek, poke, priv, doc) (-1)
+#    define rmm_dev_space_remove(handle)
+#    define rmm_dev_event_declare(name, doc)
+#    define RMM_DEV_R 1
+#    define RMM_DEV_W 2
+#    define RMM_DEV_ACCESS(h, off, len, kind, val)
+#    define RMM_DEV_EVENT(name, a, b)
 
 #endif
 

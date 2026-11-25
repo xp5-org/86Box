@@ -71,6 +71,28 @@ src/rmm.c ~701  Watchpoints
   handler. REWRITE shows the guest no stop, no event and no guest time.
 
 
+src/rmm.c ~860  Device spaces
+-----------------------------
+- A device registers named spaces, such as its VRAM or register file, with
+  rmm_dev_space_add: size, access unit, a peek and a poke. dev.read and dev.write
+  call them on the monitor thread with the machine paused, so no device lock is
+  needed. Peek must have no side effects; poke acts as a guest write.
+- Guest accesses are not seen by the bus: a device calls RMM_DEV_ACCESS on its own
+  access paths, a write before it is applied so a watch can peek the old value. The
+  macro tests rmm_dev_armed first, so an unarmed device pays one load and branch.
+  Engine accesses a guest command causes, such as a FIFO copy, run inside the guest
+  MMIO write and report that instruction as the cause.
+- A stop hit is recorded on the CPU thread like a memory watch hit and reported by
+  the next rmm_cpu_instruction as machine.stopped reason devwatch or devevent: eip is
+  past the instruction, ins_eip is the instruction itself, from cpu_state.oldpc.
+  Only stop-action watches and events count as armed for the debug executor; count
+  actions run under the dynarec and only fill the 256-entry ring dev.log reads.
+- rmm_dev_event reports a named condition the device decides, such as a method it
+  does not model. Names are declared with rmm_dev_event_declare for dev.spaces.
+- A device removes its spaces on close, and every watch on them goes with them; a
+  hard reset re-registers. Space handles are small ints, so a raw device struct
+  that keeps them restores from a snapshot unchanged.
+
 src/rmm.c ~429  memw
 --------------------
 - Goes through the bus write map like a DMA master: RAM takes the bytes, a device
@@ -205,3 +227,23 @@ src/video/vid_ati_rage128.c ~2853, vid_ati_rage128_pm4.c ~1324, vid_ati_rage128.
   the registers not yet written is kept. A type-3 packet runs only once its payload
   is whole, so its header and the dwords gathered so far are kept. Anything else
   (shutdown, guest reset pulse) keeps nothing; that abort is a drop.
+
+
+src/disk/hdd_image.c ~1  Diff images
+------------------------------------
+- A hard disk image whose file starts with the magic 86BXDIFF is a diff image,
+  whatever its extension: a 4096-byte header naming a raw parent image, a map with
+  one bit per sector, and a sparse data area where sector N sits at data_off plus
+  N times 512. Held sectors are read from the diff file, every other sector from
+  the parent, which is opened read only and may be shared by any number of
+  machines. Clone sets give each member one per hard disk over the set's base copy,
+  so laying out a member copies nothing.
+- A write puts the data in the diff file first, then the map bytes it changed, so a
+  crash between the two loses the write, never maps a sector to stale data.
+- The header keeps the parent's size and modification time; a parent that changed
+  since is refused at load, since the diff only means anything over the bytes it
+  was made beside.
+- The monitor's snapshot overlay sits above this layer: it reads and writes through
+  hdd_image_read and hdd_image_write, so snapshots, base blocks and rebase work the
+  same on a diff image. disk.list reports each image's format, and for a diff image
+  its parent and how many sectors it holds.

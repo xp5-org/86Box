@@ -843,6 +843,7 @@ pc_show_usage(void)
 #ifdef USE_RMM
             "--monitor-port port\t\t- listen for the remote monitor on 127.0.0.1:port\n"
             "--monitor-sticky-pause\t- a pause the monitor client asked for survives its disconnect\n"
+            "--monitor-start-paused\t- hold the machine paused from power on until a monitor client resumes it\n"
 #endif
             "-N or --noconfirm\t\t- do not ask for confirmation on quit\n"
             "-P or --vmpath path\t\t- set 'path' to be root for vm\n"
@@ -1040,6 +1041,9 @@ usage:
             rmm_port_cmdline = atoi(argv[++c]);
         } else if (!strcasecmp(argv[c], "--monitor-sticky-pause")) {
             rmm_sticky_cmdline = 1;
+        } else if (!strcasecmp(argv[c], "--monitor-start-paused")) {
+            rmm_start_paused_cmdline = 1;
+            rmm_sticky_cmdline       = 1;
 #endif
         } else if (!strcasecmp(argv[c], "--fullscreen") || !strcasecmp(argv[c], "-F")) {
             start_in_fullscreen = 1;
