@@ -192,6 +192,9 @@ add_library(vid OBJECT
     # NVidia (pending)
     nv/nv_rivatimer.c
 
+    # NVIDIA
+    vid_nv15.c
+
     # Generic
     vid_bochs_vbe.c
     vid_cyrix_gxm.c
