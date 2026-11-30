@@ -25,8 +25,17 @@
 #ifdef _WIN32
 #    include <io.h>
 #    include <process.h>
+#    define WIN32_LEAN_AND_MEAN
+#    include <windows.h>
 #else
 #    include <unistd.h>
+#endif
+#ifdef __APPLE__
+#    include <limits.h>
+#    include <libproc.h>
+#    include <mach/mach.h>
+#    include <mach/mach_vm.h>
+#    include <mach-o/dyld.h>
 #endif
 #define HAVE_STDARG_H
 #include <86box/86box.h>
@@ -1693,7 +1702,7 @@ static const struct {
    Linux only. See releasenotes.txt. */
 
 #define SCAN_MAX     262144
-#define SCAN_RANGES  2048
+#define SCAN_RANGES  8192
 
 typedef struct {
     uintptr_t lo, hi;
@@ -1751,14 +1760,16 @@ rmm_snap_scan_load_maps(void)
         unsigned long lo, hi, off = 0;
         char          perms[8];
         char          path[192] = "";
-        int           k;
+        int           k, nameless;
 
         k = sscanf(line, "%lx-%lx %7s %lx %*x:%*x %*u %191[^\n]", &lo, &hi, perms, &off, path);
         if ((k < 4) || (perms[0] != 'r'))
             continue;
-        /* Only a file a fresh process maps at the same offset is a module. */
-        if ((k == 5) && (!strncmp(path, "/memfd:", 7) || !strncmp(path, "/dev/", 5) || !strncmp(path, "/SYSV", 5) ||
-                         strstr(path, " (deleted)")))
+        nameless = (k == 4);
+        /* Only a file a fresh process maps at the same offset is a module: [heap], [stack], [anon:...]
+           and the like are anonymous memory. */
+        if ((k == 5) && ((path[0] != '/') || !strncmp(path, "/memfd:", 7) || !strncmp(path, "/dev/", 5) ||
+                         !strncmp(path, "/SYSV", 5) || strstr(path, " (deleted)")))
             k = 4;
         scan_ranges[scan_nranges].lo   = lo;
         scan_ranges[scan_nranges].hi   = hi;
@@ -1766,7 +1777,7 @@ rmm_snap_scan_load_maps(void)
         scan_ranges[scan_nranges].code = (perms[2] == 'x');
         snprintf(scan_ranges[scan_nranges].path, sizeof(scan_ranges[0].path), "%s", (k == 5) ? path : "");
         /* The binary's .bss follows its last mapping; libraries are excluded. */
-        if ((k < 5) && scan_nranges && exe[0] && !strcmp(scan_ranges[scan_nranges - 1].path, exe) &&
+        if (nameless && scan_nranges && exe[0] && !strcmp(scan_ranges[scan_nranges - 1].path, exe) &&
             (scan_ranges[scan_nranges - 1].hi == lo)) {
             memcpy(scan_ranges[scan_nranges].path, scan_ranges[scan_nranges - 1].path,
                    sizeof(scan_ranges[0].path));
@@ -1776,6 +1787,80 @@ rmm_snap_scan_load_maps(void)
     }
     fclose(f);
     return 0;
+#elif defined(__APPLE__)
+    /* The VM map in address order; a region backed by a file names it, as /proc/self/maps does. */
+    char              exe[PATH_MAX] = "";
+    char              raw[PATH_MAX];
+    uint32_t          rawlen = sizeof(raw);
+    mach_vm_address_t addr   = 0;
+
+    if (!_NSGetExecutablePath(raw, &rawlen) && !realpath(raw, exe))
+        exe[0] = 0;
+    scan_nranges = 0;
+    while (scan_nranges < SCAN_RANGES) {
+        mach_vm_size_t                 size = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t         cnt = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t                    obj = MACH_PORT_NULL;
+        char                           path[PATH_MAX] = "";
+        scan_range_t                  *r;
+
+        if (mach_vm_region(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t) &info, &cnt,
+                           &obj) != KERN_SUCCESS)
+            break;
+        if (obj != MACH_PORT_NULL)
+            mach_port_deallocate(mach_task_self(), obj);
+        if (info.protection & VM_PROT_READ) {
+            r = &scan_ranges[scan_nranges];
+            if (proc_regionfilename(getpid(), addr, path, sizeof(path)) <= 0)
+                path[0] = 0;
+            r->lo   = addr;
+            r->hi   = addr + size;
+            r->off  = info.offset;
+            r->code = !!(info.protection & VM_PROT_EXECUTE);
+            snprintf(r->path, sizeof(r->path), "%s", path);
+            /* Zero-fill pages after the binary's last file mapping are its own globals. */
+            if (!path[0] && scan_nranges && exe[0] && !strcmp(scan_ranges[scan_nranges - 1].path, exe) &&
+                (scan_ranges[scan_nranges - 1].hi == r->lo)) {
+                memcpy(r->path, scan_ranges[scan_nranges - 1].path, sizeof(r->path));
+                r->off = scan_ranges[scan_nranges - 1].off + (r->lo - scan_ranges[scan_nranges - 1].lo);
+            }
+            scan_nranges++;
+        }
+        addr += size;
+    }
+    return scan_nranges ? 0 : -1;
+#elif defined(_WIN32)
+    /* Committed readable memory in address order; a module's sections name its file, with the offset
+       from the module base, which is the same in every process that maps it. */
+    MEMORY_BASIC_INFORMATION mbi;
+    const uint8_t           *a = NULL;
+
+    scan_nranges = 0;
+    while ((scan_nranges < SCAN_RANGES) && (VirtualQuery(a, &mbi, sizeof(mbi)) == sizeof(mbi))) {
+        const DWORD rd = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
+                         PAGE_EXECUTE_WRITECOPY;
+        const DWORD ex = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+
+        if ((mbi.State == MEM_COMMIT) && (mbi.Protect & rd) && !(mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS))) {
+            scan_range_t *r = &scan_ranges[scan_nranges++];
+
+            r->lo      = (uintptr_t) mbi.BaseAddress;
+            r->hi      = r->lo + mbi.RegionSize;
+            r->code    = !!(mbi.Protect & ex);
+            r->off     = 0;
+            r->path[0] = 0;
+            if ((mbi.Type == MEM_IMAGE) &&
+                GetModuleFileNameA((HMODULE) mbi.AllocationBase, r->path, (DWORD) sizeof(r->path)))
+                r->off = r->lo - (uintptr_t) mbi.AllocationBase;
+            else
+                r->path[0] = 0;
+        }
+        a = (const uint8_t *) mbi.BaseAddress + mbi.RegionSize;
+        if ((uintptr_t) a < (uintptr_t) mbi.BaseAddress)
+            break;
+    }
+    return scan_nranges ? 0 : -1;
 #else
     return -1;
 #endif
@@ -1801,8 +1886,20 @@ rmm_snap_scan_region(const void *p, size_t n, int local, int data)
         memcpy(&v, b + off, sizeof(v));
         if (v < 0x10000)
             continue;
-        for (int i = 0; i < scan_nranges; i++) {
-            if (v >= scan_ranges[i].lo && v < scan_ranges[i].hi) {
+        /* The ranges are in address order and do not overlap: the last one starting at or below v. */
+        {
+            int lo = 0, hi = scan_nranges - 1, i = -1;
+
+            while (lo <= hi) {
+                int mid = (lo + hi) / 2;
+
+                if (scan_ranges[mid].lo <= v) {
+                    i  = mid;
+                    lo = mid + 1;
+                } else
+                    hi = mid - 1;
+            }
+            if ((i >= 0) && (v < scan_ranges[i].hi)) {
                 if (scan_nhits < SCAN_MAX) {
                     scan_hit_t *h = &scan_hits[scan_nhits++];
 
@@ -1816,7 +1913,6 @@ rmm_snap_scan_region(const void *p, size_t n, int local, int data)
                     h->base   = (uintptr_t) p;
                 } else
                     scan_dropped++;
-                break;
             }
         }
     }
@@ -2598,7 +2694,7 @@ rmm_snap_unplaced_timers(char *out, size_t n)
             if (!scan_regs[r].local && (a >= scan_regs[r].base) && (a - scan_regs[r].base < scan_regs[r].len))
                 placed = 1;
         for (int i = 0; (i < scan_nranges) && !placed; i++)
-            if ((scan_ranges[i].path[0] == '/') && (a >= scan_ranges[i].lo) && (a < scan_ranges[i].hi))
+            if (scan_ranges[i].path[0] && (a >= scan_ranges[i].lo) && (a < scan_ranges[i].hi))
                 placed = 1;
         if (placed)
             continue;
@@ -2657,7 +2753,7 @@ rmm_snap_reloc_build(size_t *outlen)
             pt[i].kind   = 2;
             pt[i].target = h->target;
             pt[i].b      = h->toff;
-        } else if (scan_ranges[h->rng].path[0] == '/') {
+        } else if (scan_ranges[h->rng].path[0]) {
             if (modidx[h->rng] < 0)
                 modidx[h->rng] = nmod++;
             pt[i].kind   = 1;
@@ -2748,7 +2844,7 @@ rmm_reloc_open(const uint8_t *blob, size_t len, char *why, size_t n)
         return NULL;
     }
     if (rmm_snap_scan_load_maps() < 0) {
-        snprintf(why, n, "relocating a snapshot needs /proc/self/maps (Linux)");
+        snprintf(why, n, "this host cannot list the process's memory map, which relocating a snapshot needs");
         return NULL;
     }
     rl          = calloc(1, sizeof(*rl));
@@ -3524,46 +3620,80 @@ rmm_snap_restore(const char *tag, char *why, size_t n)
     snap = rmm_snaps[i];
     rmm_snap_reap();
 
-    /* A reset re-creates devices, so older snapshots cannot restore. */
+    /* A hard reset re-creates every device at new addresses: the snapshot then restores through its
+       pointer table onto the devices as they are now, as a file loaded into another process does. That
+       needs the same machine and no timer the pointer table cannot place. */
     now  = rmm_snap_devtable(&nnow);
     same = (snap->generation == rmm_hard_resets) && (nnow == snap->ndevs) &&
            !memcmp(now, snap->devs, nnow * sizeof(rmm_snap_devref_t));
-    free(now);
     if (!same) {
-        snprintf(why, n, "the machine was reset after snapshot '%s' was %s", tag, snap->foreign ? "loaded" : "taken");
-        return RMM_E_CANNOT;
+        char *mine = rmm_snap_ident(now, nnow);
+        int   ok   = mine && snap->ident && !strcmp(mine, snap->ident);
+
+        if (!ok) {
+            if (mine && snap->ident)
+                rmm_snap_text_diff(mine, snap->ident, "the machine", why, n);
+            else
+                snprintf(why, n, "out of memory");
+            free(mine);
+            free(now);
+            snprintf(why + strlen(why), n - strlen(why), "; the machine was reset with other settings after snapshot '%s' was %s",
+                     tag, snap->foreign ? "loaded" : "taken");
+            return RMM_E_CANNOT;
+        }
+        free(mine);
+        if (!snap->reloc) {
+            free(now);
+            snprintf(why, n, "the machine was reset after snapshot '%s' was taken, and the snapshot has no pointer "
+                     "table to place it on the new devices", tag);
+            return RMM_E_CANNOT;
+        }
+        if (snap->unplaced[0]) {
+            free(now);
+            snprintf(why, n, "the machine was reset after snapshot '%s' was taken, and the snapshot holds timers "
+                     "no saved struct holds (callbacks: %s)", tag, snap->unplaced);
+            return RMM_E_CANNOT;
+        }
     }
     {
         void *media[2 * FDD_NUM];
 
         fdd_rmm_snap_media(media);
         if (memcmp(media, snap->media, sizeof(media))) {
+            free(now);
             snprintf(why, n, "floppy media were changed after snapshot '%s' was taken", tag);
             return RMM_E_CANNOT;
         }
     }
-    {
+    /* A reset closes and reopens every disc; the ident compared above names each drive's disc then. */
+    if (same) {
         uint32_t cdmedia[CDROM_NUM];
 
         cdrom_rmm_snap_media(cdmedia);
         if (memcmp(cdmedia, snap->cdmedia, sizeof(cdmedia))) {
+            free(now);
             snprintf(why, n, "a CD-ROM disc was inserted or ejected after snapshot '%s' was taken", tag);
             return RMM_E_CANNOT;
         }
     }
-    if (!snap->foreign && (usb_rmm_snap_topology() != snap->usbtopo)) {
+    if (same && !snap->foreign && (usb_rmm_snap_topology() != snap->usbtopo)) {
+        free(now);
         snprintf(why, n, "a USB device was plugged or unplugged after snapshot '%s' was taken", tag);
         return RMM_E_CANNOT;
     }
     if (hdd_image_rmm_check(snap->disks, why, n)) {
         size_t used = strlen(why);
 
+        free(now);
         snprintf(why + used, n - used, " after snapshot '%s' was taken", tag);
         return RMM_E_CANNOT;
     }
-    /* A file snapshot holds another process's addresses: always through the pointer table. */
-    if ((rmm_force_reloc || snap->foreign) && !(rl = rmm_reloc_open(snap->reloc, snap->reloclen, why, n)))
+    /* A file snapshot holds another process's addresses, and one from before a hard reset the old
+       devices' addresses: both go through the pointer table, onto the devices as they are now. */
+    if ((rmm_force_reloc || snap->foreign || !same) && !(rl = rmm_reloc_open(snap->reloc, snap->reloclen, why, n))) {
+        free(now);
         return RMM_E_CANNOT;
+    }
 
     /* Everything that can fail comes before the first change to the machine. */
     rmm_snap_lock();
@@ -3572,6 +3702,7 @@ rmm_snap_restore(const char *tag, char *why, size_t n)
         rmm_snap_unlock();
     if (loaded < 0) {
         rmm_reloc_close(rl);
+        free(now);
         return RMM_E_CANNOT;
     }
     /* loaded == 0: restoring from snap->data.buf; the lock stays held against the writer. */
@@ -3587,7 +3718,7 @@ rmm_snap_restore(const char *tag, char *why, size_t n)
     if (d.rl) {
         /* First pass: where every dump lives now. It writes what the second one writes again. */
         d.rl->layout = 1;
-        rmm_snap_all(&d, snap->devs, snap->ndevs);
+        rmm_snap_all(&d, same ? snap->devs : now, same ? snap->ndevs : nnow);
         if (d.failed)
             fatal("RMM: snapshot '%s' did not lay out (%zu of %zu bytes): %s\n", tag, d.pos, d.len, d.rl->why);
         d.rl->layout = 0;
@@ -3595,7 +3726,7 @@ rmm_snap_restore(const char *tag, char *why, size_t n)
         d.pos        = 0;
         rmm_snap_timers_unlink();
     }
-    rmm_snap_all(&d, snap->devs, snap->ndevs);
+    rmm_snap_all(&d, same ? snap->devs : now, same ? snap->ndevs : nnow);
     if (d.rl && !d.failed && rmm_reloc_finish(&d))
         d.failed = 1;
     if (d.rl)
@@ -3609,6 +3740,7 @@ rmm_snap_restore(const char *tag, char *why, size_t n)
     else
         rmm_snap_unlock();
     mem_rmm_snap_done();
+    free(now);
     return 0;
 }
 
@@ -3633,7 +3765,7 @@ rmm_snap_export(const char *tag, const char *path, int bases, char *why, size_t 
         return RMM_E_CANNOT;
     }
     if (!snap->reloc || !snap->build) {
-        snprintf(why, n, "snapshot '%s' has no pointer table (it needs /proc/self/maps, Linux), "
+        snprintf(why, n, "snapshot '%s' has no pointer table: the process's memory map could not be read, "
                  "so no other process could load it", tag);
         return RMM_E_CANNOT;
     }
@@ -3782,4 +3914,200 @@ rmm_snap_tag(int i, uint64_t *tsc)
         return NULL;
     *tsc = rmm_snaps[i]->tsc;
     return rmm_snaps[i]->tag;
+}
+
+/* -- hard resets and power off --------------------------------------------------
+   A hard reset closes and reopens every disk image: the overlay is parked meanwhile, and snapshots from
+   before it restore through the pointer table. With [General] rmm_snap_persist, 86Box exports every
+   snapshot to <vm dir>/rmm_snapshots when it powers off, the first file with the overlay's base blocks,
+   and loads them again at the next start before the guest runs. */
+
+int rmm_snap_persist = 0; /* [General] rmm_snap_persist */
+
+#define RMM_SNAP_PERSIST_DIR   "rmm_snapshots"
+#define RMM_SNAP_PERSIST_INDEX "index.txt"
+
+void
+rmm_snap_reset_begin(void)
+{
+    hdd_image_rmm_reset_begin();
+}
+
+void
+rmm_snap_reset_end(void)
+{
+    hdd_image_rmm_reset_end();
+}
+
+static void
+rmm_snap_persist_path(char *out, size_t n, const char *name)
+{
+    char dir[1100], full[1200];
+
+    path_append_filename(dir, usr_path, RMM_SNAP_PERSIST_DIR);
+    if (name) {
+        path_append_filename(full, dir, name);
+        snprintf(out, n, "%s", full);
+    } else
+        snprintf(out, n, "%s", dir);
+}
+
+/* The file names index.txt lists, in order; returns how many, at most max. */
+static int
+rmm_snap_persist_index(char names[][32], int max)
+{
+    char  p[1100];
+    char  line[64];
+    FILE *f;
+    int   k = 0;
+
+    rmm_snap_persist_path(p, sizeof(p), RMM_SNAP_PERSIST_INDEX);
+    if (!(f = plat_fopen(p, "r")))
+        return 0;
+    while ((k < max) && fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        if (line[0] && !strchr(line, '/') && !strchr(line, '\\') && (strlen(line) < 32))
+            snprintf(names[k++], 32, "%s", line);
+    }
+    fclose(f);
+    return k;
+}
+
+static void
+rmm_snap_persist_write_index(char names[][32], int k)
+{
+    char  p[1100], tmp[1110];
+    FILE *f;
+
+    rmm_snap_persist_path(p, sizeof(p), RMM_SNAP_PERSIST_INDEX);
+    snprintf(tmp, sizeof(tmp), "%s.new", p);
+    if (!(f = plat_fopen(tmp, "w")))
+        return;
+    for (int i = 0; i < k; i++)
+        fprintf(f, "%s\n", names[i]);
+    fclose(f);
+    plat_remove(p);
+    rename(tmp, p);
+}
+
+/* Power off: every snapshot to a file, oldest first. The machine must be stopped and its disks open. */
+void
+rmm_snap_persist_save(void)
+{
+    rmm_snapshot_t *order[RMM_SNAP_MAX];
+    char            old[RMM_SNAP_MAX][32];
+    char            names[RMM_SNAP_MAX][32];
+    char            dir[1024], p[1100], tmp[1110], why[512];
+    int             nold, cnt = 0, k = 0;
+
+    if (!rmm_snap_persist)
+        return;
+    rmm_snap_persist_path(dir, sizeof(dir), NULL);
+    nold = rmm_snap_persist_index(old, RMM_SNAP_MAX);
+    for (int i = 0; i < RMM_SNAP_MAX; i++)
+        if (rmm_snaps[i])
+            order[cnt++] = rmm_snaps[i];
+    if (!cnt && !nold)
+        return;
+    if (!plat_dir_check(dir) && plat_dir_create(dir)) {
+        pclog("RMM: cannot create %s; snapshots are not kept\n", dir);
+        return;
+    }
+    for (int i = 1; i < cnt; i++)
+        for (int j = i; (j > 0) && (order[j - 1]->seq > order[j]->seq); j--) {
+            rmm_snapshot_t *t = order[j];
+
+            order[j]     = order[j - 1];
+            order[j - 1] = t;
+        }
+    for (int i = 0; i < cnt; i++) {
+        snprintf(names[k], sizeof(names[k]), "snap%02d.rmmsnap", k);
+        rmm_snap_persist_path(p, sizeof(p), names[k]);
+        snprintf(tmp, sizeof(tmp), "%s.new", p);
+        /* The first file kept carries the base blocks; the others need only the snapshot. */
+        if (rmm_snap_export(order[i]->tag, tmp, k == 0, why, sizeof(why))) {
+            pclog("RMM: snapshot '%s' is not kept: %s\n", order[i]->tag, why);
+            plat_remove(tmp);
+            continue;
+        }
+        k++;
+    }
+    /* Every file is written before one replaces another: a loaded snapshot reads from its old file. */
+    for (int i = 0; i < k; i++) {
+        rmm_snap_persist_path(p, sizeof(p), names[i]);
+        snprintf(tmp, sizeof(tmp), "%s.new", p);
+        plat_remove(p);
+        if (rename(tmp, p))
+            pclog("RMM: cannot rename %s: %s\n", tmp, strerror(errno));
+    }
+    for (int i = 0; i < nold; i++) {
+        int kept = 0;
+
+        for (int j = 0; j < k; j++)
+            kept |= !strcmp(old[i], names[j]);
+        if (!kept) {
+            rmm_snap_persist_path(p, sizeof(p), old[i]);
+            plat_remove(p);
+        }
+    }
+    rmm_snap_persist_write_index(names, k);
+    pclog("RMM: kept %d of %d snapshots in %s\n", k, cnt, dir);
+}
+
+/* Start: the snapshots the last power off kept. Before the guest runs: the images must be unwritten. */
+void
+rmm_snap_persist_load(void)
+{
+    char              names[RMM_SNAP_MAX][32];
+    char              keep[RMM_SNAP_MAX][32];
+    char              p[1100], bad[1110], why[512], tag[64];
+    rmm_snap_layout_t lay;
+    FILE             *f;
+    int               k, nk = 0, adopted = 0;
+
+    if (!rmm_snap_persist || !(k = rmm_snap_persist_index(names, RMM_SNAP_MAX)))
+        return;
+    for (int i = 0; i < k; i++) {
+        rmm_snap_persist_path(p, sizeof(p), names[i]);
+        if (!adopted) {
+            if (!(f = rmm_snap_open_file(p, &lay, why, sizeof(why)))) {
+                pclog("RMM: kept snapshot %s: %s\n", p, why);
+                goto bad;
+            }
+            if (lay.len[RMM_SNAP_SECT_DBAS]) {
+                fseeko64(f, (int64_t) lay.off[RMM_SNAP_SECT_DBAS], SEEK_SET);
+                if (hdd_image_rmm_adopt(f, lay.len[RMM_SNAP_SECT_DBAS], why, sizeof(why))) {
+                    fclose(f);
+                    pclog("RMM: kept snapshot %s: the disk base blocks: %s\n", p, why);
+                    goto bad;
+                }
+            }
+            fclose(f);
+            adopted = 1;
+        }
+        if (rmm_snap_load(p, NULL, 0, tag, sizeof(tag), why, sizeof(why))) {
+            pclog("RMM: kept snapshot %s: %s\n", p, why);
+            goto bad;
+        }
+        snprintf(keep[nk++], sizeof(keep[0]), "%s", names[i]);
+        continue;
+bad:
+        /* Set aside, not deleted: the next power off rewrites the index without it. */
+        snprintf(bad, sizeof(bad), "%s.bad", p);
+        plat_remove(bad);
+        rename(p, bad);
+    }
+    if (nk != k)
+        rmm_snap_persist_write_index(keep, nk);
+    if (!nk && adopted)
+        rmm_snap_disarm_if_none();
+    pclog("RMM: loaded %d of %d kept snapshots\n", nk, k);
+}
+
+/* 86Box is powering off, the machine stopped: keep the snapshots, then stop the writer. */
+void
+rmm_snap_exit(void)
+{
+    rmm_snap_persist_save();
+    rmm_snap_shutdown();
 }

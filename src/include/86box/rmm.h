@@ -25,6 +25,7 @@ extern int rmm_start_paused_cmdline; /* --monitor-start-paused: the guest runs o
 extern int rmm_sticky_pause;     /* [General] rmm_sticky_pause */
 extern volatile int rmm_hard_resets; /* bumped at the end of pc_reset_hard_init() */
 extern int rmm_disk_track;      /* [General] rmm_disk_track */
+extern int rmm_snap_persist;    /* [General] rmm_snap_persist: keep snapshots across power off */
 extern char rmm_listen_addr[64]; /* [General] rmm_listen_addr, IPv4 to bind, default 127.0.0.1 */
 extern char rmm_allow_addr[64];  /* [General] rmm_allow_addr, client network, "" = any host */
 extern char rmm_allow_mask[64];  /* [General] rmm_allow_mask, dotted mask or prefix length */
@@ -35,6 +36,11 @@ extern int rmm_parse_mask(const char *s, uint32_t *out);
 
 extern void rmm_init(void);
 extern void rmm_close(void);
+/* Snapshots across hard resets and power off, see rmm_snap.c. */
+extern void rmm_snap_reset_begin(void);
+extern void rmm_snap_reset_end(void);
+extern void rmm_snap_persist_load(void);
+extern void rmm_snap_exit(void);
 /* Apply config keys staged by config.set. Called at the start of pc_reset_hard_init(). */
 extern void rmm_pending_reset_apply(void);
 
@@ -78,16 +84,18 @@ extern void rmm_dev_space_remove(int handle);
 /* Names a device event for dev.spaces; name and doc must outlive the device. */
 extern void rmm_dev_event_declare(const char *name, const char *doc);
 /* CPU thread only. A device reports guest accesses to its spaces through RMM_DEV_ACCESS,
-   a write before it is applied, and named conditions through RMM_DEV_EVENT. Both cost one
-   test while nothing is armed. */
+   a write before it is applied, and named conditions through RMM_DEV_EVENT. Each costs one
+   test while nothing it serves is armed: an access while no device watch is set, an event while
+   no watch or event is. */
 #define RMM_DEV_R 1
 #define RMM_DEV_W 2
 extern volatile int rmm_dev_armed;
+extern volatile int rmm_dev_watching;
 extern void         rmm_dev_access(int handle, uint32_t off, int len, int kind, uint32_t val);
 extern void         rmm_dev_event(const char *name, uint32_t a, uint32_t b);
 #    define RMM_DEV_ACCESS(h, off, len, kind, val)                                   \
         do {                                                                         \
-            if (rmm_dev_armed)                                                       \
+            if (rmm_dev_watching)                                                    \
                 rmm_dev_access((h), (uint32_t) (off), (len), (kind), (uint32_t) (val)); \
         } while (0)
 #    define RMM_DEV_EVENT(name, a, b)                     \

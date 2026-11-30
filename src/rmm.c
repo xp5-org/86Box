@@ -781,7 +781,8 @@ static uint32_t    rmm_watch_hit_new;
    A device registers named spaces, such as its VRAM or its register file, addressed by
    device offset, with peek and poke callbacks the monitor uses while the machine is paused.
    Guest accesses reach the watch engine only through the device's RMM_DEV_ACCESS calls,
-   which cost one test of rmm_dev_armed while no device watch or event is set. A hit is
+   which cost one test of rmm_dev_watching while no device watch is set; RMM_DEV_EVENT tests
+   rmm_dev_armed, set while a watch or an event is. A hit is
    recorded on the CPU thread like a memory watch hit and stops at the next instruction;
    a count action only counts and logs, and needs no debug executor. See releasenotes.txt. */
 
@@ -846,6 +847,7 @@ static rmm_devent_t rmm_devents[RMM_DEVENT_MAX];
 static int          rmm_devent_count = 0;
 static int          rmm_dev_stops    = 0; /* stop-action watches and events: these need the debug executor */
 volatile int        rmm_dev_armed    = 0;
+volatile int        rmm_dev_watching = 0; /* device watches only: RMM_DEV_ACCESS tests this one */
 static struct {
     const char *name;
     const char *doc;
@@ -871,7 +873,8 @@ rmm_dev_rearm(void)
     for (int i = 0; i < rmm_devent_count; i++)
         stops += rmm_devents[i].stop;
     rmm_dev_stops = stops;
-    rmm_dev_armed = rmm_dwatch_count || rmm_devent_count;
+    rmm_dev_watching = rmm_dwatch_count != 0;
+    rmm_dev_armed    = rmm_dwatch_count || rmm_devent_count;
 }
 
 int
@@ -2009,6 +2012,15 @@ rpc_cpu_regs_get(UNUSED(cJSON *params), rmm_rpc_err_t *err)
     cJSON_AddNumberToObject(reply, "fs", cpu_state.seg_fs.seg);
     cJSON_AddNumberToObject(reply, "gs", cpu_state.seg_gs.seg);
     cJSON_AddNumberToObject(reply, "cs_base", cpu_state.seg_cs.base);
+    cJSON_AddNumberToObject(reply, "ss_base", cpu_state.seg_ss.base);
+    cJSON_AddNumberToObject(reply, "ds_base", cpu_state.seg_ds.base);
+    cJSON_AddNumberToObject(reply, "es_base", cpu_state.seg_es.base);
+    cJSON_AddNumberToObject(reply, "gdt_base", gdt.base);
+    cJSON_AddNumberToObject(reply, "gdt_limit", gdt.limit);
+    cJSON_AddNumberToObject(reply, "ldt", ldt.seg);
+    cJSON_AddNumberToObject(reply, "ldt_base", ldt.base);
+    cJSON_AddNumberToObject(reply, "idt_base", idt.base);
+    cJSON_AddNumberToObject(reply, "cs_32", !!use32);
     cJSON_AddNumberToObject(reply, "cr0", cr0);
     cJSON_AddNumberToObject(reply, "cr2", cr2);
     cJSON_AddNumberToObject(reply, "cr3", cr3);
@@ -2100,6 +2112,34 @@ rpc_mem_read_reply(uint32_t addr, uint32_t len, const char *hex)
     cJSON_AddNumberToObject(reply, "addr", addr);
     cJSON_AddNumberToObject(reply, "len", len);
     cJSON_AddStringToObject(reply, "data", hex);
+    return reply;
+}
+
+/* The CPU's cached translation of one linear page, which the interpreter uses before any page walk: the
+   physical page each of the read and write lookups points at, or -1 when it holds none, beside the page-table
+   walk. A cached page that differs from the walk is a stale TLB entry. */
+static cJSON *
+rpc_mem_tlb_get(cJSON *params, rmm_rpc_err_t *err)
+{
+    uint32_t  lin;
+    uintptr_t r;
+    uintptr_t w;
+    int64_t   walk;
+    cJSON    *reply;
+
+    if (!rpc_uint(params, "addr", 4294967295.0, &lin, 1, err))
+        return NULL;
+    lin &= ~0xfffU;
+    r     = readlookup2[lin >> 12];
+    w     = writelookup2[lin >> 12];
+    walk  = rmm_lin_to_phys(lin);
+    reply = cJSON_CreateObject();
+    cJSON_AddNumberToObject(reply, "addr", lin);
+    cJSON_AddNumberToObject(reply, "read_phys", ((int) r == -1) ? -1.0
+                                                : (double) ((r + lin) - (uintptr_t) ram));
+    cJSON_AddNumberToObject(reply, "write_phys", ((int) w == -1) ? -1.0
+                                                 : (double) ((w + lin) - (uintptr_t) ram));
+    cJSON_AddNumberToObject(reply, "walk_phys", (double) walk);
     return reply;
 }
 
@@ -3582,6 +3622,57 @@ rpc_config_describe(cJSON *params, rmm_rpc_err_t *err)
     cJSON_AddNumberToObject(reply, "max", rmm_cfg[rw].hi());
     cJSON_AddNumberToObject(reply, "step", rmm_cfg[rw].step());
     cJSON_AddNumberToObject(reply, "default", rmm_cfg[rw].def);
+    return reply;
+}
+
+/* -- dev.config.set / devcfg: a live device option ------------------------------
+   Sets an integer option of a running device, by its internal name, when the device marks the option live, and
+   applies it with the machine stopped for the call; the cfg is saved. Any other device option takes a hard reset,
+   through config.load or the Settings page. Needs a build whose device.h has DEVICE_CONFIG_LIVE. */
+static int
+rmm_devcfg_set(const char *dev, const char *key, int val, char *why, size_t n)
+{
+#ifdef DEVICE_CONFIG_LIVE
+    int was_running = !dopause;
+    int code;
+
+    if (was_running && !rmm_machine_run(0)) {
+        snprintf(why, n, "pause did not take effect");
+        return -4;
+    }
+    code = device_config_live_set(dev, key, val);
+    if (was_running)
+        rmm_machine_run(1);
+    if (!code)
+        config_save();
+    snprintf(why, n, "%s", (code == -1) ? "no such device running" : (code == -2) ? "the device has no such option"
+                              : (code == -3) ? "the option takes a hard reset" : "");
+    return code;
+#else
+    (void) dev, (void) key, (void) val;
+    snprintf(why, n, "this build has no live device settings");
+    return -5;
+#endif
+}
+
+static cJSON *
+rpc_dev_config_set(cJSON *params, rmm_rpc_err_t *err)
+{
+    const char *dev = rpc_string(params, "device", err);
+    const char *key = dev ? rpc_string(params, "key", err) : NULL;
+    cJSON      *value_item;
+    cJSON      *reply;
+    char        why[96];
+
+    if (!key)
+        return NULL;
+    value_item = cJSON_GetObjectItemCaseSensitive(params, "value");
+    if (!cJSON_IsNumber(value_item) || (value_item->valuedouble != (double) (int) value_item->valuedouble))
+        return rpc_fail(err, RPC_INVALID_PARAMS, "'value' must be an integer");
+    if (rmm_devcfg_set(dev, key, (int) value_item->valuedouble, why, sizeof(why)))
+        return rpc_fail(err, RPC_INVALID_PARAMS, "%s/%s: %s", dev, key, why);
+    reply = cJSON_CreateObject();
+    cJSON_AddStringToObject(reply, "applies", "now");
     return reply;
 }
 
@@ -5442,7 +5533,8 @@ static const rmm_method_t rmm_methods[] = {
       .doc     = "make a client pause outlive its connection" },
     { .name    = "cpu.regs.get",
       .fn      = rpc_cpu_regs_get,
-      .returns = "eax ecx edx ebx esp ebp esi edi eip eflags cs ss ds es fs gs cs_base cr0 cr2 cr3 cr4",
+      .returns = "eax ecx edx ebx esp ebp esi edi eip eflags cs ss ds es fs gs cs_base ss_base ds_base es_base "
+                 "gdt_base gdt_limit ldt ldt_base idt_base cs_32 cr0 cr2 cr3 cr4",
       .flags   = RMM_MF_PAUSED,
       .doc     = "registers" },
     { .name    = "cpu.regs.set",
@@ -5458,6 +5550,13 @@ static const rmm_method_t rmm_methods[] = {
       .returns = "addr len data",
       .flags   = RMM_MF_PAUSED,
       .doc     = "read physical memory as hex (len up to limits.mem_max)" },
+    { .name    = "mem.tlb.get",
+      .fn      = rpc_mem_tlb_get,
+      .params  = "addr:int",
+      .returns = "addr read_phys write_phys walk_phys",
+      .flags   = RMM_MF_PAUSED,
+      .doc     = "the CPU's cached read and write translation of a linear page beside the page-table walk; "
+                 "-1 when none is cached" },
     { .name    = "mem.lin.read",
       .fn      = rpc_mem_lin_read,
       .params  = "addr:int len:int",
@@ -5554,6 +5653,11 @@ static const rmm_method_t rmm_methods[] = {
       .params  = "section:string key:string value:int",
       .returns = "applies pending",
       .doc     = "set a cfg key (now or at the next hard reset)" },
+    { .name    = "dev.config.set",
+      .fn      = rpc_dev_config_set,
+      .params  = "device:string key:string value:int",
+      .returns = "applies",
+      .doc     = "set a running device's live option, as dev nv15_agp key fill_mpix, without a reset" },
     { .name    = "config.describe",
       .fn      = rpc_config_describe,
       .params  = "section:string key:string",
@@ -6188,7 +6292,7 @@ rmm_json(const char *line)
 
 static const char rmm_help[] =
     "OK commands: status pause continue regs mem<addr,len> memw<addr,hex[,raw]> sendkey<k[+k]> type<text> "
-    "savevm<tag> loadvm<tag> delvm<tag> snapshots devices quit help";
+    "savevm<tag> loadvm<tag> delvm<tag> snapshots devices devcfg<device key value> quit help";
 
 /* savevm/loadvm/delvm <tag>, as QEMU's HMP. The run state is kept; snapshot/restore
    are the old spellings. */
@@ -6318,6 +6422,30 @@ rmm_cmd_devices(void)
     rmm_send("%s", line);
 }
 
+/* devcfg DEVICE KEY VALUE: dev.config.set as a line command. */
+static void
+rmm_cmd_devcfg(char *args)
+{
+    char  dev[64], key[64], why[96];
+    long  val;
+    char *end;
+
+    if (!args || (sscanf(args, "%63s %63s", dev, key) != 2)) {
+        rmm_send("ERR usage: devcfg DEVICE KEY VALUE");
+        return;
+    }
+    args = strstr(args, key) + strlen(key);
+    val  = strtol(args, &end, 0);
+    if ((end == args) || *end) {
+        rmm_send("ERR usage: devcfg DEVICE KEY VALUE");
+        return;
+    }
+    if (rmm_devcfg_set(dev, key, (int) val, why, sizeof(why)))
+        rmm_send("ERR %s/%s: %s", dev, key, why);
+    else
+        rmm_send("OK %s/%s %ld", dev, key, val);
+}
+
 static void
 rmm_cmd_snapshots(void)
 {
@@ -6419,6 +6547,8 @@ rmm_dispatch(char *line)
         rmm_cmd_snapshots();
     else if (!strcasecmp(cmd, "devices"))
         rmm_cmd_devices();
+    else if (!strcasecmp(cmd, "devcfg"))
+        rmm_cmd_devcfg(args);
     else if (!strcasecmp(cmd, "exportvm") || !strcasecmp(cmd, "loadfile"))
         rmm_cmd_snapfile(strcasecmp(cmd, "exportvm") ? "loadfile" : "exportvm", args);
     else if (!strcasecmp(cmd, "quit") || !strcasecmp(cmd, "exit")) {
@@ -6720,7 +6850,7 @@ rmm_init(void)
 void
 rmm_close(void)
 {
-    rmm_snap_shutdown();
+    /* The snapshot writer stops in rmm_snap_exit(), once the machine has stopped. */
     if (listen_socket == RMM_BAD_SOCKET)
         return;
 

@@ -89,6 +89,8 @@ codegen_alloc_bytes(codeblock_t *block, int size)
         /*Add a jump instruction to the new block*/
         codegen_addbyte(block, 0xe9); /*JMP*/
         codegen_addlong(block, (uintptr_t) new_ptr - (uintptr_t) &block_write_data[block_pos + 4]);
+        if (codegen_jitmap_on)
+            codegen_jitmap_segment(block, block_write_data, block_pos);
 
         /*Set write address to start of new block*/
         block_pos        = 0;

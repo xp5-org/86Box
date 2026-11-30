@@ -141,6 +141,7 @@ int force_debug = 0; /* (O) force debug output */
 #endif
 int settings_only     = 0; /* (O) show only the settings dialog */
 int confirm_exit_cmdl = 1; /* (O) do not ask for confirmation on quit if set to 0 */
+int headless          = 0; /* (O) no window or dialog: Qt's offscreen platform, messages go to the log */
 #ifdef _WIN32
 uint64_t unique_id   = 0;
 uint64_t source_hwnd = 0;
@@ -846,6 +847,10 @@ pc_show_usage(void)
             "--monitor-start-paused\t- hold the machine paused from power on until a monitor client resumes it\n"
 #endif
             "-N or --noconfirm\t\t- do not ask for confirmation on quit\n"
+#ifndef USE_SDL_UI
+            "--headless\t\t\t- run with no window: Qt's offscreen platform, no dialogs, messages\n"
+            "\t\t\t\t  in the log; needs -P or a VM path, implies --noconfirm\n"
+#endif
             "-P or --vmpath path\t\t- set 'path' to be root for vm\n"
             "-O or --global path\t\t- set 'path' to be global config file\n"
             "-R or --rompath path\t\t- set 'path' to be ROM path\n"
@@ -1118,6 +1123,11 @@ usage:
             test_mode = 1;
         } else if (!strcasecmp(argv[c], "--noconfirm") || !strcasecmp(argv[c], "-N")) {
             confirm_exit_cmdl = 0;
+#ifndef USE_SDL_UI
+        } else if (!strcasecmp(argv[c], "--headless")) {
+            headless          = 1;
+            confirm_exit_cmdl = 0;
+#endif
         } else if (!strcasecmp(argv[c], "--missing") || !strcasecmp(argv[c], "-M")) {
             dump_missing = 1;
         } else if (!strcasecmp(argv[c], "--donothing") || !strcasecmp(argv[c], "-Y")) {
@@ -1495,6 +1505,12 @@ usage:
     } else {
         strncpy(vmm_path, vmm_path_cfg, sizeof(vmm_path) - 1);
         vmm_path[sizeof(vmm_path) - 1] = '\0';
+    }
+
+    if (start_vmm && headless) {
+        /* The manager is a window of its own; a headless run is one machine. */
+        fprintf(stderr, "--headless runs one machine: give its folder with -P or as the VM path\n");
+        return 0;
     }
 
     if (start_vmm) {
@@ -1908,6 +1924,10 @@ pc_reset_hard_close(void)
 {
     ui_sb_set_ready(0);
 
+#ifdef USE_RMM
+    rmm_snap_reset_begin(); /* the disk overlay outlives the images closing */
+#endif
+
     /* Close all the memory mappings. */
     mem_close();
 
@@ -2175,6 +2195,7 @@ pc_reset_hard_init(void)
         pc_test_mode_entry_point();
 
 #ifdef USE_RMM
+    rmm_snap_reset_end();
     rmm_hard_resets++; /* the monitor waits on this */
 #endif
     ui_hard_reset_completed();

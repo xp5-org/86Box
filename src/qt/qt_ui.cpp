@@ -172,6 +172,17 @@ ui_msgbox_header(int flags, char *header, char *message)
     const auto hdr = QString::fromUtf8(header);
     const auto msg = QString::fromUtf8(message);
 
+    /* Headless: nobody can see or answer a box, and one left up would hold the machine for good. The
+       message goes to the log, and a question gets the answer its box defaults to, No. */
+    if (headless) {
+        pclog("%s%s%s%s\n", (flags & MBX_FATAL) ? "Fatal: " : (flags & MBX_ERROR) ? "Error: " :
+                             (flags & MBX_WARNING) ? "Warning: " : "", header ? header : "", header ? ": " : "",
+              message ? message : "");
+        if (flags & MBX_QUESTION_YN)
+            pclog("  answered No: --headless\n");
+        return 0;
+    }
+
     if (flags & MBX_QUESTION_YN) {
         const auto ask = [flags, hdr, msg]() {
             QMessageBox box((flags & MBX_WARNING) ? QMessageBox::Icon::Warning : QMessageBox::Icon::Question,

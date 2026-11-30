@@ -104,6 +104,19 @@ extern uint32_t *codeblock_hash;
 
 extern uint8_t *block_write_data;
 
+/* Host code map for profilers: with RMM_JITMAP naming a file, every contiguous run of host code a block compiles
+   to is appended to it as an rmm_jitmap_rec_t, after an 8-byte "RMMJIT1" header. */
+typedef struct rmm_jitmap_rec_t {
+    uint64_t t_ns;  /* CLOCK_MONOTONIC when the run was finished */
+    uint64_t host;  /* first host byte */
+    uint32_t len;   /* host bytes */
+    uint32_t pc;    /* guest linear address of the block */
+    uint32_t cs_base; /* guest CS base */
+    uint32_t phys;  /* guest physical address of the block */
+} rmm_jitmap_rec_t;
+extern int  codegen_jitmap_on;
+extern void codegen_jitmap_segment(const codeblock_t *block, const uint8_t *p, uint32_t len);
+
 extern int     codegen_timing_peek;
 extern uint8_t codegen_peekb(uint32_t addr);
 

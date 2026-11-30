@@ -84,6 +84,13 @@ extern void       *hdd_image_rmm_import(FILE *f, uint64_t len, int rebased, char
 extern uint64_t    hdd_image_rmm_base_len(void);
 extern int         hdd_image_rmm_base_write(FILE *f);
 extern int         hdd_image_rmm_rebase(FILE *f, uint64_t len, char *why, size_t n);
+/* A file's base blocks as the overlay's, the images left as they are: they are the images the file was
+   written beside, with every write since. */
+extern int         hdd_image_rmm_adopt(FILE *f, uint64_t len, char *why, size_t n);
+/* A hard reset closes and reopens the images: the overlay is parked between these two calls and kept
+   for every image that reopens the same file. */
+extern void        hdd_image_rmm_reset_begin(void);
+extern void        hdd_image_rmm_reset_end(void);
 /* One line per drive appended to out, e.g. "fdd 0 raw 1474560 rw". */
 extern void        fdd_rmm_snap_ident(char *out, size_t n);
 extern void        cdrom_rmm_snap_ident(char *out, size_t n);
@@ -543,6 +550,14 @@ extern int  rmm_snap_flush(int timeout_ms, int *errors);
 extern void rmm_snap_writer_hold(int hold); /* test hook */
 extern int  rmm_snap_writer_config(const char *dir, int budget_mb, int keep, char *why, size_t n);
 extern void rmm_snap_shutdown(void);
+/* Around a hard reset: pc_reset_hard_close() calls begin, pc_reset_hard_init() end. */
+extern void rmm_snap_reset_begin(void);
+extern void rmm_snap_reset_end(void);
+/* [General] rmm_snap_persist: snapshots kept in <vm dir>/rmm_snapshots across power off. */
+extern int  rmm_snap_persist;
+extern void rmm_snap_persist_save(void);
+extern void rmm_snap_persist_load(void); /* at start, before the guest runs */
+extern void rmm_snap_exit(void);         /* at power off, the machine stopped: persist_save, then shutdown */
 /* Pointer scan: records 8-byte words of dumped regions that hold an address of this
    process. Returns the hit count, or -1 with a reason. */
 extern int rmm_snap_ptrscan(char *why, size_t n);

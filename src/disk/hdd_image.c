@@ -1298,12 +1298,50 @@ rmm_disk_before_write(uint8_t id, uint32_t sector, uint32_t count)
     }
 }
 
-/* Image closing: invalidates the overlay and older snapshots. */
+/* A hard reset closes every image and opens it again. Between hdd_image_rmm_reset_begin() and
+   hdd_image_rmm_reset_end() a closing image parks its overlay; reopening the same file with the same
+   size takes it back, so snapshots taken before the reset still restore. */
+static int      rmm_disk_parking;
+static uint8_t  rmm_disk_parked[HDD_NUM];
+static char     rmm_disk_parked_fn[HDD_NUM][MAX_IMAGE_PATH_LEN];
+static uint64_t rmm_disk_parked_sectors[HDD_NUM];
+
+/* Image closing: invalidates the overlay and older snapshots, unless a hard reset parks it. */
 static void
 rmm_disk_drop(uint8_t id)
 {
+    if (rmm_disk_parking && hdd_images[id].loaded && !rmm_disk_parked[id]) {
+        rmm_disk_parked[id] = 1;
+        snprintf(rmm_disk_parked_fn[id], sizeof(rmm_disk_parked_fn[id]), "%s", hdd[id].fn);
+        rmm_disk_parked_sectors[id] = (uint64_t) hdd_images[id].last_sector + 1;
+        return;
+    }
+    if (rmm_disk_parked[id])
+        return; /* parked already; hdd_image_rmm_reset_end() decides */
     rmm_disk_clear(&rmm_disks[id]);
     rmm_disks[id].epoch++;
+}
+
+void
+hdd_image_rmm_reset_begin(void)
+{
+    rmm_disk_parking = 1;
+}
+
+void
+hdd_image_rmm_reset_end(void)
+{
+    rmm_disk_parking = 0;
+    for (int id = 0; id < HDD_NUM; id++) {
+        if (!rmm_disk_parked[id])
+            continue;
+        rmm_disk_parked[id] = 0;
+        if (hdd_images[id].loaded && !strcmp(hdd[id].fn, rmm_disk_parked_fn[id]) &&
+            ((uint64_t) hdd_images[id].last_sector + 1 == rmm_disk_parked_sectors[id]))
+            continue;
+        rmm_disk_clear(&rmm_disks[id]);
+        rmm_disks[id].epoch++;
+    }
 }
 
 void *
@@ -1410,13 +1448,13 @@ hdd_image_rmm_free(void *p)
     free(snap);
 }
 
-/* The last snapshot is gone: stop keeping copies. */
+/* The last snapshot is gone: a rebase load may roll the disks back again, and without rmm_disk_track the copies go. */
 void
 hdd_image_rmm_disarm(void)
 {
+    rmm_disk_armed = 0;
     if (rmm_disk_track)
         return; /* the copies go back to the first write since the image was opened */
-    rmm_disk_armed = 0;
     for (int id = 0; id < HDD_NUM; id++)
         rmm_disk_clear(&rmm_disks[id]);
 }
@@ -1587,9 +1625,11 @@ hdd_image_rmm_base_write(FILE *f)
 }
 
 /* Writes the base blocks of a file's DBAS section into this process's images, turning a copy of
-   the images taken when the file was written back into the images its snapshot is based on. The
-   images must not have been written since they were opened: the overlay is empty. Needs the
-   machine paused; a snapshot restore must follow, since the guest's view of the disk changes.
+   the images taken when the file was written back into the images its snapshot is based on. An
+   image written since it was opened is first rolled back to the bytes it had then, which the
+   overlay keeps with rmm_disk_track on, so one process can load snapshot after snapshot; that
+   needs no snapshot of this process to hold the overlay. Needs the machine paused; a snapshot
+   restore must follow, since the guest's view of the disk changes.
    0, or -1 with why and the images untouched. */
 int
 hdd_image_rmm_rebase(FILE *f, uint64_t len, char *why, size_t n)
@@ -1642,9 +1682,10 @@ hdd_image_rmm_rebase(FILE *f, uint64_t len, char *why, size_t n)
                      (uint64_t) hdd_images[id].last_sector + 1, hdr[id].sectors);
             return -1;
         }
-        if (rmm_disks[id].n) {
-            snprintf(why, n, "hard disk %i was written since this 86Box opened it, so it is no longer the copy "
-                     "the snapshot file was written beside; start the copy paused", id);
+        if (rmm_disks[id].n && (rmm_disk_armed || !rmm_disk_track)) {
+            snprintf(why, n, "hard disk %i was written since this 86Box opened it, and %s; delete them, or start "
+                     "the copy paused", id, rmm_disk_armed ? "snapshots in this process still hold those writes"
+                                                         : "rmm_disk_track is off, so the bytes it had are gone");
             return -1;
         }
         fseeko64(f, start[id], SEEK_SET);
@@ -1663,6 +1704,16 @@ hdd_image_rmm_rebase(FILE *f, uint64_t len, char *why, size_t n)
         return -1;
     }
     for (int id = 0; id < HDD_NUM; id++) {
+        rmm_disk_t *d = &rmm_disks[id];
+
+        if (!seen[id] || !d->n)
+            continue;
+        for (uint32_t i = 0; i < d->cap; i++)
+            if (d->e[i].used && d->e[i].base)
+                rmm_disk_io(id, d->e[i].blk, d->e[i].base, 1);
+        rmm_disk_clear(d);
+    }
+    for (int id = 0; id < HDD_NUM; id++) {
         if (!seen[id])
             continue;
         fseeko64(f, start[id], SEEK_SET);
@@ -1676,6 +1727,97 @@ hdd_image_rmm_rebase(FILE *f, uint64_t len, char *why, size_t n)
         rmm_disks[id].hash_ok = 0;
     }
     free(b);
+    return 0;
+}
+
+/* Takes a file's DBAS section as the overlay's base blocks without writing the images: the images
+   are the ones the file was written beside, with every write since, as after 86Box powered off with
+   snapshots and started again. The images must be unwritten since they opened. 0, or -1 with why and
+   the overlay untouched. */
+int
+hdd_image_rmm_adopt(FILE *f, uint64_t len, char *why, size_t n)
+{
+    rmm_disk_basehdr_t hdr[HDD_NUM];
+    int64_t            start[HDD_NUM];
+    uint8_t            seen[HDD_NUM] = { 0 };
+    uint32_t           cnt;
+
+    if ((len < sizeof(cnt)) || (fread(&cnt, sizeof(cnt), 1, f) != 1) || (cnt > HDD_NUM)) {
+        snprintf(why, n, "the base block section is damaged");
+        return -1;
+    }
+    len -= sizeof(cnt);
+    for (uint32_t i = 0; i < cnt; i++) {
+        rmm_disk_basehdr_t h;
+        uint64_t           body;
+
+        if ((len < sizeof(h)) || (fread(&h, sizeof(h), 1, f) != 1) || (h.id >= HDD_NUM) || seen[h.id] ||
+            (h.blksize != RMM_DISK_FILE_BLK)) {
+            snprintf(why, n, "the base block section is damaged");
+            return -1;
+        }
+        len -= sizeof(h);
+        body = (uint64_t) h.n * (sizeof(uint32_t) + RMM_DISK_FILE_BLK);
+        if (len < body) {
+            snprintf(why, n, "the base block section is truncated");
+            return -1;
+        }
+        len -= body;
+        seen[h.id]  = 1;
+        hdr[h.id]   = h;
+        start[h.id] = ftello64(f);
+        if (fseeko64(f, (int64_t) body, SEEK_CUR)) {
+            snprintf(why, n, "the base block section is truncated");
+            return -1;
+        }
+    }
+    for (int id = 0; id < HDD_NUM; id++) {
+        if (seen[id] != hdd_images[id].loaded) {
+            snprintf(why, n, "hard disk %i is %s here but %s in the snapshot", id,
+                     hdd_images[id].loaded ? "attached" : "not attached", seen[id] ? "attached" : "not attached");
+            return -1;
+        }
+        if (!seen[id])
+            continue;
+        if (hdr[id].sectors != (uint64_t) hdd_images[id].last_sector + 1) {
+            snprintf(why, n, "hard disk %i has %" PRIu64 " sectors here, %" PRIu64 " in the snapshot", id,
+                     (uint64_t) hdd_images[id].last_sector + 1, hdr[id].sectors);
+            return -1;
+        }
+        if (rmm_disks[id].n) {
+            snprintf(why, n, "hard disk %i was written since this 86Box opened it", id);
+            return -1;
+        }
+    }
+    for (int id = 0; id < HDD_NUM; id++) {
+        rmm_disk_t *d = &rmm_disks[id];
+
+        if (!seen[id])
+            continue;
+        fseeko64(f, start[id], SEEK_SET);
+        for (uint32_t k = 0; k < hdr[id].n; k++) {
+            rmm_blob_t     *b = malloc(sizeof(rmm_blob_t));
+            rmm_disk_ent_t *e;
+            uint32_t        blk;
+
+            if (!b || (fread(&blk, sizeof(blk), 1, f) != 1) || (fread(b->data, RMM_DISK_FILE_BLK, 1, f) != 1) ||
+                ((uint64_t) blk * RMM_DISK_SECT >= hdr[id].sectors) || !(e = rmm_disk_find(d, blk, 1))) {
+                free(b);
+                snprintf(why, n, "the base block section is damaged");
+                for (int j = 0; j <= id; j++)
+                    rmm_disk_clear(&rmm_disks[j]);
+                return -1;
+            }
+            b->refs = 1;
+            rmm_blob_put(e->base);
+            rmm_blob_put(e->view);
+            e->base  = b;
+            e->view  = rmm_disk_read_blob(id, blk);
+            e->dirty = 0;
+        }
+        d->hash_ok = 0;
+    }
+    rmm_disk_armed = 1;
     return 0;
 }
 

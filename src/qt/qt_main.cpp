@@ -42,9 +42,8 @@
 Q_IMPORT_PLUGIN(QICOPlugin)
 #    ifdef Q_OS_WINDOWS
 Q_IMPORT_PLUGIN(QWindowsIntegrationPlugin)
-#        ifdef USE_AUTOMATION
+/* --headless and automation select QT_QPA_PLATFORM=offscreen */
 Q_IMPORT_PLUGIN(QOffscreenIntegrationPlugin)
-#        endif
 #        if QT_VERSION >= QT_VERSION_CHECK(6, 7, 0)
 /* Qt 6.7 renamed the windowsvista style plugin */
 Q_IMPORT_PLUGIN(QModernWindowsStylePlugin)
@@ -508,6 +507,16 @@ main(int argc, char *argv[])
 #endif
     QSurfaceFormat::setDefaultFormat(fmt);
 
+    /* --headless picks the platform, which Qt reads once, as the QApplication is made; pc_init parses the
+       rest of the command line later. */
+    for (int i = 1; i < argc; i++) {
+        if (!strcasecmp(argv[i], "--headless")) {
+            qputenv("QT_QPA_PLATFORM", "offscreen");
+            headless = 1;
+            break;
+        }
+    }
+
     QApplication app(argc, argv);
     QLocale::setDefault(QLocale::C);
     setlocale(LC_NUMERIC, "C");
@@ -568,6 +577,10 @@ main(int argc, char *argv[])
 #endif
 
     if (!pc_init_roms()) {
+        if (headless) {
+            fprintf(stderr, "%s could not find any usable ROM images; give their folder with -R\n", EMU_NAME);
+            return 6;
+        }
         QMessageBox fatalbox(QMessageBox::Icon::Critical, QObject::tr("No ROMs found"),
                              QObject::tr("%1 could not find any usable ROM images.\n\nPlease <a href=\"%2\">download</a> a ROM set and extract it into the \"roms\" directory.").arg(EMU_NAME, EMU_ROMS_URL),
                              QMessageBox::Ok);
@@ -610,7 +623,11 @@ main(int argc, char *argv[])
     }
 
     // UUID / copy / move detection
-    if (!util::compareUuid()) {
+    if (!util::compareUuid() && headless) {
+        /* Nobody can answer; leave the UUID and MAC addresses as they are, like Cancel. */
+        pclog("This machine might have been moved or copied: start it with --assume_moved_vm or "
+              "--assume_copied_vm to record which\n");
+    } else if (!util::compareUuid()) {
         QMessageBox movewarnbox;
         movewarnbox.setIcon(QMessageBox::Icon::Warning);
         movewarnbox.setText(QObject::tr("This machine might have been moved or copied."));
@@ -631,7 +648,7 @@ main(int argc, char *argv[])
 #ifdef Q_OS_WINDOWS
 #    if !defined(EMU_BUILD_NUM) || (EMU_BUILD_NUM != 5624)
     HWND winbox = FindWindowW(L"TWinBoxMain", NULL);
-    if (winbox &&
+    if (!headless && winbox &&
         FindWindowExW(winbox, NULL, L"TToolBar", NULL) &&
         FindWindowExW(winbox, NULL, L"TListBox", NULL) &&
         FindWindowExW(winbox, NULL, L"TStatusBar", NULL) &&
@@ -650,6 +667,11 @@ main(int argc, char *argv[])
     }
 #endif
 
+    if (settings_only && headless) {
+        fprintf(stderr, "--settings is a dialog; it does not run with --headless\n");
+        return 0;
+    }
+
     if (settings_only) {
         VMManagerClientSocket manager_socket;
         if (qgetenv("VMM_86BOX_SOCKET").size()) {
@@ -665,7 +687,9 @@ main(int argc, char *argv[])
     }
 
     /* Warn the user about unsupported configs */
-    if (cpu_override) {
+    if (cpu_override && headless)
+        pclog("Loading an unsupported configuration: CPU type filtering by machine is off\n");
+    else if (cpu_override) {
         QMessageBox warningbox(QMessageBox::Icon::Warning, QObject::tr("You are loading an unsupported configuration"),
                                QObject::tr("CPU type filtering based on selected machine is disabled for this emulated machine.\n\nThis makes it possible to choose a CPU that is otherwise incompatible with the selected machine. However, you may run into incompatibilities with the machine BIOS or other software.\n\nEnabling this setting is not officially supported and any bug reports filed may be closed as invalid."),
                                QMessageBox::NoButton);
@@ -819,6 +843,9 @@ main(int argc, char *argv[])
         plat_set_thread_name(nullptr, "qt_thread");
 
         pc_reset_hard_init();
+#ifdef USE_RMM
+        rmm_snap_persist_load(); /* before the guest first runs */
+#endif
         main_window->updateMouseStrings();
 
         /* The VNC renderer starts paused until a client connects. */
@@ -845,6 +872,9 @@ main(int argc, char *argv[])
     rmm_close();
     runctl_request_stop();
     main_thread->join();
+#ifdef USE_RMM
+    rmm_snap_exit(); /* the machine is stopped and its disks still open */
+#endif
     pc_close(nullptr);
     endblit();
 

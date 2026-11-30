@@ -584,9 +584,74 @@ block_free_list_get(void)
     return block;
 }
 
+int codegen_jitmap_on;
+#ifndef _WIN32
+#    include <stdio.h>
+#    include <time.h>
+static FILE    *jitmap_f;
+static uint64_t jitmap_flushed_ns;
+
+static uint64_t
+jitmap_now_ns(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t) ts.tv_sec * 1000000000ull + (uint64_t) ts.tv_nsec;
+}
+
+static void
+codegen_jitmap_init(void)
+{
+    const char *path = getenv("RMM_JITMAP");
+
+    if (!path || !*path || jitmap_f)
+        return;
+    jitmap_f = fopen(path, "wb");
+    if (!jitmap_f)
+        return;
+    setvbuf(jitmap_f, NULL, _IOFBF, 1 << 20);
+    fwrite("RMMJIT1", 1, 8, jitmap_f);
+    jitmap_flushed_ns = jitmap_now_ns();
+    codegen_jitmap_on = 1;
+}
+
+/* Appends one run of host code and flushes once a second, so a killed process loses at most the last second. */
+void
+codegen_jitmap_segment(const codeblock_t *block, const uint8_t *p, uint32_t len)
+{
+    rmm_jitmap_rec_t r;
+
+    if (!jitmap_f || !p || !len)
+        return;
+    r.t_ns = jitmap_now_ns();
+    r.host = (uint64_t) (uintptr_t) p;
+    r.len  = len;
+    r.pc   = block->pc;
+    r.cs_base = block->_cs;
+    r.phys = block->phys;
+    fwrite(&r, sizeof(r), 1, jitmap_f);
+    if (r.t_ns - jitmap_flushed_ns > 1000000000ull) {
+        fflush(jitmap_f);
+        jitmap_flushed_ns = r.t_ns;
+    }
+}
+#else
+static void
+codegen_jitmap_init(void)
+{
+}
+
+void
+codegen_jitmap_segment(UNUSED(const codeblock_t *block), UNUSED(const uint8_t *p), UNUSED(uint32_t len))
+{
+}
+#endif
+
 void
 codegen_init(void)
 {
+    codegen_jitmap_init();
     codegen_check_regs();
     codegen_allocator_init();
 #ifdef CODEGEN_BACKEND_HAS_BLOCK_LINK

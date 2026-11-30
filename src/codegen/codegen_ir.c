@@ -1093,6 +1093,8 @@ codegen_ir_compile(ir_data_t *ir, codeblock_t *block)
     }
 
     codegen_backend_epilogue(block);
+    if (codegen_jitmap_on)
+        codegen_jitmap_segment(block, block_write_data, block_pos);
     block_write_data = NULL;
 #if 0
     if (has_ea)
