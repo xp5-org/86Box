@@ -207,7 +207,7 @@ rmm_set_pause(int want_paused)
     if (want_paused)
         runctl_pause_wait(RUN_PAUSE_USER);
     else
-        runctl_resume(RUN_PAUSE_USER_RESUMABLE);
+        runctl_resume(RUN_PAUSE_USER | RUN_PAUSE_FOCUS | RUN_PAUSE_SLEEP);
     for (int i = 0; i < 50 && (!!dopause != !!want_paused); i++)
         plat_delay_ms(10);
     return !!dopause == !!want_paused;
@@ -4203,11 +4203,11 @@ rpc_machine_acpi_shutdown(UNUSED(cJSON *params), rmm_rpc_err_t *err)
         acpi_pwrbut_pressed = 1;
         return cJSON_CreateObject();
     }
-    if (device_has_power_button()) {
+    if (machine_power_button_type() >= 0) {
         const int was_paused = dopause;
 
         rmm_set_pause(1); /* device state changes need a quiescent CPU, as in the menu */
-        device_power_button();
+        machine_power_button_press();
         rmm_set_pause(was_paused);
         return cJSON_CreateObject();
     }

@@ -99,14 +99,10 @@ extern const device_t weitek_4167_device;
 extern const device_t acpa_mca_device;
 extern const device_t sscape_device;
 extern const device_t vortex2_device;
-extern const device_t emu8008_ct4600_device;
-extern const device_t emu8008_ct4650_device;
-extern const device_t emu8008_ct4655_device;
 extern const device_t sb_emu8008_legacy_device;
 
 /* Super I/O variants no header declares. */
 extern const device_t pc87307_15c_device;
-extern const device_t pc87307_both_device;
 extern const device_t pc97307_device;
 extern const device_t isp1020a_device;
 extern const device_t mouse_mtouch_device;
@@ -468,7 +464,7 @@ static const struct {
     N400(scsi_lcs6821n_device), N400(scsi_rt1000b_device), N400(scsi_rt1000mc_device),
     N400(scsi_t130_device), N400(scsi_t130b_device), N400(scsi_ls2000_device),
 #define T128(d) { &d, t128_rmm_snap, 0 }
-    T128(scsi_t128_device), T128(scsi_t228_device), T128(scsi_pas_device),
+    T128(scsi_t128_device), T128(scsi_t228_device),
 #define N8XX(d) { &d, ncr53c8xx_rmm_snap, 0 }
     N8XX(ncr53c810_pci_device), N8XX(ncr53c810_onboard_pci_device), N8XX(ncr53c815_pci_device),
     N8XX(ncr53c820_pci_device), N8XX(ncr53c825a_pci_device), N8XX(ncr53c860_pci_device),
@@ -476,9 +472,7 @@ static const struct {
 #define AIC7(d) { &d, aic7xxx_rmm_snap, 0 }
     AIC7(aic7880_pci_device), AIC7(aha274x_device), AIC7(aha2940_pci_device),
     AIC7(aha2940u_pci_device), AIC7(aha2944uw_pci_device),
-#ifdef USE_AIC7890
     AIC7(aic7890_pci_device), AIC7(aha2940u2w_pci_device),
-#endif
     { &philips_cm153_device, cm153_rmm_snap, 0 },
     { &hitachi_cdrom_isa_device, hitachi_rmm_snap, 0 },
     { &hitachi_cdrom_mca_device, hitachi_rmm_snap, 0 },
@@ -610,7 +604,6 @@ static const struct {
     { &pc87306_device, sio_pc87306_rmm_snap, 0 },
     /* sio_pc87307 */
     { &pc87307_15c_device, sio_pc87307_rmm_snap, 0 },
-    { &pc87307_both_device, sio_pc87307_rmm_snap, 0 },
     { &pc87307_device, sio_pc87307_rmm_snap, 0 },
     { &pc97307_device, sio_pc87307_rmm_snap, 0 },
     /* sio_pc87309 */
@@ -1447,9 +1440,7 @@ static const struct {
     { &acpa_mca_device, acpa_rmm_snap, 0 },
     { &sscape_device, sscape_rmm_snap, 0 },
     { &vortex2_device, vortex2_rmm_snap, 0 },
-    { &emu8008_ct4600_device, emu8008_rmm_snap, 0 },
-    { &emu8008_ct4650_device, emu8008_rmm_snap, 0 },
-    { &emu8008_ct4655_device, emu8008_rmm_snap, 0 },
+    { &sb_awe64d_device, emu8008_rmm_snap, 0 },
     { &sb_emu8008_legacy_device, sb16_rmm_snap, 0 },
     { &i82557_device, i8255x_rmm_snap, 0 },
     { &i82557b_onboard_device, i8255x_rmm_snap, 0 },

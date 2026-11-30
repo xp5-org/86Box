@@ -281,7 +281,7 @@ tvis_recalctimings(svga_t *svga)
     if (svga->crtc[0x30] || svga->vidclock)
         svga->clock = (cpuclock * (double) (1ULL << 32)) / 28636363.0;
 
-    svga->vertical_linedbl = !svga->interlace && (svga->vtotal < 400);
+    svga->vertical_linedbl = !svga->interlace && (svga->vtotal < 400) && !disable_doubling;
     tv_halved              = svga->crtc[0x30] && !(svga->seqregs[0x25] & 0x20);
     if (tv_halved && (svga->render != svga_render_blank)) {
         svga->hdisp >>= 1;
@@ -328,18 +328,11 @@ tvis_out(uint16_t addr, uint8_t val, void *priv)
         case 0x3c5:
             if (svga->seqaddr > 0x3f)
                 return;
+            if (svga->seqaddr == 1)
+                break;
             o                                  = svga->seqregs[svga->seqaddr & 0x3f];
             svga->seqregs[svga->seqaddr & 0x3f] = val;
-            if (o != val && (svga->seqaddr & 0x3f) == 1) {
-                svga_recalctimings(svga);
-            }
             switch (svga->seqaddr & 0x3f) {
-                case 1:
-                    if (svga->scrblank && !(val & 0x20))
-                        svga->fullchange = 3;
-                    svga->scrblank = (svga->scrblank & ~0x20) | (val & 0x20);
-                    svga_recalctimings(svga);
-                    break;
                 case 2:
                     svga->writemask = val & 0xf;
                     break;

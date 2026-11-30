@@ -1,6 +1,6 @@
 msgid ""
 msgstr ""
-"PO-Revision-Date: 2026-11-23 04:05+0000\n"
+"PO-Revision-Date: 2026-11-30 17:42+0000\n"
 "Last-Translator: BlueRain-debug <bluerain.debug@gmail.com>\n"
 "Language-Team: Chinese (Simplified Han script) <https://weblate.86box.net/"
 "projects/86box/86box/zh_Hans/>\n"
@@ -205,6 +205,9 @@ msgstr "过扫描"
 msgid "Change contrast for monochrome display"
 msgstr "更改单色显示对比度"
 
+msgid "Disable pixel and line doubling"
+msgstr ""
+
 msgid "&Media"
 msgstr "介质(&M)"
 
@@ -275,7 +278,7 @@ msgid "&MT-32 Reset"
 msgstr "重置MT-32(&M)"
 
 msgid "All &notes off"
-msgstr ""
+msgstr "关闭所有备注(&N)"
 
 msgid "Show MIDI &LCD"
 msgstr "显示MIDI &LCD"
@@ -529,23 +532,8 @@ msgstr "动态重编译器已激活"
 msgid "Dynamic recompiler is inactive"
 msgstr "动态重编译器已被停用"
 
-msgid "Accurate FPU environment on the dynamic recompiler"
-msgstr "动态重编译器下更准确的FPU模拟"
-
-msgid "Block linking on the dynamic recompiler"
-msgstr "动态重编译器下的块链接"
-
 msgid "Debug registers on 486 and later processors"
 msgstr "486及更新的处理器上的调试寄存器"
-
-msgid "CPU frame size"
-msgstr "CPU 执行帧大小"
-
-msgid "Larger frames (less smooth)"
-msgstr "大执行帧 (操作欠平滑)"
-
-msgid "Smaller frames (smoother)"
-msgstr "小执行帧 (操作更平滑)"
 
 msgid "Video:"
 msgstr "显卡:"
@@ -782,7 +770,7 @@ msgid "IDE Conflict"
 msgstr "IDE冲突"
 
 msgid "These IDE controllers need channels that another device already has, and will not work:"
-msgstr ""
+msgstr "以下IDE控制器所需的通道资源已被其他设备占用，无法正常工作："
 
 msgid "Do you want to save the configuration anyway?"
 msgstr "确定仍然保存配置吗？"
@@ -1148,34 +1136,13 @@ msgid "An Intel 82365SL-compatible PC Card (PCMCIA) controller with two sockets,
 msgstr ""
 
 msgid "Network:"
-msgstr ""
+msgstr "网络："
 
 msgid "Socket %1"
 msgstr ""
 
 msgid "Socket %1: %2"
 msgstr ""
-
-msgid "The PC Card controller is an ISA card, and this machine has no ISA slot."
-msgstr ""
-
-msgid "Choose a machine with ISA slots on the Machine page to fit one."
-msgstr ""
-
-msgid "The sockets are unavailable while the controller is not fitted."
-msgstr ""
-
-msgid "Tick the box above to fit it."
-msgstr ""
-
-msgid "Configure is unavailable because the socket is empty.\nSelect a card first."
-msgstr ""
-
-msgid "Configure the %1."
-msgstr "配置%1。"
-
-msgid "This card has no settings to configure."
-msgstr "扩展卡无可配置项目。"
 
 msgid "Other devices"
 msgstr "其他设备"
@@ -1350,7 +1317,7 @@ msgid "&MD DATA %1 (%2): %3"
 msgstr ""
 
 msgid "MD DATA %1 (%2): %3"
-msgstr ""
+msgstr "MD DATA %1 (%2): %3"
 
 msgid "Welcome to 86Box!"
 msgstr "欢迎使用 86Box！"
@@ -1410,40 +1377,40 @@ msgid "Video card \"%s\""
 msgstr ""
 
 msgid "Keyboard \"%s\""
-msgstr ""
+msgstr "键盘“%s”"
 
 msgid "Mouse \"%s\""
-msgstr ""
+msgstr "鼠标“%s”"
 
 msgid "Tablet \"%s\""
-msgstr ""
+msgstr "数位板“%s”"
 
 msgid "Joystick \"%s\""
 msgstr ""
 
 msgid "Sound card \"%s\""
-msgstr ""
+msgstr "声卡“%s”"
 
 msgid "MIDI output device \"%s\""
-msgstr ""
+msgstr "MIDI输出设备“%s”"
 
 msgid "MIDI input device \"%s\""
-msgstr ""
+msgstr "MIDI输入设备“%s”"
 
 msgid "Network card \"%s\""
-msgstr ""
+msgstr "网卡“%s”"
 
 msgid "Serial port device \"%s\""
-msgstr ""
+msgstr "串口设备“%s”"
 
 msgid "Parallel port device \"%s\""
-msgstr ""
+msgstr "并口设备“%s”"
 
 msgid "Game port \"%s\""
 msgstr ""
 
 msgid "SCSI card \"%s\""
-msgstr ""
+msgstr "SCSI卡“%s”"
 
 msgid "Floppy controller \"%s\""
 msgstr ""
@@ -1516,6 +1483,48 @@ msgstr "无法创建镜像"
 
 msgid "%1 Device Configuration"
 msgstr "%1 设备配置"
+
+msgid "Advanced"
+msgstr "高级"
+
+msgid "Compatibility"
+msgstr "兼容性"
+
+msgid "Floppy port switching (SW3-1)"
+msgstr ""
+
+msgid "Automatic port exchange"
+msgstr ""
+
+msgid "Fixed port range"
+msgstr ""
+
+msgid "Floppy density preference (SW3-2)"
+msgstr ""
+
+msgid "From configured drives"
+msgstr ""
+
+msgid "1 MB (2HD)"
+msgstr ""
+
+msgid "640 KB (2DD)"
+msgstr ""
+
+msgid "Raise IRQ 2 on every vertical retrace"
+msgstr ""
+
+msgid "Skip BIOS timer checks (CPU upgrades)"
+msgstr ""
+
+msgid "Graphics GDC clock (SW2-8)"
+msgstr ""
+
+msgid "2.5 MHz"
+msgstr ""
+
+msgid "5 MHz"
+msgstr ""
 
 msgid "Monitor in sleep mode"
 msgstr "显示器处在睡眠状态"
@@ -1883,23 +1892,20 @@ msgstr "音频:"
 msgid "ACPI shutdown"
 msgstr "ACPI 关机"
 
-msgid "ACP&I shutdown"
-msgstr "ACPI 关机(&I)"
+msgid "&ACPI shutdown"
+msgstr "ACPI 关机(&A)"
 
 msgid "Power off"
 msgstr "关机"
 
-msgid "Power &off…"
-msgstr "关机(&O)…"
-
 msgid "Power &off"
 msgstr "关机(&O)"
 
-msgid "Power &off (soft)"
-msgstr ""
+msgid "Suspen&d"
+msgstr "暂停(&D)"
 
-msgid "Power off (soft)"
-msgstr ""
+msgid "Suspend"
+msgstr "暂停"
 
 msgid "Powering off the emulated machine may cause data loss. Are you sure you want to continue?"
 msgstr "直接关机可能导致数据丢失，确定要继续吗？"
@@ -2170,9 +2176,6 @@ msgstr "PIT 模式:"
 
 msgid "Auto"
 msgstr "自动"
-
-msgid "Slow"
-msgstr "慢"
 
 msgid "Fast"
 msgstr "快"
@@ -3343,11 +3346,8 @@ msgstr "弹出 %1(&J)"
 msgid "&Unmute"
 msgstr "解除静音(&U)"
 
-msgid "Softfloat FPU"
-msgstr "软浮点FPU"
-
-msgid "High performance impact"
-msgstr "重大性能影响"
+msgid "Exact 80-bit FPU arithmetic (SoftFloat)"
+msgstr "精确80位浮点运算（SoftFloat）"
 
 msgid "[Generic] RAM Disk (max. speed)"
 msgstr "[通用] 内存盘 (最大速度)"
@@ -3754,16 +3754,16 @@ msgid "Dark"
 msgstr "暗色"
 
 msgid "Style:"
-msgstr ""
+msgstr "样式："
 
 msgid "Windows 11"
 msgstr ""
 
 msgid "Windows Native"
-msgstr ""
+msgstr "Windows原生"
 
 msgid "Windows Classic"
-msgstr ""
+msgstr "Windows经典"
 
 msgid "Force interpretation"
 msgstr "强制解释执行"
@@ -3779,18 +3779,6 @@ msgstr "允许重编译(&A)"
 
 msgid "&Fast forward"
 msgstr "快进(&F)"
-
-msgid "Fast forward at startup"
-msgstr "在启动时快进"
-
-msgid "Start new machines in fast forward"
-msgstr "在开始新机器时快进"
-
-msgid "Only affects machines created from now on. Each machine can be changed in its settings, under Machine > Performance."
-msgstr ""
-
-msgid "Fast forward at &startup"
-msgstr "启动时快进(&S)"
 
 msgid "Fast forward"
 msgstr "快进"
@@ -4299,7 +4287,7 @@ msgid "Instruction"
 msgstr "指令"
 
 msgid "Note"
-msgstr ""
+msgstr "备注"
 
 msgid "Double-click a line to set or clear a breakpoint there"
 msgstr "双击某行可在该地址设置或清除断点"
@@ -4341,10 +4329,10 @@ msgid "Too many breakpoints."
 msgstr "断点过多。"
 
 msgid "Stopped: %1"
-msgstr ""
+msgstr "已停止：%1"
 
 msgid "The emulator is busy; the view was not updated."
-msgstr ""
+msgstr "模拟器正忙，视图未更新。"
 
 msgid "Stopped at a breakpoint."
 msgstr "已在断点处停止。"
@@ -4353,19 +4341,19 @@ msgid "Stopped after stepping."
 msgstr ""
 
 msgid "Stopped."
-msgstr ""
+msgstr "已停止。"
 
 msgid "Stepping…"
 msgstr ""
 
 msgid "Running."
-msgstr ""
+msgstr "正在运行。"
 
 msgid "The emulator is paused; resume it to run or step."
 msgstr ""
 
 msgid "The dynamic recompiler is off while this window is open."
-msgstr ""
+msgstr "当此窗口打开时动态重编译已被禁用。"
 
 msgid "Enter an address."
 msgstr "请输入一个地址。"
@@ -4374,16 +4362,16 @@ msgid "The selector cannot be looked up."
 msgstr ""
 
 msgid "Unknown segment \"%1\"."
-msgstr ""
+msgstr "未知段“%1”。"
 
 msgid "Unknown offset \"%1\"."
-msgstr ""
+msgstr "未知偏移量“%1”。"
 
 msgid "The linear address is not mapped to physical memory."
-msgstr ""
+msgstr "线性地址未被映射到物理内存。"
 
 msgid "\"%1\" is not an address or a register."
-msgstr ""
+msgstr "“%1”不是一个地址或寄存器。"
 
 msgid "Usage: %1"
 msgstr "用法：%1"
@@ -4678,10 +4666,10 @@ msgid "Unable to mount folder or archive"
 msgstr "无法挂载文件夹或存档"
 
 msgid "The contents don't fit on any medium the drive takes, or a file is 4 GB or larger."
-msgstr ""
+msgstr "内容超出该驱动器可使用的任一介质容量，或者存在大小达到4GB及以上的文件。"
 
 msgid "There are too many files in the top folder for the root directory of the medium."
-msgstr ""
+msgstr "根目录下的顶层文件夹内文件数量过多，超出了该介质根目录可容纳的上限。"
 
 msgid "The temporary image could not be written."
 msgstr "临时镜像无法被写入。"
@@ -4711,10 +4699,10 @@ msgid "&Unplug %1"
 msgstr "弹出%1(&U)"
 
 msgid "Plug in %1 (%2)"
-msgstr ""
+msgstr "插入%1（%2）"
 
 msgid "&Move %1 to"
-msgstr ""
+msgstr "将%1移动至(&M)"
 
 msgid "Size:"
 msgstr "容量："
@@ -4769,3 +4757,36 @@ msgstr "板卡"
 
 msgid "now in port %1"
 msgstr "现在位于端口%1"
+
+msgid "Accurate"
+msgstr ""
+
+msgid "Accuracy"
+msgstr ""
+
+msgid "These settings are only needed by software that depends on very specific hardware behavior. They can greatly reduce performance."
+msgstr "设置仅供依赖非常特定硬件行为的软件使用，可能会大幅降低性能。"
+
+msgid "Track FPU instruction and data pointers"
+msgstr "追踪FPU指令及数据指针"
+
+msgid "How the emulated programmable interval timer (PIT) works.\nSome software reads its counters for precise timing.\n\nAuto: Chooses the recommended mode for the selected machine.\nAccurate: Advances the counters on every tick like the real chip, but is slower.\nFast: Only updates the counters on demand, which may break timing-sensitive software."
+msgstr ""
+
+msgid "Translates guest code into host code in blocks instead of interpreting it one instruction at a time. Much faster, and required by the fastest processors."
+msgstr "将客户机代码按块翻译为主机代码，而非逐指令解释执行。速度较快，仿真高性能处理"
+"器需要该功能。"
+
+msgid "Runs these processors on the faster interpreter used for the 486 instead of their own, more accurate one. Has no effect while the dynamic recompiler is on."
+msgstr "对此类处理器应用面向486的高速解释器运行，而不使用它们自身更准确的解释器。动态"
+"重编译器开启时此项无效。"
+
+msgid "Emulates the FPU's 80-bit arithmetic, rounding and exceptions exactly, instead of the faster but less precise 64-bit approximation."
+msgstr "精确模拟FPU的80位运算、舍入及异常，而不是速度更快、精度更低的64位近似方案。"
+
+msgid "Keeps the FPU's last instruction and operand pointers, as saved by FNSTENV and FNSAVE, up to date in recompiled code. Some FPU exception handlers and diagnostics need them."
+msgstr ""
+
+msgid "Makes breakpoints set in the debug registers (DR0 to DR7) trigger on 486 and later processors. Only needed by debuggers and software that relies on them."
+msgstr "令在调试寄存器（DR0至DR7）上设置的断点在486及更新处理器上生效。仅调试器以及依"
+"赖该机制的软件需要此项。"

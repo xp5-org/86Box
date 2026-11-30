@@ -1000,6 +1000,40 @@ pic_any_pending(void)
     return pic.int_pending || (!cascade && pic2.int_pending);
 }
 
+/* PC-98 exposes the master PIC on even ports 00h-06h and the slave PIC on
+ * even ports 08h-1eh.  A0 of each 8259 is CPU A1; the remaining addresses are
+ * aliases caused by the PC-98 low-I/O decode. */
+static uint8_t
+pic_pc98_read(uint16_t addr, UNUSED(void *priv))
+{
+    pic_t *dev = (addr >= 0x0008) ? &pic2 : &pic;
+    return pic_read((addr >> 1) & 1, dev);
+}
+
+static void
+pic_pc98_write(uint16_t addr, uint8_t val, UNUSED(void *priv))
+{
+    pic_t *dev = (addr >= 0x0008) ? &pic2 : &pic;
+    pic_write((addr >> 1) & 1, val, dev);
+}
+
+void
+pic_init_pc98(void)
+{
+    for (uint8_t irq = 0; irq < 8; irq++)
+        irq_vector_override[irq] = -1;
+
+    pic_clear_output_callback();
+    /* The slave 8259 signals the master on IR7. */
+    cascade = 1;
+    pic_reset_hard();
+    shadow = 0;
+
+    for (uint16_t port = 0x0000; port <= 0x001e; port += 2)
+        io_sethandler(port, 0x0001, pic_pc98_read, NULL, NULL,
+                      pic_pc98_write, NULL, NULL, NULL);
+}
+
 void
 pic_init(void)
 {
@@ -1324,6 +1358,38 @@ picint_steered(uint16_t num, int level, int set, uint8_t *irq_state)
 {
     picint_lines(num, level, set, irq_state, 0);
 }
+
+#ifdef USE_VFIO
+/* The I/O APIC side of an IRQ line, for a level source which reaches the 8259 by
+   picint_steered: the wired-OR of every level source on the line. */
+void
+picint_ioapic_level(uint16_t num, int set, uint8_t *irq_state)
+{
+    uint16_t apic_lines = 0x0000;
+
+    if ((!!*irq_state) == !!set)
+        return;
+    *irq_state = !!set;
+
+    /* IRQ 2 on the bus is IRQ 9. */
+    if (num & 0x0004)
+        num = (num & ~0x0004) | 0x0200;
+
+    for (uint8_t i = 0; i < 16; i++) {
+        if (!(num & (1 << i)))
+            continue;
+        if (set)
+            pic_ioapic_lines[i]++;
+        else if (pic_ioapic_lines[i])
+            pic_ioapic_lines[i]--;
+        if (pic_ioapic_lines[i] == (!!set))
+            apic_lines |= 1 << i;
+    }
+
+    if (apic_lines)
+        ioapic_legacy_irq(apic_lines, PIC_IRQ_LEVEL, set);
+}
+#endif
 
 static uint8_t
 pic_i86_mode(pic_t *dev)

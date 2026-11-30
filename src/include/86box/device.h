@@ -71,6 +71,8 @@
 
 #define CONFIG_MAC          (0 | CONFIG_TYPE_MAC)        /* N/A */
 
+#define CONFIG_ADVANCED     ((5 << CONFIG_SHIFT) | 1)   /* Starts the Advanced page. Use an empty name. */
+
 #define CONFIG_SUBTYPE_MASK (CONFIG_IS_STRING - 1)
 
 #define CONFIG_DEP          (16 << CONFIG_SHIFT)
@@ -188,8 +190,6 @@ typedef struct _device_ {
     const char *machine;
     const device_config_t *config;
 
-    void (*power_button)(void *priv); /* Optional emulated power-button press. */
-
     const char *short_name;                           /* Short label, as on an IDE channel; name if NULL. */
     uint32_t  (*ide_boards)(const struct _device_ *); /* The IDE boards the device claims, with its
                                                          configuration as the current context. */
@@ -243,9 +243,6 @@ extern void *device_get_priv(const device_t *dev);
 extern int   device_available(const device_t *dev);
 extern void  device_speed_changed(void);
 extern void  device_force_redraw(void);
-extern int   device_has_power_button(void);
-/* Call with the CPU paused before dispatching to device state. */
-extern void  device_power_button(void);
 extern const char *device_get_bus_name(const device_t *dev);
 extern void  device_get_name(const device_t *dev, int bus, char *name);
 extern int   device_has_config(const device_t *dev);
@@ -276,6 +273,7 @@ extern void        device_migrate_config_bios(const void *priv, const char *name
 extern const char *device_get_config_string(const char *name);
 extern void        device_set_config_string(const char *str, const char *val);
 extern int         device_get_instance(void);
+extern const device_t *device_get_current(void);
 
 extern const char *device_get_internal_name(const device_t *dev);
 

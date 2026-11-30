@@ -1,6 +1,6 @@
 msgid ""
 msgstr ""
-"PO-Revision-Date: 2026-11-23 14:41+0000\n"
+"PO-Revision-Date: 2026-11-24 12:46+0000\n"
 "Last-Translator: Nelson Kerber Hennemann Filho <nelsonhf@outlook.com>\n"
 "Language-Team: Portuguese (Brazil) <https://weblate.86box.net/projects/86box/"
 "86box/pt_BR/>\n"
@@ -204,6 +204,9 @@ msgstr "Overscan"
 
 msgid "Change contrast for monochrome display"
 msgstr "Alterar contraste para exibição monocromática"
+
+msgid "Disable pixel and line doubling"
+msgstr ""
 
 msgid "&Media"
 msgstr "&Mídia"
@@ -529,23 +532,8 @@ msgstr "Recompilador dinâmico está ativo"
 msgid "Dynamic recompiler is inactive"
 msgstr "Recompilador dinâmico está inativo"
 
-msgid "Accurate FPU environment on the dynamic recompiler"
-msgstr "Ambiente FPU preciso no recompilador dinâmico"
-
-msgid "Block linking on the dynamic recompiler"
-msgstr "Encadeamento de blocos no recompilador dinâmico"
-
 msgid "Debug registers on 486 and later processors"
 msgstr "Registradores de depuração em processadores 486 e superiores"
-
-msgid "CPU frame size"
-msgstr "Tamanho do quadro da CPU"
-
-msgid "Larger frames (less smooth)"
-msgstr "Quadros maiores (menos suave)"
-
-msgid "Smaller frames (smoother)"
-msgstr "Quadros menores (mais suave)"
 
 msgid "Video:"
 msgstr "Vídeo:"
@@ -1158,27 +1146,6 @@ msgstr "Soquete %1"
 msgid "Socket %1: %2"
 msgstr "Soquete %1: %2"
 
-msgid "The PC Card controller is an ISA card, and this machine has no ISA slot."
-msgstr "O controlador PC Card é uma placa ISA, e essa máquina não tem slot ISA."
-
-msgid "Choose a machine with ISA slots on the Machine page to fit one."
-msgstr "Escolha uma máquina com slots ISA na página de Máquina para inserí-la."
-
-msgid "The sockets are unavailable while the controller is not fitted."
-msgstr "Os soquetes não estão disponíveis enquanto a controladora não for inserida."
-
-msgid "Tick the box above to fit it."
-msgstr "Marque a caixa acima para inserí-la."
-
-msgid "Configure is unavailable because the socket is empty.\nSelect a card first."
-msgstr "Configuração não está disponível porque o soquete está vazio.\nSelecione um cartão primeiro."
-
-msgid "Configure the %1."
-msgstr "Configurar o %1."
-
-msgid "This card has no settings to configure."
-msgstr "Este cartão não tem ajustes para configurar."
-
 msgid "Other devices"
 msgstr "Outros dispositivos"
 
@@ -1519,6 +1486,48 @@ msgstr "Não foi possível criar a imagem"
 
 msgid "%1 Device Configuration"
 msgstr "Configuração do dispositivo %1"
+
+msgid "Advanced"
+msgstr ""
+
+msgid "Compatibility"
+msgstr ""
+
+msgid "Floppy port switching (SW3-1)"
+msgstr ""
+
+msgid "Automatic port exchange"
+msgstr ""
+
+msgid "Fixed port range"
+msgstr ""
+
+msgid "Floppy density preference (SW3-2)"
+msgstr ""
+
+msgid "From configured drives"
+msgstr ""
+
+msgid "1 MB (2HD)"
+msgstr ""
+
+msgid "640 KB (2DD)"
+msgstr ""
+
+msgid "Raise IRQ 2 on every vertical retrace"
+msgstr ""
+
+msgid "Skip BIOS timer checks (CPU upgrades)"
+msgstr ""
+
+msgid "Graphics GDC clock (SW2-8)"
+msgstr ""
+
+msgid "2.5 MHz"
+msgstr ""
+
+msgid "5 MHz"
+msgstr ""
 
 msgid "Monitor in sleep mode"
 msgstr "Monitor em modo de suspensão"
@@ -1889,23 +1898,20 @@ msgstr "Som:"
 msgid "ACPI shutdown"
 msgstr "Desligamento por ACPI"
 
-msgid "ACP&I shutdown"
-msgstr "Desligamento por ACP&I"
+msgid "&ACPI shutdown"
+msgstr "&Desligamento por ACPI"
 
 msgid "Power off"
 msgstr "Desligar"
 
-msgid "Power &off…"
-msgstr "&Desligar…"
-
 msgid "Power &off"
 msgstr "&Desligar"
 
-msgid "Power &off (soft)"
-msgstr "&Desligar (soft)"
+msgid "Suspen&d"
+msgstr "Suspen&der"
 
-msgid "Power off (soft)"
-msgstr "Desligar (soft)"
+msgid "Suspend"
+msgstr "Suspender"
 
 msgid "Powering off the emulated machine may cause data loss. Are you sure you want to continue?"
 msgstr "Desligar a máquina virtual pode causar perda de dados. Você tem certeza que deseja continuar?"
@@ -2173,9 +2179,6 @@ msgstr "Modo PIT:"
 
 msgid "Auto"
 msgstr "Automático"
-
-msgid "Slow"
-msgstr "Lento"
 
 msgid "Fast"
 msgstr "Rápido"
@@ -3335,11 +3338,9 @@ msgstr "E&jetar %1"
 msgid "&Unmute"
 msgstr "&Reativar som"
 
-msgid "Softfloat FPU"
+#, fuzzy
+msgid "Exact 80-bit FPU arithmetic (SoftFloat)"
 msgstr "FPU Softfloat"
-
-msgid "High performance impact"
-msgstr "Alto impacto no desempenho"
 
 msgid "[Generic] RAM Disk (max. speed)"
 msgstr "[Genérico] Disco RAM (velocidade máx.)"
@@ -3768,20 +3769,6 @@ msgstr "&Permitir recompilação"
 
 msgid "&Fast forward"
 msgstr "&Avanço rápido"
-
-msgid "Fast forward at startup"
-msgstr "Avanço rápido na inicialização"
-
-msgid "Start new machines in fast forward"
-msgstr "Iniciar novas máquinas em avanço rápido"
-
-msgid "Only affects machines created from now on. Each machine can be changed in its settings, under Machine > Performance."
-msgstr ""
-"Afeta apenas máquinas criadas a partir de agora. Pode alterar em cada "
-"máquina nas suas configurações, em Máquina > Performance."
-
-msgid "Fast forward at &startup"
-msgstr "Avanço rápido na &inicialização"
 
 msgid "Fast forward"
 msgstr "Avanço rápido"
@@ -4782,3 +4769,33 @@ msgstr "placa"
 
 msgid "now in port %1"
 msgstr "agora na porta %1"
+
+msgid "Accurate"
+msgstr ""
+
+msgid "Accuracy"
+msgstr ""
+
+msgid "These settings are only needed by software that depends on very specific hardware behavior. They can greatly reduce performance."
+msgstr ""
+
+msgid "Track FPU instruction and data pointers"
+msgstr ""
+
+msgid "How the emulated programmable interval timer (PIT) works.\nSome software reads its counters for precise timing.\n\nAuto: Chooses the recommended mode for the selected machine.\nAccurate: Advances the counters on every tick like the real chip, but is slower.\nFast: Only updates the counters on demand, which may break timing-sensitive software."
+msgstr ""
+
+msgid "Translates guest code into host code in blocks instead of interpreting it one instruction at a time. Much faster, and required by the fastest processors."
+msgstr ""
+
+msgid "Runs these processors on the faster interpreter used for the 486 instead of their own, more accurate one. Has no effect while the dynamic recompiler is on."
+msgstr ""
+
+msgid "Emulates the FPU's 80-bit arithmetic, rounding and exceptions exactly, instead of the faster but less precise 64-bit approximation."
+msgstr ""
+
+msgid "Keeps the FPU's last instruction and operand pointers, as saved by FNSTENV and FNSAVE, up to date in recompiled code. Some FPU exception handlers and diagnostics need them."
+msgstr ""
+
+msgid "Makes breakpoints set in the debug registers (DR0 to DR7) trigger on 486 and later processors. Only needed by debuggers and software that relies on them."
+msgstr ""
