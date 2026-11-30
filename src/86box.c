@@ -110,6 +110,7 @@
 #include <86box/debugger.h>
 #include <86box/automation.h>
 #include <86box/rmm.h>
+#include <86box/rmm_stream.h>
 #include <86box/pc_block.h>
 #ifdef USE_AUTOMATION
 #    define AUTOMATION_ACTIVE (automation_path[0] != '\0')
@@ -845,6 +846,7 @@ pc_show_usage(void)
             "--monitor-port port\t\t- listen for the remote monitor on 127.0.0.1:port\n"
             "--monitor-sticky-pause\t- a pause the monitor client asked for survives its disconnect\n"
             "--monitor-start-paused\t- hold the machine paused from power on until a monitor client resumes it\n"
+            "--monitor-stream-port port\t- push monitor 0's frames to viewers on port, see capture.stream.start\n"
 #endif
             "-N or --noconfirm\t\t- do not ask for confirmation on quit\n"
 #ifndef USE_SDL_UI
@@ -1044,6 +1046,11 @@ usage:
                 goto usage;
 
             rmm_port_cmdline = atoi(argv[++c]);
+        } else if (!strcasecmp(argv[c], "--monitor-stream-port")) {
+            if ((c + 1) == argc)
+                goto usage;
+
+            rmm_stream_port_cmdline = atoi(argv[++c]);
         } else if (!strcasecmp(argv[c], "--monitor-sticky-pause")) {
             rmm_sticky_cmdline = 1;
         } else if (!strcasecmp(argv[c], "--monitor-start-paused")) {

@@ -79,6 +79,7 @@ typedef int rmm_socket_t;
 #include <86box/midi.h>
 #include <86box/rmm.h>
 #include <86box/rmm_snap.h>
+#include <86box/rmm_stream.h>
 #include <cJSON.h>
 
 #define RMM_VERSION  "0.1"
@@ -5499,6 +5500,50 @@ typedef struct {
     const char *doc;
 } rmm_method_t;
 
+static cJSON *
+rpc_stream_reply(void)
+{
+    rmm_stream_status_t st;
+    cJSON              *reply = cJSON_CreateObject();
+
+    rmm_stream_status(&st);
+    cJSON_AddNumberToObject(reply, "port", st.port);
+    cJSON_AddNumberToObject(reply, "fps", st.fps);
+    cJSON_AddNumberToObject(reply, "clients", st.clients);
+    cJSON_AddNumberToObject(reply, "frames", (double) st.frames);
+    cJSON_AddNumberToObject(reply, "bytes", (double) st.bytes);
+    cJSON_AddNumberToObject(reply, "dropped", (double) st.dropped);
+    return reply;
+}
+
+static cJSON *
+rpc_capture_stream_start(cJSON *params, rmm_rpc_err_t *err)
+{
+    uint32_t port = 0;
+    uint32_t fps  = RMM_STREAM_FPS_DEFAULT;
+    char     why[128];
+
+    if (!rpc_uint(params, "port", 65535.0, &port, 1, err) ||
+        !rpc_uint(params, "fps", (double) RMM_STREAM_FPS_MAX, &fps, 0, err))
+        return NULL;
+    if (rmm_stream_start((int) port, (int) fps, why) != 0)
+        return rpc_fail(err, RMM_E_BUSY, "%s", why);
+    return rpc_stream_reply();
+}
+
+static cJSON *
+rpc_capture_stream_stop(UNUSED(cJSON *params), UNUSED(rmm_rpc_err_t *err))
+{
+    rmm_stream_stop();
+    return rpc_stream_reply();
+}
+
+static cJSON *
+rpc_capture_stream_status(UNUSED(cJSON *params), UNUSED(rmm_rpc_err_t *err))
+{
+    return rpc_stream_reply();
+}
+
 static const rmm_method_t rmm_methods[] = {
     { .name    = "rpc.hello",
       .fn      = rpc_hello,
@@ -5687,6 +5732,23 @@ static const rmm_method_t rmm_methods[] = {
       .returns = "staged applies keys unchecked",
       .errors  = RMM_ERR(BAD_CONFIG),
       .doc     = "stage a whole cfg for the next hard reset" },
+    { .name    = "capture.stream.start",
+      .fn      = rpc_capture_stream_start,
+      .params  = "port:int fps:int?",
+      .returns = "port fps clients frames bytes dropped",
+      .errors  = RMM_ERR(BUSY),
+      .doc     = "push monitor 0's frames to TCP viewers on port: zstd RGB24, key frames and XOR deltas; "
+                 "again while running changes fps" },
+    { .name    = "capture.stream.stop",
+      .fn      = rpc_capture_stream_stop,
+      .params  = "",
+      .returns = "port fps clients frames bytes dropped",
+      .doc     = "close the stream listener and its viewers" },
+    { .name    = "capture.stream.status",
+      .fn      = rpc_capture_stream_status,
+      .params  = "",
+      .returns = "port fps clients frames bytes dropped",
+      .doc     = "the stream's port, 0 when off, its viewers and what it has sent" },
     { .name    = "capture.screenshot",
       .fn      = rpc_capture_screenshot,
       .params  = "step:int? wait_ms:int?",
@@ -6728,6 +6790,24 @@ rmm_client_allowed(uint32_t ip)
     return (ip & mask) == (net & mask);
 }
 
+/* The monitor's bind address, host byte order: the stream listens there too. */
+uint32_t
+rmm_listen_ip(void)
+{
+    uint32_t ip = INADDR_LOOPBACK;
+
+    if ((rmm_listen_addr[0] != '\0') && !rmm_parse_ipv4(rmm_listen_addr, &ip))
+        ip = INADDR_LOOPBACK;
+    return ip;
+}
+
+/* The monitor's client rule, for the stream's listener. */
+int
+rmm_peer_allowed(uint32_t ip)
+{
+    return rmm_client_allowed(ip);
+}
+
 static void
 rmm_server_thread(UNUSED(void *priv))
 {
@@ -6794,6 +6874,14 @@ rmm_init(void)
 
     if (rmm_sticky_cmdline)
         rmm_sticky_pause = 1; /* the config is loaded after the command line, so apply it here */
+    if (rmm_stream_port_cmdline > 0) {
+        char why[128];
+
+        if (rmm_stream_start(rmm_stream_port_cmdline, 0, why) != 0) {
+            pclog("RMM stream: %s\n", why);
+            fprintf(stderr, "RMM stream: %s\n", why);
+        }
+    }
     if (port <= 0)
         return;
     if (rmm_methods_check())
@@ -6854,6 +6942,7 @@ rmm_close(void)
     if (listen_socket == RMM_BAD_SOCKET)
         return;
 
+    rmm_stream_stop();
     rmm_running = 0;
     if (client_socket != RMM_BAD_SOCKET)
         shutdown(client_socket, 2);

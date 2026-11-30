@@ -283,3 +283,18 @@ src/disk/hdd_image.c ~1  Diff images
   hdd_image_read and hdd_image_write, so snapshots, base blocks and rebase work the
   same on a diff image. disk.list reports each image's format, and for a diff image
   its parent and how many sectors it holds.
+
+
+src/qt/qt_main.cpp ~1, src/86box.c ~1  --headless
+-------------------------------------------------
+- --headless runs one machine on Qt's offscreen platform. qt_main.cpp scans argv
+  for it before the QApplication is made and sets QT_QPA_PLATFORM=offscreen,
+  since Qt reads the platform only then; pc_init's own parse sets it again.
+- Nobody can see or answer a dialog, and one left up holds the machine for good:
+  ui_msgbox_header logs the text through pclog and answers a question No.
+  Missing ROMs go to stderr and exit 6; the UUID move-or-copy question is logged
+  and skipped; the WinBox check is skipped.
+- The manager window and --settings are windows the user works in, so both
+  refuse --headless with a message on stderr.
+- The Windows static build always imports QOffscreenIntegrationPlugin, so the
+  offscreen platform exists in every Windows binary.

@@ -89,7 +89,13 @@ endif()
 
 if(RMM)
     add_compile_definitions(USE_RMM)
-    target_sources(86Box PRIVATE rmm.c rmm_snap.c)
+    target_sources(86Box PRIVATE rmm.c rmm_snap.c rmm_stream.c)
+    # The video stream sends zstd frames, as the automation socket does; libchdr already needs the system zstd.
+    if(NOT TARGET zstd::zstd)
+        list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cdrom/libchdr/cmake")
+        find_package(zstd MODULE REQUIRED)
+    endif()
+    target_link_libraries(86Box zstd::zstd)
 endif()
 
 if(RELEASE)

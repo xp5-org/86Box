@@ -48,6 +48,7 @@
 #include <86box/vid_svga.h>
 #include <86box/automation.h>
 #include <86box/rmm.h>
+#include <86box/rmm_stream.h>
 
 #include <minitrace/minitrace.h>
 
@@ -524,6 +525,8 @@ blit_thread(void *param)
 
 #ifdef USE_RMM
         rmm_cap_blit(data);
+        if ((data->monitor_index == 0) && monitors[0].target_buffer)
+            rmm_stream_blit(monitors[0].target_buffer->line, data->x, data->y, data->w, data->h);
 #endif
         if (blit_func)
             blit_func(data->x, data->y, data->w, data->h, data->monitor_index);
