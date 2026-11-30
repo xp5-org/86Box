@@ -118,6 +118,19 @@ src/rmm.c ~2851  config.dump / config.load
   rmm_pending_reset_apply(); the load applies first so a config.set lands on top.
 
 
+src/rmm.c ~3629  dev.config.set / devcfg
+----------------------------------------
+- Device options live in the device's own cfg section, outside config.set's schema.
+  dev.config.set sets an integer option of a running device, named by internal name,
+  only when the device marks the option live: device_config_t.live with a
+  device_t.config_changed hook, as in a build with DEVICE_CONFIG_LIVE in device.h.
+- The machine is paused for the call, so the hook never races the CPU thread, and
+  resumed if it was running; the cfg is saved. The Settings page applies the same
+  options without a reset through device_config_live_apply().
+- Other options, and builds without the hook, answer an error rather than staging
+  a reset.
+
+
 src/disk/hdd_image.c ~849  Hard disk snapshot overlay (rmm_design.md D.9)
 -------------------------------------------------------------------------
 - Writes still go straight to the image, so the file always holds the disk as the
@@ -133,6 +146,9 @@ src/disk/hdd_image.c ~849  Hard disk snapshot overlay (rmm_design.md D.9)
 - Snapshot files carry, per image, every block with a copy and a hash of the base:
   the image when opened (with rmm_disk_track) or at the first snapshot. A loading
   process needs an image whose base hashes the same.
+- A hard reset closes every image and opens it again. The overlay is parked while
+  it does, and kept for each image that reopens the same file with the same size;
+  an image swapped or resized in the settings drops it.
 
 
 src/rmm_snap.c ~335  Pointer scan
@@ -140,7 +156,10 @@ src/rmm_snap.c ~335  Pointer scan
 - A raw struct dump carries every pointer in it. Restored in the same process they
   stay valid; a fresh process has other addresses.
 - The scan finds 8-byte words of each dumped region that hold an address of this
-  process, so each visitor can be taught to keep its live pointers. Linux only.
+  process, so each visitor can be taught to keep its live pointers. The memory map
+  comes from /proc/self/maps on Linux, mach_vm_region and proc_regionfilename on
+  macOS, and VirtualQuery with GetModuleFileName on Windows. Named anonymous memory
+  such as [heap] or [stack] is not a module.
 
 
 src/rmm_snap.c ~726  Async writer
@@ -170,6 +189,23 @@ src/rmm_snap.c ~1110  Relocation
       value.
 - Dumps of local variables, such as the timer list, are not state. They are fixed
   up at once and nothing is written back.
+- A hard reset re-creates every device at new addresses. A snapshot from before it
+  restores through the same table onto the devices as they are now, when the
+  machine's IDNT text is unchanged and no timer sat outside the dumped structs.
+
+
+src/rmm_snap.c, end  Snapshots across power off
+-----------------------------------------------
+- [General] rmm_snap_persist = 1: when 86Box powers off, the machine stopped and
+  its disks still open, every snapshot is exported, oldest first, to
+  <vm dir>/rmm_snapshots/snapNN.rmmsnap, listed in index.txt. The first file also
+  carries the overlay's base blocks.
+- At the next start, before the guest runs, the first file's base blocks become the
+  overlay's without touching the images, and every file is loaded as with
+  snapshot.load. A file that does not load is renamed to .bad and dropped from the
+  index.
+- A snapshot whose timers no saved struct holds, or with no pointer table, cannot be
+  kept; the log says which.
 
 
 src/rmm_snap.c ~1488  Snapshot file layout
