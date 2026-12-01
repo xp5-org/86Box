@@ -475,6 +475,9 @@ Settings::accept()
     changed |= floppyCdrom->changed();
     changed |= otherRemovable->changed();
     changed |= otherPeripherals->changed();
+    /* live device options, noted by the device dialogs, change the machine without a reset */
+    if (device_config_live_pending())
+        changed |= SETTINGS_CHANGED;
 
     if ((changed & SETTINGS_REQUIRE_HARD_RESET) && confirm_save && !settings_only) {
         QMessageBox questionbox(QMessageBox::Icon::Question, "86Box",
@@ -490,6 +493,7 @@ Settings::accept()
             confirm_save = true;
             return;
         }
+        device_config_live_clear();
         if (!confirm_save)
             config_save_global_setting("Emulator", "confirm_save");
     } else if (changed && !(changed & SETTINGS_REQUIRE_HARD_RESET) && !settings_only) {
@@ -499,6 +503,7 @@ Settings::accept()
         lpt_devices_reset();
         serial_devices_reset();
         midi_config_changed();
+        device_config_live_apply();
 
         video_copy = (video_grayscale || invert_display) ? video_transform_copy : memcpy;
         config_save();
@@ -517,6 +522,8 @@ Settings::accept()
         return;
     }
 
+    /* a hard reset, or a save with no machine running, reads every option anew */
+    device_config_live_clear();
     QDialog::accept();
 }
 
@@ -544,6 +551,7 @@ plat_path_is_empty(char *path)
 void
 Settings::reject()
 {
+    device_config_live_clear();
     machine->restore();
     if (plat_path_is_empty(usr_path))
         rmdir(usr_path);

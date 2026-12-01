@@ -684,6 +684,115 @@ device_get_priv(const device_t *dev)
     return (NULL);
 }
 
+/* ---- live device settings ---- */
+#define DEVICE_LIVE_MAX 32
+static struct {
+    const device_t *dev;
+    int             inst;
+    const char     *name;
+} device_live[DEVICE_LIVE_MAX];
+static int device_live_n;
+
+/* check if option name of dev is applied without a reset. */
+int
+device_config_is_live(const device_t *dev, const char *name)
+{
+    const device_config_t *cfg = dev ? dev->config : NULL;
+
+    if (!dev || !dev->config_changed)
+        return 0;
+    for (; cfg && (cfg->type != CONFIG_END); cfg++)
+        if (!strcmp(cfg->name, name))
+            return cfg->live;
+    return 0;
+}
+
+/* Notes that live option name of dev, instance inst, has a new value to apply. */
+void
+device_config_live_note(const device_t *dev, int inst, const char *name)
+{
+    for (int i = 0; i < device_live_n; i++)
+        if ((device_live[i].dev == dev) && (device_live[i].inst == inst) && !strcmp(device_live[i].name, name))
+            return;
+    if (device_live_n < DEVICE_LIVE_MAX) {
+        device_live[device_live_n].dev  = dev;
+        device_live[device_live_n].inst = inst;
+        device_live[device_live_n].name = name;
+        device_live_n++;
+    }
+}
+
+int
+device_config_live_pending(void)
+{
+    return device_live_n;
+}
+
+void
+device_config_live_clear(void)
+{
+    device_live_n = 0;
+}
+
+/* The running instance inst of dev: its slot, or -1. Instance 0 matches the first one. */
+static int
+device_live_slot(const device_t *dev, int inst)
+{
+    for (int c = 0; c < DEVICE_MAX; c++)
+        if ((devices[c] == dev) && device_priv[c] && (!inst || (device_state[c].inst == inst)))
+            return c;
+    return -1;
+}
+
+/* Calls the device's config_changed for option name with the context of slot c. */
+static void
+device_live_call(int c, const char *name)
+{
+    device_context_inst(devices[c], device_state[c].inst);
+    devices[c]->config_changed(device_priv[c], name);
+    device_context_restore();
+}
+
+/* Applies every noted live option to its running device, then forgets them. */
+void
+device_config_live_apply(void)
+{
+    for (int i = 0; i < device_live_n; i++) {
+        int c = device_live_slot(device_live[i].dev, device_live[i].inst);
+
+        if ((c >= 0) && devices[c]->config_changed)
+            device_live_call(c, device_live[i].name);
+    }
+    device_live_n = 0;
+}
+
+/* Sets integer option name of the running device internal_name to val in the configuration and applies it. Returns
+   0, or -1 with no such device running, -2 with no such option, -3 when the option is not live. */
+int
+device_config_live_set(const char *internal_name, const char *name, int val)
+{
+    const device_config_t *cfg;
+    int                    c;
+
+    for (c = 0; c < DEVICE_MAX; c++)
+        if (devices[c] && device_priv[c] && devices[c]->internal_name
+            && !strcmp(devices[c]->internal_name, internal_name))
+            break;
+    if (c == DEVICE_MAX)
+        return -1;
+    for (cfg = devices[c]->config; cfg && (cfg->type != CONFIG_END) && strcmp(cfg->name, name); cfg++)
+        ;
+    if (!cfg || (cfg->type == CONFIG_END))
+        return -2;
+    if (!device_config_is_live(devices[c], name))
+        return -3;
+    device_context_inst(devices[c], device_state[c].inst);
+    config_set_int((char *) device_current.name, (char *) name, val);
+    devices[c]->config_changed(device_priv[c], name);
+    device_context_restore();
+    return 0;
+}
+
 int
 device_available(const device_t *dev)
 {

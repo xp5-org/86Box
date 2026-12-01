@@ -1,0 +1,974 @@
+/*
+ * 86Box    A hypervisor and IBM PC system emulator that specializes in
+ *          running old operating systems and software designed for IBM
+ *          PC systems and compatibles from 1981 through fairly recent
+ *          system designs based on the PCI bus.
+ *
+ *          This file is part of the 86Box distribution.
+ *
+ *          NVIDIA NV15 GeForce2: optional Vulkan compute backend.
+ *
+ * Authors: xp5-org
+ *
+ *          Copyright 2026 xp5-org
+ */
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <86box/vid_nv15_gpu.h>
+
+int
+nv15_gpu_mode(int cfg)
+{
+    const char *env = getenv("NV15_GPU");
+
+    if (env && env[0]) {
+        if (!strcmp(env, "0"))
+            return NV15_GPU_OFF;
+        return !strcmp(env, "verify") ? NV15_GPU_VERIFY : NV15_GPU_ON;
+    }
+    return cfg ? NV15_GPU_ON : NV15_GPU_OFF;
+}
+
+#if defined(R128_GPU_HAVE_VULKAN) && defined(NV15_GPU_HAVE_SPV)
+#    define NV15_GPU_REAL 1
+#endif
+
+#ifdef NV15_GPU_REAL
+
+#    define VK_NO_PROTOTYPES
+#    include <vulkan/vulkan.h>
+#    ifdef _WIN32
+#        include <windows.h>
+#        define nv_dl_open(p)      ((void *) LoadLibraryA(p))
+#        define nv_dl_sym(h, n)    ((void *) (uintptr_t) GetProcAddress((HMODULE) (h), (n)))
+#        define nv_aligned_free(p) _aligned_free(p)
+static void *
+nv_aligned_alloc(size_t align, size_t sz)
+{
+    return _aligned_malloc(sz, align);
+}
+static void
+nv_setenv(const char *k, const char *v)
+{
+    if (!getenv(k))
+        _putenv_s(k, v);
+}
+#    else
+#        include <dlfcn.h>
+#        define nv_dl_open(p)      dlopen((p), RTLD_NOW | RTLD_LOCAL)
+#        define nv_dl_sym(h, n)    dlsym((h), (n))
+#        define nv_aligned_free(p) free(p)
+static void *
+nv_aligned_alloc(size_t align, size_t sz)
+{
+    void *p = NULL;
+
+    return posix_memalign(&p, align, sz) ? NULL : p;
+}
+static void
+nv_setenv(const char *k, const char *v)
+{
+    setenv(k, v, 0);
+}
+#    endif
+
+#    include <86box/vid_nv15_gpu_spv.h>
+
+#    define NV_VK_FNS(X)                            \
+        X(vkEnumeratePhysicalDevices)               \
+        X(vkGetPhysicalDeviceProperties)            \
+        X(vkGetPhysicalDeviceProperties2)           \
+        X(vkGetPhysicalDeviceFeatures)              \
+        X(vkGetPhysicalDeviceQueueFamilyProperties) \
+        X(vkEnumerateDeviceExtensionProperties)     \
+        X(vkGetPhysicalDeviceMemoryProperties)      \
+        X(vkCreateDevice)                           \
+        X(vkGetDeviceQueue)                         \
+        X(vkGetDeviceProcAddr)                      \
+        X(vkCreateBuffer)                           \
+        X(vkGetBufferMemoryRequirements)            \
+        X(vkAllocateMemory)                         \
+        X(vkBindBufferMemory)                       \
+        X(vkMapMemory)                              \
+        X(vkCreateDescriptorSetLayout)              \
+        X(vkCreatePipelineLayout)                   \
+        X(vkCreateShaderModule)                     \
+        X(vkCreateComputePipelines)                 \
+        X(vkDestroyShaderModule)                    \
+        X(vkCreateDescriptorPool)                   \
+        X(vkAllocateDescriptorSets)                 \
+        X(vkUpdateDescriptorSets)                   \
+        X(vkCreateCommandPool)                      \
+        X(vkAllocateCommandBuffers)                 \
+        X(vkResetCommandBuffer)                     \
+        X(vkCreateFence)                            \
+        X(vkBeginCommandBuffer)                     \
+        X(vkCmdBindPipeline)                        \
+        X(vkCmdBindDescriptorSets)                  \
+        X(vkCmdPushConstants)                       \
+        X(vkCmdDispatch)                            \
+        X(vkCmdPipelineBarrier)                     \
+        X(vkEndCommandBuffer)                       \
+        X(vkQueueSubmit)                            \
+        X(vkWaitForFences)                          \
+        X(vkResetFences)                            \
+        X(vkDeviceWaitIdle)                         \
+        X(vkDestroyFence)                           \
+        X(vkDestroyCommandPool)                     \
+        X(vkDestroyDescriptorPool)                  \
+        X(vkDestroyPipeline)                        \
+        X(vkDestroyPipelineLayout)                  \
+        X(vkDestroyDescriptorSetLayout)             \
+        X(vkDestroyBuffer)                          \
+        X(vkFreeMemory)                             \
+        X(vkDestroyDevice)                          \
+        X(vkDestroyInstance)
+
+static struct {
+    void                     *lib;
+    PFN_vkGetInstanceProcAddr gipa;
+    PFN_vkCreateInstance      vkCreateInstance;
+#    define NV_VK_DECL(name) PFN_##name name;
+    NV_VK_FNS(NV_VK_DECL)
+#    undef NV_VK_DECL
+} nvk;
+
+struct nv15_gpu_t {
+    int             mode;
+    nv15_gpu_log_fn log;
+    uint8_t        *vram;
+    uint32_t        vram_size, map_size;
+
+    VkInstance            inst;
+    VkPhysicalDevice      phys;
+    VkDevice              dev;
+    VkQueue               queue;
+    uint32_t              qfam;
+    VkBuffer              vbuf, rbuf, tbuf[NV15_GPU_SLOTS], sbuf[NV15_GPU_SLOTS], cbuf[NV15_GPU_SLOTS];
+    VkDeviceMemory        vmem, rmem, tmem[NV15_GPU_SLOTS], smem[NV15_GPU_SLOTS], cmem[NV15_GPU_SLOTS];
+    nv15_gpu_rect_t      *rmap;
+    nv15_gpu_tri_t       *tmap[NV15_GPU_SLOTS];
+    nv15_gpu_state_t     *smap[NV15_GPU_SLOTS];
+    uint32_t             *cmap[NV15_GPU_SLOTS];
+    uint32_t              t_nrec[NV15_GPU_SLOTS];
+    int                   has_i64, has_f64;
+    VkDescriptorSetLayout dsl;
+    VkPipelineLayout      pl;
+    VkPipeline            rect_pipe, tri_pipe;
+    VkDescriptorPool      dpool;
+    /* index NV15_GPU_SLOTS is the rect kernel's, the others one per triangle slot */
+    VkDescriptorSet       ds[NV15_GPU_SLOTS + 1];
+    VkCommandPool         cpool;
+    VkCommandBuffer       cb[NV15_GPU_SLOTS + 1];
+    VkFence               fence[NV15_GPU_SLOTS + 1];
+
+    uint64_t batches, rects, bytes, v_bytes, v_bad, fallbacks;
+    uint64_t t_batches, t_tris, t_px, t_fallbacks, tv_bytes, tv_bad;
+};
+
+/* The first library of the list that opens, and vkCreateInstance from it. 1 = ready. */
+static int
+nv_vk_load(const char *const *c, int n, nv15_gpu_log_fn log)
+{
+    for (int i = 0; i < n && !nvk.lib; i++)
+        if ((nvk.lib = nv_dl_open(c[i])))
+            log("NV15 GPU: loaded Vulkan library %s\n", c[i]);
+    if (!nvk.lib)
+        return 0;
+    nvk.gipa = (PFN_vkGetInstanceProcAddr) nv_dl_sym(nvk.lib, "vkGetInstanceProcAddr");
+    if (!nvk.gipa)
+        return 0;
+    nvk.vkCreateInstance = (PFN_vkCreateInstance) nvk.gipa(NULL, "vkCreateInstance");
+    return nvk.vkCreateInstance != NULL;
+}
+
+static int
+nv_vk_open(nv15_gpu_log_fn log)
+{
+    static const char *const direct[] = {
+#    ifdef __APPLE__
+        "@executable_path/../Frameworks/libMoltenVK.dylib",
+        "libMoltenVK.dylib",
+        "/opt/homebrew/lib/libMoltenVK.dylib",
+        "/usr/local/lib/libMoltenVK.dylib",
+#    endif
+        NULL
+    };
+    static const char *const loader[] = {
+#    if defined(_WIN32)
+        "vulkan-1.dll",
+#    elif defined(__APPLE__)
+        "libvulkan.1.dylib",
+        "/opt/homebrew/lib/libvulkan.1.dylib",
+#    else
+        "libvulkan.so.1",
+        "libvulkan.so",
+#    endif
+    };
+
+    if (nvk.lib)
+        return nvk.vkCreateInstance != NULL;
+    /* MoltenVK reads this when it loads: the kernels must not use fast math */
+    nv_setenv("MVK_CONFIG_FAST_MATH_ENABLED", "0");
+    if (direct[0] && nv_vk_load(direct, (int) (sizeof(direct) / sizeof(direct[0])) - 1, log))
+        return 1;
+    return nv_vk_load(loader, (int) (sizeof(loader) / sizeof(loader[0])), log);
+}
+
+static const char *
+nv_instance(nv15_gpu_t *g)
+{
+    const char          *ext[] = { VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME };
+    VkApplicationInfo    ai    = { VK_STRUCTURE_TYPE_APPLICATION_INFO };
+    VkInstanceCreateInfo ici   = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
+
+    ai.pApplicationName         = "86Box-nv15-gpu";
+    ai.apiVersion               = VK_API_VERSION_1_1;
+    ici.pApplicationInfo        = &ai;
+    ici.flags                   = VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+    ici.enabledExtensionCount   = 1;
+    ici.ppEnabledExtensionNames = ext;
+    /* a driver opened without the loader may refuse portability enumeration */
+    if (nvk.vkCreateInstance(&ici, NULL, &g->inst) != VK_SUCCESS) {
+        ici.flags                 = 0;
+        ici.enabledExtensionCount = 0;
+        if (nvk.vkCreateInstance(&ici, NULL, &g->inst) != VK_SUCCESS)
+            return "vkCreateInstance failed";
+    }
+#    define NV_VK_LOAD(name)                                \
+        nvk.name = (PFN_##name) nvk.gipa(g->inst, #name); \
+        if (!nvk.name)                                      \
+            return "entry point " #name " missing";
+    NV_VK_FNS(NV_VK_LOAD)
+#    undef NV_VK_LOAD
+    return NULL;
+}
+
+/* Discrete over integrated over the rest; NV15_GPU_DEVICE forces an index. Every device is logged. */
+static const char *
+nv_device_pick(nv15_gpu_t *g)
+{
+    static const char *const tn[] = { "other", "integrated", "discrete", "virtual", "cpu" };
+    uint32_t                 n    = 0;
+    VkPhysicalDevice         pd[16];
+    int                      pick = -1, best = -1, force = -1;
+    const char              *fe   = getenv("NV15_GPU_DEVICE");
+
+    if (nvk.vkEnumeratePhysicalDevices(g->inst, &n, NULL) != VK_SUCCESS || !n)
+        return "no Vulkan device";
+    if (n > 16)
+        n = 16;
+    if (nvk.vkEnumeratePhysicalDevices(g->inst, &n, pd) < 0 || !n)
+        return "no Vulkan device";
+    if (fe && fe[0])
+        force = atoi(fe);
+    for (uint32_t i = 0; i < n; i++) {
+        VkPhysicalDeviceProperties p;
+        int                        r;
+
+        nvk.vkGetPhysicalDeviceProperties(pd[i], &p);
+        r = p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 3
+            : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 2
+            : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU    ? 1
+                                                                     : 0;
+        if ((int) i == force)
+            r = 100;
+        if (r > best) {
+            best = r;
+            pick = (int) i;
+        }
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        VkPhysicalDeviceProperties p;
+
+        nvk.vkGetPhysicalDeviceProperties(pd[i], &p);
+        g->log("NV15 GPU: device %u/%u \"%s\" vendor %04x type %s api %u.%u, %s\n", i + 1, n, p.deviceName,
+               p.vendorID, (unsigned) p.deviceType < 5 ? tn[p.deviceType] : "unknown",
+               VK_VERSION_MAJOR(p.apiVersion), VK_VERSION_MINOR(p.apiVersion),
+               (int) i == pick ? "chosen" : "passed over");
+    }
+    g->phys = pd[pick];
+    return NULL;
+}
+
+static const char *
+nv_device_create(nv15_gpu_t *g)
+{
+    uint32_t                 nq = 0, ne = 0;
+    VkQueueFamilyProperties  qf[16];
+    VkExtensionProperties   *ep;
+    const char              *ext[2];
+    uint32_t                 next = 0;
+    int                      emh  = 0;
+    float                    prio = 1.0f;
+    VkDeviceQueueCreateInfo  qci  = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
+    VkDeviceCreateInfo       dci  = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
+
+    nvk.vkGetPhysicalDeviceQueueFamilyProperties(g->phys, &nq, NULL);
+    if (nq > 16)
+        nq = 16;
+    nvk.vkGetPhysicalDeviceQueueFamilyProperties(g->phys, &nq, qf);
+    g->qfam = ~0u;
+    for (uint32_t i = 0; i < nq && g->qfam == ~0u; i++)
+        if (qf[i].queueFlags & VK_QUEUE_COMPUTE_BIT)
+            g->qfam = i;
+    if (g->qfam == ~0u)
+        return "no compute queue";
+
+    nvk.vkEnumerateDeviceExtensionProperties(g->phys, NULL, &ne, NULL);
+    ep = (VkExtensionProperties *) calloc(ne ? ne : 1, sizeof(*ep));
+    nvk.vkEnumerateDeviceExtensionProperties(g->phys, NULL, &ne, ep);
+    for (uint32_t i = 0; i < ne; i++) {
+        if (!strcmp(ep[i].extensionName, "VK_KHR_portability_subset"))
+            ext[next++] = "VK_KHR_portability_subset";
+        if (!strcmp(ep[i].extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME))
+            emh = 1;
+    }
+    free(ep);
+    if (!emh)
+        return "VK_EXT_external_memory_host unsupported";
+    ext[next++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
+
+    {
+        VkPhysicalDeviceFeatures   have;
+        const char                *fe = getenv("NV15_GPU_F64");
+        static VkPhysicalDeviceFeatures want;
+
+        memset(&want, 0, sizeof(want));
+        nvk.vkGetPhysicalDeviceFeatures(g->phys, &have);
+        g->has_i64 = have.shaderInt64 == VK_TRUE;
+        g->has_f64 = g->has_i64 && have.shaderFloat64 == VK_TRUE && !(fe && !strcmp(fe, "0"));
+        want.shaderInt64   = g->has_i64 ? VK_TRUE : VK_FALSE;
+        want.shaderFloat64 = g->has_f64 ? VK_TRUE : VK_FALSE;
+        dci.pEnabledFeatures = &want;
+    }
+    qci.queueFamilyIndex        = g->qfam;
+    qci.queueCount              = 1;
+    qci.pQueuePriorities        = &prio;
+    dci.queueCreateInfoCount    = 1;
+    dci.pQueueCreateInfos       = &qci;
+    dci.enabledExtensionCount   = next;
+    dci.ppEnabledExtensionNames = ext;
+    if (nvk.vkCreateDevice(g->phys, &dci, NULL, &g->dev) != VK_SUCCESS)
+        return "vkCreateDevice failed";
+    nvk.vkGetDeviceQueue(g->dev, g->qfam, 0, &g->queue);
+    return NULL;
+}
+
+static uint32_t
+nv_mem_type(nv15_gpu_t *g, uint32_t bits, VkMemoryPropertyFlags want)
+{
+    VkPhysicalDeviceMemoryProperties mp;
+
+    nvk.vkGetPhysicalDeviceMemoryProperties(g->phys, &mp);
+    for (uint32_t i = 0; i < mp.memoryTypeCount; i++)
+        if ((bits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & want) == want)
+            return i;
+    return ~0u;
+}
+
+/* VRAM imported in place: host visible and coherent, so guest writes need no copy and kernel writes are seen
+   after the fence */
+static const char *
+nv_import_vram(nv15_gpu_t *g)
+{
+    PFN_vkGetMemoryHostPointerPropertiesEXT gp = (PFN_vkGetMemoryHostPointerPropertiesEXT)
+        nvk.vkGetDeviceProcAddr(g->dev, "vkGetMemoryHostPointerPropertiesEXT");
+    VkMemoryHostPointerPropertiesEXT hp  = { VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT };
+    VkExternalMemoryBufferCreateInfo eb  = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO };
+    VkBufferCreateInfo               bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+    VkImportMemoryHostPointerInfoEXT im  = { VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT };
+    VkMemoryAllocateInfo             mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+    VkMemoryRequirements             mr;
+    uint32_t                         mt;
+
+    if (!gp || gp(g->dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, g->vram, &hp) != VK_SUCCESS)
+        return "host pointer import query failed";
+    eb.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    bci.pNext      = &eb;
+    bci.size       = g->vram_size;
+    bci.usage      = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    if (nvk.vkCreateBuffer(g->dev, &bci, NULL, &g->vbuf) != VK_SUCCESS)
+        return "VRAM buffer create failed";
+    nvk.vkGetBufferMemoryRequirements(g->dev, g->vbuf, &mr);
+    mt = nv_mem_type(g, hp.memoryTypeBits & mr.memoryTypeBits,
+                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (mt == ~0u)
+        return "no coherent import memory type";
+    im.handleType       = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    im.pHostPointer     = g->vram;
+    mai.pNext           = &im;
+    mai.allocationSize  = g->map_size;
+    mai.memoryTypeIndex = mt;
+    if (nvk.vkAllocateMemory(g->dev, &mai, NULL, &g->vmem) != VK_SUCCESS)
+        return "VRAM import failed";
+    if (nvk.vkBindBufferMemory(g->dev, g->vbuf, g->vmem, 0) != VK_SUCCESS)
+        return "VRAM bind failed";
+    return NULL;
+}
+
+/* Host visible, coherent, mapped storage buffer of size bytes */
+static int
+nv_host_buffer(nv15_gpu_t *g, VkDeviceSize size, VkBuffer *buf, VkDeviceMemory *mem, void **map)
+{
+    VkBufferCreateInfo   bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+    VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+    VkMemoryRequirements mr;
+
+    bci.size  = size;
+    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    if (nvk.vkCreateBuffer(g->dev, &bci, NULL, buf) != VK_SUCCESS)
+        return 0;
+    nvk.vkGetBufferMemoryRequirements(g->dev, *buf, &mr);
+    mai.allocationSize  = mr.size;
+    mai.memoryTypeIndex = nv_mem_type(g, mr.memoryTypeBits,
+                                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (mai.memoryTypeIndex == ~0u || nvk.vkAllocateMemory(g->dev, &mai, NULL, mem) != VK_SUCCESS)
+        return 0;
+    return nvk.vkBindBufferMemory(g->dev, *buf, *mem, 0) == VK_SUCCESS
+        && nvk.vkMapMemory(g->dev, *mem, 0, VK_WHOLE_SIZE, 0, map) == VK_SUCCESS;
+}
+
+static const char *
+nv_rect_buffer(nv15_gpu_t *g)
+{
+    if (!nv_host_buffer(g, sizeof(nv15_gpu_rect_t) * NV15_GPU_MAX_RECTS, &g->rbuf, &g->rmem, (void **) &g->rmap))
+        return "rect buffer failed";
+    /* the triangle buffers are bound whether or not the triangle kernel comes up */
+    for (int k = 0; k < NV15_GPU_SLOTS; k++)
+        if (!nv_host_buffer(g, sizeof(nv15_gpu_tri_t) * NV15_GPU_MAX_TRIS, &g->tbuf[k], &g->tmem[k],
+                            (void **) &g->tmap[k])
+            || !nv_host_buffer(g, sizeof(nv15_gpu_state_t) * NV15_GPU_MAX_STATES, &g->sbuf[k], &g->smem[k],
+                               (void **) &g->smap[k])
+            || !nv_host_buffer(g, sizeof(uint32_t) * NV15_GPU_MAX_RECS, &g->cbuf[k], &g->cmem[k],
+                               (void **) &g->cmap[k]))
+            return "triangle buffers failed";
+    return NULL;
+}
+
+static const char *
+nv_pipeline(nv15_gpu_t *g)
+{
+    VkDescriptorSetLayoutBinding b[5];
+    VkDescriptorSetLayoutCreateInfo dl  = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+    VkPushConstantRange             pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 16 };
+    VkPipelineLayoutCreateInfo      pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+    VkShaderModuleCreateInfo        smi = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+    VkComputePipelineCreateInfo     cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+    VkDescriptorPoolSize            ps  = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 5 * (NV15_GPU_SLOTS + 1) };
+    VkDescriptorPoolCreateInfo      dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+    VkDescriptorSetAllocateInfo     dai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    VkDescriptorBufferInfo          bi[5];
+    VkWriteDescriptorSet            wr[5];
+    VkDescriptorSetLayout           dsls[NV15_GPU_SLOTS + 1];
+    VkShaderModule                  sm;
+    VkResult                        vr;
+
+    memset(b, 0, sizeof(b));
+    for (int i = 0; i < 5; i++) {
+        b[i].binding         = (uint32_t) i;
+        b[i].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        b[i].descriptorCount = 1;
+        b[i].stageFlags      = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    dl.bindingCount = 5;
+    dl.pBindings    = b;
+    if (nvk.vkCreateDescriptorSetLayout(g->dev, &dl, NULL, &g->dsl) != VK_SUCCESS)
+        return "descriptor layout failed";
+    pli.setLayoutCount         = 1;
+    pli.pSetLayouts            = &g->dsl;
+    pli.pushConstantRangeCount = 1;
+    pli.pPushConstantRanges    = &pcr;
+    if (nvk.vkCreatePipelineLayout(g->dev, &pli, NULL, &g->pl) != VK_SUCCESS)
+        return "pipeline layout failed";
+    smi.codeSize = sizeof(nv15_gpu_rect_spv);
+    smi.pCode    = nv15_gpu_rect_spv;
+    if (nvk.vkCreateShaderModule(g->dev, &smi, NULL, &sm) != VK_SUCCESS)
+        return "shader module failed";
+    cpi.stage.sType  = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpi.stage.stage  = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpi.stage.module = sm;
+    cpi.stage.pName  = "main";
+    cpi.layout       = g->pl;
+    vr               = nvk.vkCreateComputePipelines(g->dev, VK_NULL_HANDLE, 1, &cpi, NULL, &g->rect_pipe);
+    nvk.vkDestroyShaderModule(g->dev, sm, NULL);
+    if (vr != VK_SUCCESS)
+        return "rect pipeline failed";
+    if (g->has_i64) {
+        smi.codeSize = g->has_f64 ? sizeof(nv15_gpu_tri64_spv) : sizeof(nv15_gpu_tri_spv);
+        smi.pCode    = g->has_f64 ? nv15_gpu_tri64_spv : nv15_gpu_tri_spv;
+        if (nvk.vkCreateShaderModule(g->dev, &smi, NULL, &sm) == VK_SUCCESS) {
+            cpi.stage.module = sm;
+            if (nvk.vkCreateComputePipelines(g->dev, VK_NULL_HANDLE, 1, &cpi, NULL, &g->tri_pipe) != VK_SUCCESS)
+                g->tri_pipe = VK_NULL_HANDLE;
+            nvk.vkDestroyShaderModule(g->dev, sm, NULL);
+        }
+        if (!g->tri_pipe)
+            g->log("NV15 GPU: triangle pipeline failed; triangles stay on the render workers\n");
+    } else
+        g->log("NV15 GPU: device has no shaderInt64; triangles stay on the render workers\n");
+
+    dpi.maxSets       = NV15_GPU_SLOTS + 1;
+    dpi.poolSizeCount = 1;
+    dpi.pPoolSizes    = &ps;
+    if (nvk.vkCreateDescriptorPool(g->dev, &dpi, NULL, &g->dpool) != VK_SUCCESS)
+        return "descriptor pool failed";
+    for (int k = 0; k <= NV15_GPU_SLOTS; k++)
+        dsls[k] = g->dsl;
+    dai.descriptorPool     = g->dpool;
+    dai.descriptorSetCount = NV15_GPU_SLOTS + 1;
+    dai.pSetLayouts        = dsls;
+    if (nvk.vkAllocateDescriptorSets(g->dev, &dai, g->ds) != VK_SUCCESS)
+        return "descriptor set failed";
+    for (int k = 0; k <= NV15_GPU_SLOTS; k++) {
+        /* the rect kernel's set binds slot 0's triangle buffers, which it never reads */
+        int      t       = (k == NV15_GPU_SLOTS) ? 0 : k;
+        VkBuffer bufs[5] = { g->vbuf, g->rbuf, g->tbuf[t], g->sbuf[t], g->cbuf[t] };
+
+        memset(wr, 0, sizeof(wr));
+        for (int i = 0; i < 5; i++) {
+            bi[i].buffer          = bufs[i];
+            bi[i].offset          = 0;
+            bi[i].range           = VK_WHOLE_SIZE;
+            wr[i].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            wr[i].dstSet          = g->ds[k];
+            wr[i].dstBinding      = (uint32_t) i;
+            wr[i].descriptorCount = 1;
+            wr[i].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            wr[i].pBufferInfo     = &bi[i];
+        }
+        nvk.vkUpdateDescriptorSets(g->dev, 5, wr, 0, NULL);
+    }
+    return NULL;
+}
+
+static const char *
+nv_commands(nv15_gpu_t *g)
+{
+    VkCommandPoolCreateInfo     cpi = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+    VkCommandBufferAllocateInfo cai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+    VkFenceCreateInfo           fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+
+    cpi.flags            = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    cpi.queueFamilyIndex = g->qfam;
+    if (nvk.vkCreateCommandPool(g->dev, &cpi, NULL, &g->cpool) != VK_SUCCESS)
+        return "command pool failed";
+    cai.commandPool        = g->cpool;
+    cai.level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cai.commandBufferCount = NV15_GPU_SLOTS + 1;
+    if (nvk.vkAllocateCommandBuffers(g->dev, &cai, g->cb) != VK_SUCCESS)
+        return "command buffer failed";
+    for (int k = 0; k <= NV15_GPU_SLOTS; k++)
+        if (nvk.vkCreateFence(g->dev, &fci, NULL, &g->fence[k]) != VK_SUCCESS)
+            return "fence failed";
+    return NULL;
+}
+
+static void
+nv_destroy(nv15_gpu_t *g)
+{
+    if (g->dev) {
+        nvk.vkDeviceWaitIdle(g->dev);
+        for (int k = 0; k <= NV15_GPU_SLOTS; k++)
+            if (g->fence[k])
+                nvk.vkDestroyFence(g->dev, g->fence[k], NULL);
+        if (g->cpool)
+            nvk.vkDestroyCommandPool(g->dev, g->cpool, NULL);
+        if (g->dpool)
+            nvk.vkDestroyDescriptorPool(g->dev, g->dpool, NULL);
+        if (g->rect_pipe)
+            nvk.vkDestroyPipeline(g->dev, g->rect_pipe, NULL);
+        if (g->tri_pipe)
+            nvk.vkDestroyPipeline(g->dev, g->tri_pipe, NULL);
+        for (int k = 0; k < NV15_GPU_SLOTS; k++) {
+            if (g->tbuf[k])
+                nvk.vkDestroyBuffer(g->dev, g->tbuf[k], NULL);
+            if (g->tmem[k])
+                nvk.vkFreeMemory(g->dev, g->tmem[k], NULL);
+            if (g->sbuf[k])
+                nvk.vkDestroyBuffer(g->dev, g->sbuf[k], NULL);
+            if (g->smem[k])
+                nvk.vkFreeMemory(g->dev, g->smem[k], NULL);
+            if (g->cbuf[k])
+                nvk.vkDestroyBuffer(g->dev, g->cbuf[k], NULL);
+            if (g->cmem[k])
+                nvk.vkFreeMemory(g->dev, g->cmem[k], NULL);
+        }
+        if (g->pl)
+            nvk.vkDestroyPipelineLayout(g->dev, g->pl, NULL);
+        if (g->dsl)
+            nvk.vkDestroyDescriptorSetLayout(g->dev, g->dsl, NULL);
+        if (g->rbuf)
+            nvk.vkDestroyBuffer(g->dev, g->rbuf, NULL);
+        if (g->rmem)
+            nvk.vkFreeMemory(g->dev, g->rmem, NULL);
+        if (g->vbuf)
+            nvk.vkDestroyBuffer(g->dev, g->vbuf, NULL);
+        if (g->vmem)
+            nvk.vkFreeMemory(g->dev, g->vmem, NULL);
+        nvk.vkDestroyDevice(g->dev, NULL);
+    }
+    if (g->inst && nvk.vkDestroyInstance)
+        nvk.vkDestroyInstance(g->inst, NULL);
+}
+
+/* VRAM back in a malloc block, so svga_close can free it */
+static void
+nv_unseat(nv15_gpu_t *g, uint8_t **vram, uint32_t vram_size)
+{
+    uint8_t *p;
+
+    if (!g->vram || *vram != g->vram)
+        return;
+    p = (uint8_t *) malloc((size_t) vram_size + 4096);
+    if (p) {
+        memcpy(p, g->vram, vram_size);
+        memset(p + vram_size, 0, 4096);
+    }
+    *vram = p;
+    nv_aligned_free(g->vram);
+    g->vram = NULL;
+}
+
+nv15_gpu_t *
+nv15_gpu_init(int mode, uint8_t **vram, uint32_t vram_size, nv15_gpu_log_fn log)
+{
+    nv15_gpu_t *g;
+    const char *why = NULL;
+
+    if (mode == NV15_GPU_OFF)
+        return NULL;
+    if (!nv_vk_open(log)) {
+        log("NV15 GPU: off: no Vulkan library; the render workers draw\n");
+        return NULL;
+    }
+    g       = (nv15_gpu_t *) calloc(1, sizeof(*g));
+    g->mode = mode;
+    g->log  = log;
+    /* 16 KB pages on Apple silicon; the svga core reads 4 KB past the end */
+    g->vram_size = vram_size;
+    g->map_size  = (vram_size + 4096 + 16383) & ~16383u;
+    g->vram      = (uint8_t *) nv_aligned_alloc(16384, g->map_size);
+    if (!g->vram) {
+        free(g);
+        log("NV15 GPU: off: aligned VRAM allocation failed\n");
+        return NULL;
+    }
+    memcpy(g->vram, *vram, vram_size);
+    memset(g->vram + vram_size, 0, g->map_size - vram_size);
+    if (!(why = nv_instance(g)) && !(why = nv_device_pick(g)) && !(why = nv_device_create(g))
+        && !(why = nv_import_vram(g)) && !(why = nv_rect_buffer(g)) && !(why = nv_pipeline(g)))
+        why = nv_commands(g);
+    if (why) {
+        log("NV15 GPU: off: %s; the render workers draw\n", why);
+        nv_destroy(g);
+        nv_aligned_free(g->vram);
+        free(g);
+        return NULL;
+    }
+    free(*vram);
+    *vram = g->vram;
+    log("NV15 GPU: on%s: solid rects%s run as compute dispatches, VRAM imported in place, %u KB\n",
+        mode == NV15_GPU_VERIFY ? ", verify" : "",
+        !g->tri_pipe ? "" : g->has_f64 ? " and triangles, native doubles," : " and triangles, integer doubles,",
+        g->map_size >> 10);
+    return g;
+}
+
+/* Starts command buffer cb: every dispatch waits for the shader writes of every dispatch submitted before it, so
+   triangle batches still in flight and the rects after them land in submission order */
+static void
+nv_begin(VkCommandBuffer cb)
+{
+    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    VkMemoryBarrier          mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+
+    nvk.vkResetCommandBuffer(cb, 0);
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    nvk.vkBeginCommandBuffer(cb, &bi);
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    nvk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb,
+                             0, NULL, 0, NULL);
+}
+
+int
+nv15_gpu_rects(nv15_gpu_t *g, const nv15_gpu_rect_t *r, uint32_t n)
+{
+    VkSubmitInfo             si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    VkMemoryBarrier          mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+    uint32_t                 pc[2];
+    uint64_t                 bytes = 0;
+
+    if (!g || !n || n > NV15_GPU_MAX_RECTS)
+        return 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint64_t end = (uint64_t) r[i].base + (uint64_t) (r[i].y1 ? r[i].y1 - 1 : 0) * r[i].pitch + r[i].x1b;
+
+        if (r[i].x1b <= r[i].x0b || r[i].y1 <= r[i].y0 || end > g->vram_size
+            || (r[i].y1 - r[i].y0 > 1 && r[i].pitch < r[i].x1b)) {
+            g->fallbacks++;
+            return 0;
+        }
+        bytes += (uint64_t) (r[i].x1b - r[i].x0b) * (r[i].y1 - r[i].y0);
+    }
+    memcpy(g->rmap, r, sizeof(*r) * n);
+    pc[0] = n;
+    pc[1] = g->vram_size >> 2;
+    {
+        VkCommandBuffer cb = g->cb[NV15_GPU_SLOTS];
+
+        nv_begin(cb);
+        nvk.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g->rect_pipe);
+        nvk.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g->pl, 0, 1, &g->ds[NV15_GPU_SLOTS], 0, NULL);
+        nvk.vkCmdPushConstants(cb, g->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+        nvk.vkCmdDispatch(cb, n, 1, 1);
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        nvk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0,
+                                 NULL, 0, NULL);
+        nvk.vkEndCommandBuffer(cb);
+        si.commandBufferCount = 1;
+        si.pCommandBuffers    = &cb;
+        if (nvk.vkQueueSubmit(g->queue, 1, &si, g->fence[NV15_GPU_SLOTS]) != VK_SUCCESS) {
+            g->fallbacks++;
+            return 0;
+        }
+        nvk.vkWaitForFences(g->dev, 1, &g->fence[NV15_GPU_SLOTS], VK_TRUE, UINT64_MAX);
+        nvk.vkResetFences(g->dev, 1, &g->fence[NV15_GPU_SLOTS]);
+    }
+    g->batches++;
+    g->rects += n;
+    g->bytes += bytes;
+    if (g->mode == NV15_GPU_VERIFY) {
+        /* every byte must hold its pattern byte; the caller then fills on the CPU */
+        for (uint32_t i = 0; i < n; i++)
+            for (uint32_t y = r[i].y0; y < r[i].y1; y++) {
+                uint32_t a = r[i].base + y * r[i].pitch;
+
+                for (uint32_t x = r[i].x0b; x < r[i].x1b; x++) {
+                    uint8_t want = (uint8_t) (r[i].pat >> (((a + x) & 3) * 8));
+
+                    if (g->vram[a + x] != want && g->v_bad++ < 8)
+                        g->log("NV15 GPU: verify: rect %u row %u byte %u is %02x, want %02x\n", i, y, x,
+                               g->vram[a + x], want);
+                }
+            }
+        g->v_bytes += bytes;
+        return 0;
+    }
+    return 1;
+}
+
+nv15_gpu_tri_t *
+nv15_gpu_tri_buf(nv15_gpu_t *g, int slot)
+{
+    return (g && g->tri_pipe && slot >= 0 && slot < NV15_GPU_SLOTS) ? g->tmap[slot] : NULL;
+}
+
+nv15_gpu_state_t *
+nv15_gpu_state_buf(nv15_gpu_t *g, int slot)
+{
+    return (g && g->tri_pipe && slot >= 0 && slot < NV15_GPU_SLOTS) ? g->smap[slot] : NULL;
+}
+
+int
+nv15_gpu_tris_submit(nv15_gpu_t *g, int slot, uint32_t n, uint32_t nrec, int x0, int y0, int x1, int y1)
+{
+    VkSubmitInfo    si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+    VkCommandBuffer cb;
+    uint32_t        pc[4];
+
+    if (!g || !g->tri_pipe || slot < 0 || slot >= NV15_GPU_SLOTS || !n || n > NV15_GPU_MAX_TRIS
+        || nrec > NV15_GPU_MAX_RECS || x1 < x0 || y1 < y0) {
+        if (g)
+            g->t_fallbacks++;
+        return 0;
+    }
+    cb = g->cb[slot];
+    memset(g->cmap[slot], 0, sizeof(uint32_t) * (nrec ? nrec : 1));
+    pc[0] = n;
+    pc[1] = g->vram_size - 1;
+    pc[2] = (uint32_t) x0;
+    pc[3] = (uint32_t) y0;
+    nv_begin(cb);
+    nvk.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g->tri_pipe);
+    nvk.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g->pl, 0, 1, &g->ds[slot], 0, NULL);
+    nvk.vkCmdPushConstants(cb, g->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+    nvk.vkCmdDispatch(cb, (uint32_t) (x1 - x0 + 8) / 8, (uint32_t) (y1 - y0 + 8) / 8, 1);
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    nvk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL,
+                             0, NULL);
+    nvk.vkEndCommandBuffer(cb);
+    si.commandBufferCount = 1;
+    si.pCommandBuffers    = &cb;
+    if (nvk.vkQueueSubmit(g->queue, 1, &si, g->fence[slot]) != VK_SUCCESS) {
+        g->t_fallbacks++;
+        return 0;
+    }
+    g->t_nrec[slot] = nrec;
+    g->t_batches++;
+    g->t_tris += n;
+    return 1;
+}
+
+const uint32_t *
+nv15_gpu_tris_wait(nv15_gpu_t *g, int slot)
+{
+    const uint32_t *c = g->cmap[slot];
+
+    nvk.vkWaitForFences(g->dev, 1, &g->fence[slot], VK_TRUE, UINT64_MAX);
+    nvk.vkResetFences(g->dev, 1, &g->fence[slot]);
+    for (uint32_t i = 0; i < g->t_nrec[slot]; i++)
+        g->t_px += c[i];
+    return c;
+}
+
+int
+nv15_gpu_tris(nv15_gpu_t *g, int slot, uint32_t n, uint32_t nrec, int x0, int y0, int x1, int y1,
+              const uint32_t **counts)
+{
+    if (!nv15_gpu_tris_submit(g, slot, n, nrec, x0, y0, x1, y1))
+        return 0;
+    *counts = nv15_gpu_tris_wait(g, slot);
+    return 1;
+}
+
+void
+nv15_gpu_tri_verified(nv15_gpu_t *g, uint64_t bytes, uint64_t bad)
+{
+    if (!g)
+        return;
+    g->tv_bytes += bytes;
+    g->tv_bad += bad;
+}
+
+void
+nv15_gpu_stats(nv15_gpu_t *g)
+{
+    if (!g)
+        return;
+    g->log("NV15 GPU: %llu rect batches, %llu rects, %llu bytes, %llu fallbacks; verify %llu bytes, %llu bad\n",
+           (unsigned long long) g->batches, (unsigned long long) g->rects, (unsigned long long) g->bytes,
+           (unsigned long long) g->fallbacks, (unsigned long long) g->v_bytes, (unsigned long long) g->v_bad);
+    if (g->tri_pipe)
+        g->log("NV15 GPU: %llu triangle batches, %llu triangles, %llu pixels, %llu fallbacks; triangle verify %llu "
+               "bytes, %llu bad\n",
+               (unsigned long long) g->t_batches, (unsigned long long) g->t_tris, (unsigned long long) g->t_px,
+               (unsigned long long) g->t_fallbacks, (unsigned long long) g->tv_bytes, (unsigned long long) g->tv_bad);
+}
+
+void
+nv15_gpu_close(nv15_gpu_t *g, uint8_t **vram, uint32_t vram_size)
+{
+    if (!g)
+        return;
+    nv15_gpu_stats(g);
+    nv_destroy(g);
+    nv_unseat(g, vram, vram_size);
+    free(g);
+}
+
+#else /* no Vulkan headers or no SPIR-V header: the render workers draw */
+
+nv15_gpu_t *
+nv15_gpu_init(int mode, uint8_t **vram, uint32_t vram_size, nv15_gpu_log_fn log)
+{
+    (void) vram;
+    (void) vram_size;
+    if (mode != NV15_GPU_OFF)
+        log("NV15 GPU: off: built without Vulkan headers or the SPIR-V header\n");
+    return NULL;
+}
+
+int
+nv15_gpu_rects(nv15_gpu_t *g, const nv15_gpu_rect_t *r, uint32_t n)
+{
+    (void) g;
+    (void) r;
+    (void) n;
+    return 0;
+}
+
+nv15_gpu_tri_t *
+nv15_gpu_tri_buf(nv15_gpu_t *g, int slot)
+{
+    (void) g;
+    (void) slot;
+    return NULL;
+}
+
+nv15_gpu_state_t *
+nv15_gpu_state_buf(nv15_gpu_t *g, int slot)
+{
+    (void) g;
+    (void) slot;
+    return NULL;
+}
+
+int
+nv15_gpu_tris_submit(nv15_gpu_t *g, int slot, uint32_t n, uint32_t nrec, int x0, int y0, int x1, int y1)
+{
+    (void) g;
+    (void) slot;
+    (void) n;
+    (void) nrec;
+    (void) x0;
+    (void) y0;
+    (void) x1;
+    (void) y1;
+    return 0;
+}
+
+const uint32_t *
+nv15_gpu_tris_wait(nv15_gpu_t *g, int slot)
+{
+    (void) g;
+    (void) slot;
+    return NULL;
+}
+
+int
+nv15_gpu_tris(nv15_gpu_t *g, int slot, uint32_t n, uint32_t nrec, int x0, int y0, int x1, int y1,
+              const uint32_t **counts)
+{
+    (void) g;
+    (void) slot;
+    (void) n;
+    (void) nrec;
+    (void) x0;
+    (void) y0;
+    (void) x1;
+    (void) y1;
+    (void) counts;
+    return 0;
+}
+
+void
+nv15_gpu_tri_verified(nv15_gpu_t *g, uint64_t bytes, uint64_t bad)
+{
+    (void) g;
+    (void) bytes;
+    (void) bad;
+}
+
+void
+nv15_gpu_stats(nv15_gpu_t *g)
+{
+    (void) g;
+}
+
+void
+nv15_gpu_close(nv15_gpu_t *g, uint8_t **vram, uint32_t vram_size)
+{
+    (void) g;
+    (void) vram;
+    (void) vram_size;
+}
+
+#endif

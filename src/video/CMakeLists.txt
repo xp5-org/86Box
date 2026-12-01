@@ -214,6 +214,7 @@ add_library(vid OBJECT
 
     # NVIDIA
     vid_nv15.c
+    vid_nv15_gpu.c
 
     # Generic
     vid_bochs_vbe.c
@@ -312,6 +313,18 @@ if(R128_VULKAN_INCLUDE_DIR)
     message(STATUS "Rage 128 GPU raster backend: Vulkan headers found (${R128_VULKAN_INCLUDE_DIR}), enabled (runtime dlopen)")
 else()
     message(STATUS "Rage 128 GPU raster backend: Vulkan headers not found, stubbed out")
+endif()
+
+# NV15: no FMA contraction, so the pixel stage's float and double arithmetic is the same on arm64 and x86-64 and
+# matches the IEEE routines of the Vulkan triangle kernel. MSVC does not contract by default.
+if(NOT MSVC)
+    set_source_files_properties(vid_nv15.c PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+endif()
+
+# NV15 Vulkan backend: vid_nv15_gpu.c takes its real path only with NV15_GPU_HAVE_SPV, set here when the generated
+# SPIR-V header exists. A define, not __has_include, because ccache and depfiles do not see a header that was absent.
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/../include/86box/vid_nv15_gpu_spv.h)
+    set_source_files_properties(vid_nv15_gpu.c PROPERTIES COMPILE_DEFINITIONS NV15_GPU_HAVE_SPV)
 endif()
 
 # 3Dfx Voodoo

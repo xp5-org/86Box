@@ -1,0 +1,56 @@
+#version 450
+/* Copyright 2026 xp5-org */
+/* NV15 solid rects: one workgroup per rect, its 64 lanes stride over the 32-bit words of each row. A word the rect
+   covers only in part is written with an atomic and plus or, since a neighbouring rect of the same batch may own
+   its other bytes; rects of one batch never share a byte. */
+layout(local_size_x = 64) in;
+
+struct Rect {
+    uint base, pitch, pat, x0b, x1b, y0, y1, pad;
+};
+
+layout(std430, set = 0, binding = 0) buffer Vram {
+    uint w[];
+} vram;
+
+layout(std430, set = 0, binding = 1) readonly buffer Rects {
+    Rect r[];
+} rects;
+
+layout(push_constant) uniform Pc {
+    uint n;
+    uint vram_words;
+} pc;
+
+void main()
+{
+    uint i = gl_WorkGroupID.x;
+
+    if (i >= pc.n)
+        return;
+    Rect rc = rects.r[i];
+    for (uint y = rc.y0; y < rc.y1; y++) {
+        uint lo = rc.base + y * rc.pitch + rc.x0b;
+        uint hi = rc.base + y * rc.pitch + rc.x1b;
+        uint w0 = lo >> 2;
+        uint w1 = (hi + 3u) >> 2;
+
+        for (uint k = w0 + gl_LocalInvocationID.x; k < w1; k += 64u) {
+            uint a = k << 2;
+            uint m = 0xffffffffu;
+
+            if (k >= pc.vram_words)
+                break;
+            if (a < lo)
+                m &= 0xffffffffu << ((lo - a) * 8u);
+            if (a + 4u > hi)
+                m &= 0xffffffffu >> ((a + 4u - hi) * 8u);
+            if (m == 0xffffffffu)
+                vram.w[k] = rc.pat;
+            else {
+                atomicAnd(vram.w[k], ~m);
+                atomicOr(vram.w[k], rc.pat & m);
+            }
+        }
+    }
+}

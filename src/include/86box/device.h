@@ -171,6 +171,8 @@ typedef struct _device_config_ {
     const device_config_spinner_t    spinner;
     const device_config_selection_t  selection[64];
     const device_config_bios_t       bios[32];
+    int                              live; /* applied to the running device through its config_changed,
+                                              with no reset */
 } device_config_t;
 
 typedef struct _device_ {
@@ -195,7 +197,14 @@ typedef struct _device_ {
                                                          configuration as the current context. */
     uint32_t  (*scsi_buses)(const struct _device_ *); /* How many SCSI buses it takes, the same way;
                                                          one for a SCSI card without it. */
+    void      (*config_changed)(void *priv, const char *name); /* Option name, one marked live, has a new value
+                                                                 in the configuration: apply it. Called with
+                                                                 the device's context set and the machine
+                                                                 stopped. */
 } device_t;
+
+/* Live device settings: device_config_t.live and device_t.config_changed. */
+#define DEVICE_CONFIG_LIVE 1
 
 /* Who has a bus (an IDE board, a SCSI bus): the device and its instance,
    and whether it is on the machine's board (with device NULL, the
@@ -240,6 +249,12 @@ extern void  device_close_by_flags_inst(uint32_t match_flags, int inst);
 extern void  device_reset_all(uint32_t match_flags);
 extern void *device_find_first_priv(uint32_t match_flags);
 extern void *device_get_priv(const device_t *dev);
+extern int   device_config_is_live(const device_t *dev, const char *name);
+extern void  device_config_live_note(const device_t *dev, int inst, const char *name);
+extern int   device_config_live_pending(void);
+extern void  device_config_live_apply(void);
+extern void  device_config_live_clear(void);
+extern int   device_config_live_set(const char *internal_name, const char *name, int val);
 extern int   device_available(const device_t *dev);
 extern void  device_speed_changed(void);
 extern void  device_force_redraw(void);

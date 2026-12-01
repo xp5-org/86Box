@@ -593,6 +593,18 @@ DeviceConfig::ProcessConfig(void *dc, const void *c, const bool is_dep)
     on_comboIndexChanged(bios);
 }
 
+/* A changed option: a live one is noted to be applied without a reset and counts as no change here; any other
+   counts as a change, which needs a hard reset. */
+static int
+live_or_reset(const _device_ *device, int instance, const _device_config_ *config)
+{
+    if (device_config_is_live(device, config->name)) {
+        device_config_live_note(device, instance, config->name);
+        return 0;
+    }
+    return 1;
+}
+
 int
 DeviceConfig::ConfigureDevice(const _device_ *device, int instance, Settings *settings)
 {
@@ -680,7 +692,7 @@ DeviceConfig::ConfigureDevice(const _device_ *device, int instance, Settings *se
                         const auto *cbox = dc.findChild<QCheckBox *>(config->name);
                         if (value != (cbox->isChecked() ? 1 : 0)) {
                             config_set_int(device_context.name, const_cast<char *>(config->name), cbox->isChecked() ? 1 : 0);
-                            has_changed |= 1;
+                            has_changed |= live_or_reset(device, instance, config);
                         }
                         break;
                     }
@@ -694,7 +706,7 @@ DeviceConfig::ConfigureDevice(const _device_ *device, int instance, Settings *se
                                                config->default_int);
                         if (value != cbox->currentData().toInt()) {
                             config_set_int(device_context.name, const_cast<char *>(config->name), cbox->currentData().toInt());
-                            has_changed |= 1;
+                            has_changed |= live_or_reset(device, instance, config);
                         }
                         break;
                     }
@@ -706,7 +718,7 @@ DeviceConfig::ConfigureDevice(const _device_ *device, int instance, Settings *se
                                 int idx = cbox->currentData().toInt();
                                 if (strcmp(selected.toUtf8(), const_cast<char *>(config->bios[idx].internal_name))) {
                                     config_set_string(device_context.name, const_cast<char *>(config->name), const_cast<char *>(config->bios[idx].internal_name));
-                                    has_changed |= 1;
+                                    has_changed |= live_or_reset(device, instance, config);
                                 }
                             }
                         }
@@ -718,7 +730,7 @@ DeviceConfig::ConfigureDevice(const _device_ *device, int instance, Settings *se
                         auto  path = cbox->currentData().toString().toUtf8();
                         if (strcmp(selected.toUtf8(), path)) {
                             config_set_string(device_context.name, const_cast<char *>(config->name), path);
-                            has_changed |= 1;
+                            has_changed |= live_or_reset(device, instance, config);
                         }
                         break;
                     }
@@ -727,7 +739,7 @@ DeviceConfig::ConfigureDevice(const _device_ *device, int instance, Settings *se
                         auto *lineEdit = dc.findChild<QLineEdit *>(config->name);
                         if (strcmp(selected.toUtf8(), lineEdit->text().toUtf8())) {
                             config_set_string(device_context.name, const_cast<char *>(config->name), lineEdit->text().toUtf8());
-                            has_changed |= 1;
+                            has_changed |= live_or_reset(device, instance, config);
                         }
                         break;
                     }
@@ -743,7 +755,7 @@ DeviceConfig::ConfigureDevice(const _device_ *device, int instance, Settings *se
                                                   hexText.toUtf8().constData());
                         if (hex_changed) {
                             config_set_string(device_context.name, config->name, hexText.toUtf8().constData());
-                            has_changed |= 1;
+                            has_changed |= live_or_reset(device, instance, config);
                         }
                         break;
                     }
@@ -752,7 +764,7 @@ DeviceConfig::ConfigureDevice(const _device_ *device, int instance, Settings *se
                         auto *cbox = dc.findChild<QComboBox *>(config->name);
                         if (value != cbox->currentData().toInt()) {
                             config_set_hex16(device_context.name, const_cast<char *>(config->name), cbox->currentData().toInt());
-                            has_changed |= 1;
+                            has_changed |= live_or_reset(device, instance, config);
                         }
                         break;
                     }
@@ -761,7 +773,7 @@ DeviceConfig::ConfigureDevice(const _device_ *device, int instance, Settings *se
                         auto *cbox = dc.findChild<QComboBox *>(config->name);
                         if (value != cbox->currentData().toInt()) {
                             config_set_hex20(device_context.name, const_cast<char *>(config->name), cbox->currentData().toInt());
-                            has_changed |= 1;
+                            has_changed |= live_or_reset(device, instance, config);
                         }
                         break;
                     }
@@ -771,7 +783,7 @@ DeviceConfig::ConfigureDevice(const _device_ *device, int instance, Settings *se
                         auto  fileName = fbox->fileName().toUtf8();
                         if (strcmp(selected.toUtf8().data(), fileName.data())) {
                             config_set_string(device_context.name, const_cast<char *>(config->name), fileName.data());
-                            has_changed |= 1;
+                            has_changed |= live_or_reset(device, instance, config);
                         }
                         break;
                     }
@@ -780,7 +792,7 @@ DeviceConfig::ConfigureDevice(const _device_ *device, int instance, Settings *se
                         auto *spinBox = dc.findChild<QSpinBox *>(config->name);
                         if (value != spinBox->value()) {
                             config_set_int(device_context.name, const_cast<char *>(config->name), spinBox->value());
-                            has_changed |= 1;
+                            has_changed |= live_or_reset(device, instance, config);
                         }
                         break;
                     }
@@ -797,7 +809,7 @@ DeviceConfig::ConfigureDevice(const _device_ *device, int instance, Settings *se
                                                   keyText.toUtf8().constData());
                         if (key_changed) {
                             config_set_string(device_context.name, config->name, keyText.toUtf8().constData());
-                            has_changed |= 1;
+                            has_changed |= live_or_reset(device, instance, config);
                         }
                         break;
                     }
@@ -816,7 +828,7 @@ DeviceConfig::ConfigureDevice(const _device_ *device, int instance, Settings *se
                                                                         macText.toUtf8().constData());
                         if (mac_changed) {
                             config_set_string(device_context.name, config->name, macText.toUtf8().constData());
-                            has_changed |= 1;
+                            has_changed |= live_or_reset(device, instance, config);
                         }
                         break;
                     }

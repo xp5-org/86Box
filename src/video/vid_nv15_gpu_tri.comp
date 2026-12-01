@@ -1,0 +1,1301 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#ifdef NV15_F64
+#    extension GL_ARB_gpu_shader_int64 : require
+#endif
+/* Copyright 2026 xp5-org */
+/* NV15 set-up triangles of one render batch, the row stage of the render workers. Every step follows
+   nv15_3d_pixel and nv15_3d_fragment byte for byte. */
+layout(local_size_x = 8, local_size_y = 8) in;
+
+struct Tex {
+    int  on, rect, fmt, bpp, lw, lh, w, h, wrap_s, wrap_t, mn, mg, lod, maxlev, minlod, bias, dxt;
+    uint pitch, base, pal;
+    uint lofs[12];
+};
+
+struct Tri {
+    int64_t  area;
+    int64_t  dx[3];
+    int64_t  dy[3];
+    uint64_t tw[18]; /* vertex i, unit k, s t q: index 6 i + 3 k + c, double bits */
+    int      p[6];
+    int      x0, x1, y0, y1;
+    uint     flags; /* bit 0 flat, 1 W-buffer, 2-4 top-left edge 0-2, 5 no depth surface */
+    uint     st, rec;
+    uint     zv[3];
+    uint     col[3], col2[3], pcol, pcol2;
+    float    fog[3], w[3], wz[2];
+    uint     cbase, zbase, fmt, cpitch, zpitch, cbpp, zbpp, swz, lw, lh;
+    Tex      tx[2];
+};
+
+struct State {
+    uint ia[2], ic[2], kc[2], oa[2], oc[2], f0, f1, fogc, fogon;
+    uint atest, afunc, aref, ztest, zfunc, zwrite, blend, bsf, bdf, bkc, beq, mask;
+    uint pad[6];
+};
+
+layout(std430, set = 0, binding = 0) buffer Vram {
+    uint w[];
+} vram;
+
+layout(std430, set = 0, binding = 2) readonly buffer Tris {
+    Tri t[];
+} tris;
+
+layout(std430, set = 0, binding = 3) readonly buffer States {
+    State s[];
+} states;
+
+layout(std430, set = 0, binding = 4) buffer Counts {
+    uint px[];
+} counts;
+
+layout(push_constant) uniform Pc {
+    uint n;
+    uint vmask; /* VRAM bytes - 1 */
+    int  bx0, by0;
+} pc;
+
+/* ---- IEEE binary64 on uint64, round to nearest even, after Berkeley SoftFloat 3 ---- */
+/* The C's double and float arithmetic runs through these, since Metal has no doubles and Vulkan division is not
+   correctly rounded; integers stay integers where the C uses integers. Built with NV15_F64, for devices with
+   shaderFloat64, add, multiply, divide, conversions in and compare run as native precise doubles; verify mode
+   shows whether the device's division rounds as the CPU's does. */
+
+const uint64_t D_SIGN = 0x8000000000000000UL;
+const uint64_t D_FRAC = 0x000FFFFFFFFFFFFFUL;
+const uint64_t D_NAN  = 0xFFF8000000000000UL;
+
+uint
+clz64(uint64_t v)
+{
+    uint hi = uint(v >> 32);
+
+    if (hi != 0u)
+        return 31u - uint(findMSB(hi));
+    if (uint(v) != 0u)
+        return 63u - uint(findMSB(uint(v)));
+    return 64u;
+}
+
+uint64_t
+jam64(uint64_t a, uint d)
+{
+    if (d == 0u)
+        return a;
+    if (d < 63u)
+        return (a >> d) | uint64_t((a << (64u - d)) != 0UL);
+    return uint64_t(a != 0UL);
+}
+
+uint64_t
+d_pack(bool s, int e, uint64_t sig)
+{
+    return (s ? D_SIGN : 0UL) + (uint64_t(uint(e)) << 52) + sig;
+}
+
+bool
+d_isnan(uint64_t a)
+{
+    return (a & 0x7FF0000000000000UL) == 0x7FF0000000000000UL && (a & D_FRAC) != 0UL;
+}
+
+uint64_t
+d_round_pack(bool s, int e, uint64_t sig)
+{
+    uint rb = uint(sig & 0x3FFUL);
+
+    if (uint(e) >= 0x7FDu) {
+        if (e < 0) {
+            sig = jam64(sig, uint(-e));
+            e   = 0;
+            rb  = uint(sig & 0x3FFUL);
+        } else if (e > 0x7FD || sig + 0x200UL >= 0x8000000000000000UL)
+            return d_pack(s, 0x7FF, 0UL);
+    }
+    sig = (sig + 0x200UL) >> 10;
+    if (rb == 0x200u)
+        sig &= ~1UL;
+    if (sig == 0UL)
+        e = 0;
+    return d_pack(s, e, sig);
+}
+
+uint64_t
+d_norm_round_pack(bool s, int e, uint64_t sig)
+{
+    int sh = int(clz64(sig)) - 1;
+
+    e -= sh;
+    if (sh >= 10 && uint(e) < 0x7FDu)
+        return d_pack(s, (sig != 0UL) ? e : 0, sig << uint(sh - 10));
+    return d_round_pack(s, e, sig << uint(sh));
+}
+
+uint64_t
+d_add_mags(uint64_t a, uint64_t b, bool s)
+{
+    int      ea = int(uint(a >> 52) & 0x7FFu), eb = int(uint(b >> 52) & 0x7FFu), ed = ea - eb, ez;
+    uint64_t sa = a & D_FRAC, sb = b & D_FRAC, sz;
+
+    if (ed == 0) {
+        if (ea == 0)
+            return a + sb;
+        if (ea == 0x7FF)
+            return ((sa | sb) != 0UL) ? D_NAN : a;
+        ez = ea;
+        sz = (0x0020000000000000UL + sa + sb) << 9;
+        return d_round_pack(s, ez, sz);
+    }
+    sa <<= 9;
+    sb <<= 9;
+    if (ed < 0) {
+        if (eb == 0x7FF)
+            return (sb != 0UL) ? D_NAN : d_pack(s, 0x7FF, 0UL);
+        ez = eb;
+        sa = (ea != 0) ? sa + 0x2000000000000000UL : sa << 1;
+        sa = jam64(sa, uint(-ed));
+    } else {
+        if (ea == 0x7FF)
+            return (sa != 0UL) ? D_NAN : a;
+        ez = ea;
+        sb = (eb != 0) ? sb + 0x2000000000000000UL : sb << 1;
+        sb = jam64(sb, uint(ed));
+    }
+    sz = 0x2000000000000000UL + sa + sb;
+    if (sz < 0x4000000000000000UL) {
+        ez--;
+        sz <<= 1;
+    }
+    return d_round_pack(s, ez, sz);
+}
+
+uint64_t
+d_sub_mags(uint64_t a, uint64_t b, bool s)
+{
+    int      ea = int(uint(a >> 52) & 0x7FFu), eb = int(uint(b >> 52) & 0x7FFu), ed = ea - eb, ez;
+    uint64_t sa = a & D_FRAC, sb = b & D_FRAC, sz;
+
+    if (ed == 0) {
+        int64_t df;
+        int     sh;
+
+        if (ea == 0x7FF)
+            return D_NAN;
+        df = int64_t(sa) - int64_t(sb);
+        if (df == 0L)
+            return 0UL;
+        if (ea != 0)
+            ea--;
+        if (df < 0L) {
+            s  = !s;
+            df = -df;
+        }
+        sh = int(clz64(uint64_t(df))) - 11;
+        ez = ea - sh;
+        if (ez < 0) {
+            sh = ea;
+            ez = 0;
+        }
+        return d_pack(s, ez, uint64_t(df) << uint(sh));
+    }
+    sa <<= 10;
+    sb <<= 10;
+    if (ed < 0) {
+        s = !s;
+        if (eb == 0x7FF)
+            return (sb != 0UL) ? D_NAN : d_pack(s, 0x7FF, 0UL);
+        sa += (ea != 0) ? 0x4000000000000000UL : sa;
+        sa = jam64(sa, uint(-ed));
+        sb |= 0x4000000000000000UL;
+        ez = eb;
+        sz = sb - sa;
+    } else {
+        if (ea == 0x7FF)
+            return (sa != 0UL) ? D_NAN : a;
+        sb += (eb != 0) ? 0x4000000000000000UL : sb;
+        sb = jam64(sb, uint(ed));
+        sa |= 0x4000000000000000UL;
+        ez = ea;
+        sz = sa - sb;
+    }
+    return d_norm_round_pack(s, ez - 1, sz);
+}
+
+uint64_t
+d_add_soft(uint64_t a, uint64_t b)
+{
+    bool s = (a >> 63) != 0UL;
+
+    if (d_isnan(a) || d_isnan(b))
+        return D_NAN;
+    return (s == ((b >> 63) != 0UL)) ? d_add_mags(a, b, s) : d_sub_mags(a, b, s);
+}
+
+/* Subnormal significand to normal: exponent and significand with its leading one at bit 52 */
+void
+d_norm_sub(inout int e, inout uint64_t sig)
+{
+    int sh = int(clz64(sig)) - 11;
+
+    e   = 1 - sh;
+    sig = sig << uint(sh);
+}
+
+uint64_t
+d_mul_soft(uint64_t a, uint64_t b)
+{
+    int      ea = int(uint(a >> 52) & 0x7FFu), eb = int(uint(b >> 52) & 0x7FFu), ez;
+    uint64_t sa = a & D_FRAC, sb = b & D_FRAC, sz, hi, lo;
+    bool     s  = ((a ^ b) >> 63) != 0UL;
+
+    if (d_isnan(a) || d_isnan(b))
+        return D_NAN;
+    if (ea == 0x7FF)
+        return (eb == 0 && sb == 0UL) ? D_NAN : d_pack(s, 0x7FF, 0UL);
+    if (eb == 0x7FF)
+        return (ea == 0 && sa == 0UL) ? D_NAN : d_pack(s, 0x7FF, 0UL);
+    if (ea == 0) {
+        if (sa == 0UL)
+            return d_pack(s, 0, 0UL);
+        d_norm_sub(ea, sa);
+    }
+    if (eb == 0) {
+        if (sb == 0UL)
+            return d_pack(s, 0, 0UL);
+        d_norm_sub(eb, sb);
+    }
+    ez = ea + eb - 0x3FF;
+    sa = (sa | 0x0010000000000000UL) << 10;
+    sb = (sb | 0x0010000000000000UL) << 11;
+    {
+        uint64_t a0 = sa & 0xFFFFFFFFUL, a1 = sa >> 32, b0 = sb & 0xFFFFFFFFUL, b1 = sb >> 32;
+        uint64_t m0 = a0 * b0, m1 = a0 * b1, m2 = a1 * b0, m3 = a1 * b1;
+        uint64_t mid = (m0 >> 32) + (m1 & 0xFFFFFFFFUL) + (m2 & 0xFFFFFFFFUL);
+
+        lo = (m0 & 0xFFFFFFFFUL) | (mid << 32);
+        hi = m3 + (m1 >> 32) + (m2 >> 32) + (mid >> 32);
+    }
+    sz = hi | uint64_t(lo != 0UL);
+    if (sz < 0x4000000000000000UL) {
+        ez--;
+        sz <<= 1;
+    }
+    return d_round_pack(s, ez, sz);
+}
+
+uint64_t
+d_div_soft(uint64_t a, uint64_t b)
+{
+    int      ea = int(uint(a >> 52) & 0x7FFu), eb = int(uint(b >> 52) & 0x7FFu), ez;
+    uint64_t sa = a & D_FRAC, sb = b & D_FRAC, q, r, d;
+    bool     s  = ((a ^ b) >> 63) != 0UL;
+
+    if (d_isnan(a) || d_isnan(b))
+        return D_NAN;
+    if (ea == 0x7FF)
+        return (eb == 0x7FF) ? D_NAN : d_pack(s, 0x7FF, 0UL);
+    if (eb == 0x7FF)
+        return d_pack(s, 0, 0UL);
+    if (eb == 0) {
+        if (sb == 0UL)
+            return (ea == 0 && sa == 0UL) ? D_NAN : d_pack(s, 0x7FF, 0UL);
+        d_norm_sub(eb, sb);
+    }
+    if (ea == 0) {
+        if (sa == 0UL)
+            return d_pack(s, 0, 0UL);
+        d_norm_sub(ea, sa);
+    }
+    ez = ea - eb + 0x3FE;
+    sa |= 0x0010000000000000UL;
+    sb |= 0x0010000000000000UL;
+    if (sa < sb) {
+        ez--;
+        sa <<= 1;
+    }
+    /* quotient bits 62 down to 0 in chunks; the remainder stays below sb, under 2^54 */
+    q = 1UL;
+    r = sa - sb;
+    for (int i = 0; i < 6; i++) {
+        r <<= 10;
+        d = r / sb;
+        r -= d * sb;
+        q = (q << 10) | d;
+    }
+    r <<= 2;
+    d = r / sb;
+    r -= d * sb;
+    q = (q << 2) | d;
+    q |= uint64_t(r != 0UL);
+    return d_round_pack(s, ez, q);
+}
+
+uint64_t
+d_from_i64_soft(int64_t v)
+{
+    bool     s = v < 0L;
+    uint64_t m = s ? uint64_t(-v) : uint64_t(v);
+
+    if ((uint64_t(v) & 0x7FFFFFFFFFFFFFFFUL) == 0UL)
+        return s ? 0xC3E0000000000000UL : 0UL;
+    return d_norm_round_pack(s, 0x43C, m);
+}
+
+uint64_t
+d_from_f32_soft(float f)
+{
+    uint u = floatBitsToUint(f), e = (u >> 23) & 0xFFu, fr = u & 0x7FFFFFu;
+    bool s = (u >> 31) != 0u;
+
+    if (e == 0xFFu)
+        return (fr != 0u) ? D_NAN : d_pack(s, 0x7FF, 0UL);
+    if (e == 0u) {
+        int sh;
+
+        if (fr == 0u)
+            return d_pack(s, 0, 0UL);
+        sh = 31 - findMSB(fr) - 8;
+        fr <<= uint(sh);
+        return d_pack(s, 1 - sh - 1 + 0x380, uint64_t(fr) << 29);
+    }
+    return d_pack(s, int(e) + 0x380, uint64_t(fr) << 29);
+}
+
+float
+d_to_f32(uint64_t a)
+{
+    int  e  = int(uint(a >> 52) & 0x7FFu);
+    bool s  = (a >> 63) != 0UL;
+    uint fr = uint((a & D_FRAC) >> 22) | uint((a & 0x3FFFFFUL) != 0UL), rb;
+
+    if (e == 0x7FF)
+        return uintBitsToFloat((s ? 0x80000000u : 0u) | ((fr != 0u) ? 0x7FC00000u : 0x7F800000u));
+    if ((uint(e) | fr) == 0u)
+        return uintBitsToFloat(s ? 0x80000000u : 0u);
+    fr |= 0x40000000u;
+    e -= 0x381;
+    rb = fr & 0x7Fu;
+    if (uint(e) >= 0xFDu) {
+        if (e < 0) {
+            uint d = uint(-e);
+
+            fr = (d < 31u) ? (fr >> d) | uint((fr << (32u - d)) != 0u) : uint(fr != 0u);
+            e  = 0;
+            rb = fr & 0x7Fu;
+        } else if (e > 0xFD || fr + 0x40u >= 0x80000000u)
+            return uintBitsToFloat((s ? 0x80000000u : 0u) | 0x7F800000u);
+    }
+    fr = (fr + 0x40u) >> 7;
+    if (rb == 0x40u)
+        fr &= ~1u;
+    if (fr == 0u)
+        e = 0;
+    return uintBitsToFloat((s ? 0x80000000u : 0u) + (uint(e) << 23) + fr);
+}
+
+/* Truncation toward zero, as a C cast; out of range gives INT64_MIN as on x86 */
+int64_t
+d_trunc(uint64_t a)
+{
+    int      e  = int(uint(a >> 52) & 0x7FFu), sh = 0x433 - e;
+    bool     s  = (a >> 63) != 0UL;
+    uint64_t sg = (a & D_FRAC) | 0x0010000000000000UL, m;
+
+    if (sh <= 0) {
+        if (sh < -10)
+            return int64_t(D_SIGN);
+        m = sg << uint(-sh);
+    } else {
+        if (sh >= 53)
+            return 0L;
+        m = sg >> uint(sh);
+    }
+    return s ? -int64_t(m) : int64_t(m);
+}
+
+bool
+d_lt_soft(uint64_t a, uint64_t b)
+{
+    bool sa = (a >> 63) != 0UL, sb = (b >> 63) != 0UL;
+
+    if (d_isnan(a) || d_isnan(b))
+        return false;
+    if (sa != sb)
+        return sa && ((a | b) & 0x7FFFFFFFFFFFFFFFUL) != 0UL;
+    return a != b && (sa != (a < b));
+}
+
+#ifdef NV15_F64
+uint64_t
+d_add(uint64_t a, uint64_t b)
+{
+    precise double r = uint64BitsToDouble(a) + uint64BitsToDouble(b);
+
+    return doubleBitsToUint64(r);
+}
+
+uint64_t
+d_mul(uint64_t a, uint64_t b)
+{
+    precise double r = uint64BitsToDouble(a) * uint64BitsToDouble(b);
+
+    return doubleBitsToUint64(r);
+}
+
+uint64_t
+d_div(uint64_t a, uint64_t b)
+{
+    precise double r = uint64BitsToDouble(a) / uint64BitsToDouble(b);
+
+    return doubleBitsToUint64(r);
+}
+
+uint64_t
+d_from_i64(int64_t v)
+{
+    precise double r = double(v);
+
+    return doubleBitsToUint64(r);
+}
+
+uint64_t
+d_from_f32(float f)
+{
+    precise double r = double(f);
+
+    return doubleBitsToUint64(r);
+}
+
+bool
+d_lt(uint64_t a, uint64_t b)
+{
+    return uint64BitsToDouble(a) < uint64BitsToDouble(b);
+}
+#else
+uint64_t
+d_add(uint64_t a, uint64_t b)
+{
+    return d_add_soft(a, b);
+}
+
+uint64_t
+d_mul(uint64_t a, uint64_t b)
+{
+    return d_mul_soft(a, b);
+}
+
+uint64_t
+d_div(uint64_t a, uint64_t b)
+{
+    return d_div_soft(a, b);
+}
+
+uint64_t
+d_from_i64(int64_t v)
+{
+    return d_from_i64_soft(v);
+}
+
+uint64_t
+d_from_f32(float f)
+{
+    return d_from_f32_soft(f);
+}
+
+bool
+d_lt(uint64_t a, uint64_t b)
+{
+    return d_lt_soft(a, b);
+}
+#endif
+
+bool
+d_is0(uint64_t a)
+{
+    return (a & 0x7FFFFFFFFFFFFFFFUL) == 0UL;
+}
+
+/* binary32 operations by rounding the binary64 result once: exact, since 53 >= 2 * 24 + 2 */
+float
+f_mul(float a, float b)
+{
+    return d_to_f32(d_mul(d_from_f32(a), d_from_f32(b)));
+}
+
+float
+f_add(float a, float b)
+{
+    return d_to_f32(d_add(d_from_f32(a), d_from_f32(b)));
+}
+
+float
+f_div(float a, float b)
+{
+    return d_to_f32(d_div(d_from_f32(a), d_from_f32(b)));
+}
+
+float
+f_from_i64(int64_t v)
+{
+    return d_to_f32(d_from_i64(v));
+}
+
+/* ---- C integer helpers ---- */
+
+int
+c_rem(int a, int n)
+{
+    int r = abs(a) % n;
+
+    return (a < 0) ? -r : r;
+}
+
+int64_t
+fl256(int64_t v)
+{
+    return (v >= 0L) ? v / 256L : -((-v + 255L) / 256L);
+}
+
+int64_t
+shr_floor(int64_t v, int n)
+{
+    return (v >= 0L) ? (v >> n) : -((-v + (1L << n) - 1L) >> n);
+}
+
+/* ---- VRAM ---- */
+
+uint
+vrd(uint a, int bpp)
+{
+    uint a2 = a & pc.vmask, wi = a2 >> 2, sh = (a2 & 3u) * 8u, v;
+
+    if (sh == 0u)
+        v = vram.w[wi];
+    else
+        v = uint((uint64_t(vram.w[wi]) | (uint64_t(vram.w[(wi + 1u) & (pc.vmask >> 2)]) << 32)) >> sh);
+    return (bpp == 1) ? (v & 0xFFu) : (bpp == 2) ? (v & 0xFFFFu) : v;
+}
+
+/* Aligned pixel write: the batch's surfaces are aligned to their pixel size. A pixel narrower than a word is
+   written with an atomic and plus or, since its neighbour belongs to another lane. */
+void
+vwr(uint a, int bpp, uint c)
+{
+    uint a2 = a & pc.vmask, wi = a2 >> 2, sh = (a2 & 3u) * 8u, m;
+
+    if (bpp == 4) {
+        vram.w[wi] = c;
+        return;
+    }
+    m = ((bpp == 1) ? 0xFFu : 0xFFFFu) << sh;
+    atomicAnd(vram.w[wi], ~m);
+    atomicOr(vram.w[wi], (c << sh) & m);
+}
+
+uint
+bit_spread(uint v)
+{
+    v &= 0xFFFFu;
+    v = (v | (v << 8)) & 0x00FF00FFu;
+    v = (v | (v << 4)) & 0x0F0F0F0Fu;
+    v = (v | (v << 2)) & 0x33333333u;
+    return (v | (v << 1)) & 0x55555555u;
+}
+
+uint
+tex_swizzle(uint x, uint y, int lw, int lh)
+{
+    int m = min(lw, lh);
+
+    x &= (1u << lw) - 1u;
+    y &= (1u << lh) - 1u;
+    return bit_spread(x & ((1u << m) - 1u)) | (bit_spread(y & ((1u << m) - 1u)) << 1) | ((x >> m) << (2 * m))
+         | ((y >> m) << (2 * m));
+}
+
+/* ---- textures: nv15_tex_* ---- */
+
+int
+tex_wrap(int i, int n, int mode)
+{
+    if (mode == 1) {
+        i = c_rem(i, n);
+        return (i < 0) ? i + n : i;
+    }
+    if (mode == 2) {
+        i = c_rem(i, 2 * n);
+        i = (i < 0) ? i + 2 * n : i;
+        return (i >= n) ? 2 * n - 1 - i : i;
+    }
+    return (i < 0) ? 0 : (i >= n) ? n - 1 : i;
+}
+
+int
+tex_wrap2(int i, int l, int mode)
+{
+    int n = 1 << l;
+
+    if (mode == 1)
+        return i & (n - 1);
+    if (mode == 2) {
+        i &= 2 * n - 1;
+        return (i >= n) ? 2 * n - 1 - i : i;
+    }
+    return (i < 0) ? 0 : (i >= n) ? n - 1 : i;
+}
+
+uvec4
+dxt_color(uint e, uint k, bool three)
+{
+    uint p[6];
+    uvec4 c;
+
+    for (int n = 0; n < 2; n++) {
+        uint v = (e >> (16 * n)) & 0xFFFFu;
+
+        p[3 * n]     = ((v >> 11) << 3) | ((v >> 13) & 7u);
+        p[3 * n + 1] = (((v >> 5) & 63u) << 2) | ((v >> 9) & 3u);
+        p[3 * n + 2] = ((v & 31u) << 3) | ((v >> 2) & 7u);
+    }
+    c.a = 255u;
+    for (int i = 0; i < 3; i++) {
+        uint v;
+
+        if (k < 2u)
+            v = p[3u * k + uint(i)];
+        else if (three)
+            v = (k == 2u) ? (p[i] + p[3 + i]) / 2u : 0u;
+        else
+            v = (k == 2u) ? (2u * p[i] + p[3 + i]) / 3u : (p[i] + 2u * p[3 + i]) / 3u;
+        c[i] = v & 0xFFu;
+    }
+    if (three && k == 3u)
+        c.a = 0u;
+    return c;
+}
+
+uint
+dxt5_alpha(uint64_t q, uint t)
+{
+    uint a0 = uint(q & 0xFFUL), a1 = uint((q >> 8) & 0xFFUL), k = uint((q >> (16u + 3u * t)) & 7UL);
+
+    if (k < 2u)
+        return (k != 0u) ? a1 : a0;
+    if (a0 > a1)
+        return (((8u - k) * a0 + (k - 1u) * a1) / 7u) & 0xFFu;
+    if (k < 6u)
+        return (((6u - k) * a0 + (k - 1u) * a1) / 5u) & 0xFFu;
+    return (k == 6u) ? 0u : 255u;
+}
+
+uvec4
+tex_dxt(Tex tx, uint a, int bw, int i, int j)
+{
+    uint b = a + uint((j >> 2) * bw + (i >> 2)) * uint(tx.dxt), t = uint((i & 3) + 4 * (j & 3));
+    uint cb = b + uint(tx.dxt) - 8u, e = vrd(cb, 4), ix = vrd(cb + 4u, 4);
+    bool three = (tx.fmt == 0x0c) && (e & 0xFFFFu) <= (e >> 16);
+    uvec4 c = dxt_color(e, (ix >> (2u * t)) & 3u, three);
+
+    if (tx.fmt == 0x0e) {
+        uint w = vrd(b + 4u * (t >> 3), 4);
+
+        c.a = ((w >> (4u * (t & 7u))) & 15u) * 17u;
+    } else if (tx.fmt == 0x0f)
+        c.a = dxt5_alpha(uint64_t(vrd(b, 4)) | (uint64_t(vrd(b + 4u, 4)) << 32), t);
+    return c;
+}
+
+uvec4
+tex_decode(Tex tx, uint p)
+{
+    uvec4 c;
+
+    switch (tx.fmt) {
+        case 0x00:
+            c = uvec4(p, p, p, 255u);
+            break;
+        case 0x01:
+        case 0x13:
+            c = uvec4(p, p, p, p);
+            break;
+        case 0x0b:
+            p = vrd(tx.pal + 4u * p, 4);
+            c = uvec4((p >> 16) & 0xFFu, (p >> 8) & 0xFFu, p & 0xFFu, p >> 24);
+            break;
+        case 0x02:
+        case 0x10:
+            c = uvec4((((p >> 10) & 31u) << 3) | ((p >> 12) & 7u), (((p >> 5) & 31u) << 3) | ((p >> 7) & 7u),
+                      ((p & 31u) << 3) | ((p >> 2) & 7u), ((p & 0x8000u) != 0u) ? 255u : 0u);
+            break;
+        case 0x04:
+            c = uvec4(((p >> 8) & 15u) * 17u, ((p >> 4) & 15u) * 17u, (p & 15u) * 17u, ((p >> 12) & 15u) * 17u);
+            break;
+        case 0x05:
+        case 0x11:
+            c = uvec4((((p >> 11) << 3) | ((p >> 13) & 7u)) & 0xFFu, ((((p >> 5) & 63u) << 2) | ((p >> 9) & 3u)),
+                      ((p & 31u) << 3) | ((p >> 2) & 7u), 255u);
+            break;
+        default:
+            c = uvec4((p >> 16) & 0xFFu, (p >> 8) & 0xFFu, p & 0xFFu, (tx.fmt == 0x07) ? 255u : (p >> 24));
+            break;
+    }
+    return c & 0xFFu;
+}
+
+uvec4
+tex_texel(Tex tx, int d, int i, int j)
+{
+    int  lw = (d < tx.lw) ? tx.lw - d : 0, lh = (d < tx.lh) ? tx.lh - d : 0;
+    uint off;
+
+    if (tx.dxt != 0) {
+        i = tex_wrap2(i, lw, tx.wrap_s);
+        j = tex_wrap2(j, lh, tx.wrap_t);
+        return tex_dxt(tx, tx.base + tx.lofs[d], ((1 << lw) + 3) / 4, i, j);
+    }
+    if (tx.rect != 0) {
+        i   = tex_wrap(i, tx.w, tx.wrap_s);
+        j   = tex_wrap(j, tx.h, tx.wrap_t);
+        off = uint(j) * tx.pitch + uint(i * tx.bpp);
+    } else {
+        i   = tex_wrap2(i, lw, tx.wrap_s);
+        j   = tex_wrap2(j, lh, tx.wrap_t);
+        off = tx.lofs[d] + tex_swizzle(uint(i), uint(j), lw, lh) * uint(tx.bpp);
+    }
+    return tex_decode(tx, vrd(tx.base + off, tx.bpp));
+}
+
+uvec4
+tex_level(Tex tx, int d, bool lin, int64_t U, int64_t V)
+{
+    int64_t i0, j0, fu, fv;
+    uvec4   t[4], c;
+
+    if (d != 0) {
+        U = shr_floor(U, (d < tx.lw) ? d : tx.lw);
+        V = shr_floor(V, (d < tx.lh) ? d : tx.lh);
+    }
+    if (!lin)
+        return tex_texel(tx, d, int(fl256(U)), int(fl256(V)));
+    U -= 128L;
+    V -= 128L;
+    i0 = fl256(U);
+    j0 = fl256(V);
+    fu = U - i0 * 256L;
+    fv = V - j0 * 256L;
+    /* nv15_tex_quad: the same texels as four nv15_tex_texel calls */
+    for (int k = 0; k < 4; k++)
+        t[k] = tex_texel(tx, d, int(i0) + (k & 1), int(j0) + (k >> 1));
+    for (int k = 0; k < 4; k++)
+        c[k] = uint((int64_t(t[0][k]) * (256L - fu) * (256L - fv) + int64_t(t[1][k]) * fu * (256L - fv)
+                     + int64_t(t[2][k]) * (256L - fu) * fv + int64_t(t[3][k]) * fu * fv + 32768L)
+                    >> 16) & 0xFFu;
+    return c;
+}
+
+uvec4
+tex_sample(Tex tx, int64_t U, int64_t V, int lod)
+{
+    uvec4 c, c1;
+    int   d, f;
+
+    lod += 256 * tx.bias;
+    if (tx.lod == 0 || lod <= 0)
+        return tex_level(tx, 0, tx.mg == 2, U, V);
+    if (tx.mn <= 2)
+        return tex_level(tx, 0, tx.mn == 2, U, V);
+    lod = (lod < 256 * tx.minlod) ? 256 * tx.minlod : lod;
+    lod = (lod > 256 * tx.maxlev) ? 256 * tx.maxlev : lod;
+    if (tx.mn <= 4)
+        return tex_level(tx, (lod + 127) >> 8, tx.mn == 4, U, V);
+    d = lod >> 8;
+    f = lod & 255;
+    c = tex_level(tx, d, tx.mn == 6, U, V);
+    if (f == 0)
+        return c;
+    c1 = tex_level(tx, d + 1, tx.mn == 6, U, V);
+    for (int k = 0; k < 4; k++)
+        c[k] = ((c[k] * uint(256 - f) + c1[k] * uint(f) + 128u) >> 8) & 0xFFu;
+    return c;
+}
+
+int64_t
+floor_i64(uint64_t x)
+{
+    int64_t t = d_trunc(x);
+
+    return t - int64_t(d_lt(x, d_from_i64(t)));
+}
+
+/* nv15_3d_tex_w then nv15_tex_uv: false where q is 0 */
+bool
+tex_w(Tri t, int k, int64_t w0, int64_t w1, int64_t w2, out int64_t U, out int64_t V)
+{
+    uint64_t a0 = d_from_i64(w0), a1 = d_from_i64(w1), a2 = d_from_i64(w2);
+    uint64_t c[3], u, v;
+    const uint64_t lim = 0x4150000000000000UL; /* 4194304.0 */
+
+    for (int i = 0; i < 3; i++)
+        c[i] = d_add(d_add(d_mul(a0, t.tw[3 * k + i]), d_mul(a1, t.tw[6 + 3 * k + i])), d_mul(a2, t.tw[12 + 3 * k + i]));
+    U = 0L;
+    V = 0L;
+    if (d_is0(c[2]))
+        return false;
+    u = d_div(c[0], c[2]);
+    v = d_div(c[1], c[2]);
+    if (t.tx[k].rect == 0) {
+        u = d_mul(u, d_from_i64(int64_t(t.tx[k].w)));
+        v = d_mul(v, d_from_i64(int64_t(t.tx[k].h)));
+    }
+    u = d_lt(u, lim | D_SIGN) ? (lim | D_SIGN) : d_lt(lim, u) ? lim : u;
+    v = d_lt(v, lim | D_SIGN) ? (lim | D_SIGN) : d_lt(lim, v) ? lim : v;
+    U = floor_i64(d_add(d_mul(u, 0x4070000000000000UL), 0x3FE0000000000000UL));
+    V = floor_i64(d_add(d_mul(v, 0x4070000000000000UL), 0x3FE0000000000000UL));
+    return true;
+}
+
+int
+tex_lod(int64_t dux, int64_t dvx, int64_t duy, int64_t dvy)
+{
+    int64_t a[4] = int64_t[4](dux, dvx, duy, dvy), r = 0L;
+    int     k    = 0;
+
+    for (int i = 0; i < 4; i++) {
+        int64_t m = (a[i] < 0L) ? -a[i] : a[i];
+
+        r = (m > r) ? m : r;
+    }
+    if (r == 0L)
+        return -16 * 256;
+    r = (r > (1L << 40)) ? (1L << 40) : r;
+    while ((r >> (k + 1)) != 0L)
+        k++;
+    return 256 * (k - 8) + int(((r << 8) >> k) - 256L);
+}
+
+/* nv15_3d_tex_px: unit k texel; false if the unit is off or q is 0 */
+bool
+tex_px(Tri t, int k, int64_t w0, int64_t w1, int64_t w2, out uvec4 c)
+{
+    int64_t U0, V0, U1, V1, U2, V2;
+    int     lod = 0;
+
+    c = uvec4(0u);
+    if (t.tx[k].on == 0)
+        return false;
+    if (!tex_w(t, k, w0, w1, w2, U0, V0))
+        return false;
+    if (t.tx[k].lod != 0) {
+        if (!tex_w(t, k, w0 + t.dx[0], w1 + t.dx[1], w2 + t.dx[2], U1, V1)) {
+            U1 = U0;
+            V1 = V0;
+        }
+        if (!tex_w(t, k, w0 + t.dy[0], w1 + t.dy[1], w2 + t.dy[2], U2, V2)) {
+            U2 = U0;
+            V2 = V0;
+        }
+        lod = tex_lod(U1 - U0, V1 - V0, U2 - U0, V2 - V0);
+    }
+    c = tex_sample(t.tx[k], U0, V0, lod);
+    return true;
+}
+
+/* ---- register combiners: nv15_rc_* ---- */
+
+int r[64]; /* register file, reg 16 * 4 + channel */
+
+int
+rc_mul(int a, int b)
+{
+    int p = a * b;
+
+    return (p >= 0) ? (p + 127) / 255 : -((-p + 127) / 255);
+}
+
+int
+rc_clamp(int v, int lo)
+{
+    return (v < lo) ? lo : (v > 255) ? 255 : v;
+}
+
+int
+rc_map(int v, uint map)
+{
+    int u = rc_clamp(v, 0);
+
+    switch (map & 7u) {
+        case 0u: return u;
+        case 1u: return 255 - u;
+        case 2u: return 2 * u - 255;
+        case 3u: return 255 - 2 * u;
+        case 4u: return u - 128;
+        case 5u: return 128 - u;
+        case 6u: return v;
+        default: return -v;
+    }
+}
+
+ivec3
+rc_var(uint sel, bool rgb, bool sum_clamp)
+{
+    uint  in_ = sel & 15u, alpha = (sel >> 4) & 1u, map = sel >> 5;
+    int   src[4];
+    ivec3 o;
+
+    for (int i = 0; i < 4; i++) {
+        if (in_ == 14u) {
+            src[i] = r[48 + i] + r[20 + i];
+            if (sum_clamp)
+                src[i] = rc_clamp(src[i], 0);
+        } else
+            src[i] = r[int(in_) * 4 + i];
+    }
+    for (int i = 0; i < 3; i++) {
+        int c = rgb ? ((alpha != 0u) ? src[3] : src[i]) : ((alpha != 0u) ? src[3] : src[2]);
+
+        o[i] = rc_map(c, map);
+    }
+    return o;
+}
+
+int
+rc_out(int v, uint o)
+{
+    if ((o & 0x8000u) != 0u)
+        v -= 128;
+    switch ((o >> 16) & 3u) {
+        case 1u: v *= 2; break;
+        case 2u: v *= 4; break;
+        case 3u: v = (v < 0) ? -(-v / 2) : v / 2; break;
+        default: break;
+    }
+    return (v < -255) ? -255 : (v > 255) ? 255 : v;
+}
+
+/* General stage: inputs from the register file as given, results returned for the caller to write */
+void
+rc_general(uint in_, uint o, bool rgb, out ivec3 ab, out ivec3 cd, out ivec3 sum)
+{
+    ivec3 v[4];
+    int   n = rgb ? 3 : 1;
+
+    for (int k = 0; k < 4; k++)
+        v[k] = rc_var((in_ >> (24 - 8 * k)) & 0xFFu, rgb, false);
+    ab = ivec3(0);
+    cd = ivec3(0);
+    sum = ivec3(0);
+    for (int i = 0; i < n; i++) {
+        ab[i] = rc_mul(v[0][i], v[1][i]);
+        cd[i] = rc_mul(v[2][i], v[3][i]);
+    }
+    if (rgb && (o & 0x2000u) != 0u)
+        ab = ivec3(ab[0] + ab[1] + ab[2]);
+    if (rgb && (o & 0x1000u) != 0u)
+        cd = ivec3(cd[0] + cd[1] + cd[2]);
+    for (int i = 0; i < n; i++) {
+        if ((o & 0x4000u) != 0u)
+            sum[i] = (r[51] >= 128) ? cd[i] : ab[i];
+        else
+            sum[i] = ab[i] + cd[i];
+        ab[i]  = rc_out(ab[i], o);
+        cd[i]  = rc_out(cd[i], o);
+        sum[i] = rc_out(sum[i], o);
+    }
+}
+
+uvec4
+combine(State s, uvec4 col, uvec4 col2, uvec4 tex0, uvec4 tex1, uint fog)
+{
+    ivec3 a, b, c, d, e, f, gg;
+    uvec4 res;
+
+    for (int i = 0; i < 64; i++)
+        r[i] = 0;
+    for (int k = 0; k < 2; k++) {
+        uint kc = s.kc[k];
+
+        r[4 + 4 * k]     = int((kc >> 16) & 0xFFu);
+        r[4 + 4 * k + 1] = int((kc >> 8) & 0xFFu);
+        r[4 + 4 * k + 2] = int(kc & 0xFFu);
+        r[4 + 4 * k + 3] = int(kc >> 24);
+    }
+    r[12] = int(s.fogc & 0xFFu);
+    r[13] = int((s.fogc >> 8) & 0xFFu);
+    r[14] = int((s.fogc >> 16) & 0xFFu);
+    r[15] = int(fog);
+    for (int i = 0; i < 4; i++) {
+        r[16 + i] = int(col[i]);
+        r[20 + i] = int(col2[i]);
+        r[32 + i] = int(tex0[i]);
+        r[36 + i] = int(tex1[i]);
+    }
+    for (int k = 0; k < 2; k++) {
+        ivec3 cab, ccd, csum, aab, acd, asum;
+        uint  oc = s.oc[k], oa = s.oa[k];
+        uint  abo, cdo, sumo;
+
+        /* both portions read the registers as the stage found them */
+        rc_general(s.ic[k], oc, true, cab, ccd, csum);
+        rc_general(s.ia[k], oa, false, aab, acd, asum);
+        abo  = (oc >> 4) & 15u;
+        cdo  = oc & 15u;
+        sumo = (oc >> 8) & 15u;
+        for (int i = 0; i < 3; i++) {
+            if (abo != 0u)
+                r[int(abo) * 4 + i] = cab[i];
+            if (cdo != 0u)
+                r[int(cdo) * 4 + i] = ccd[i];
+            if (sumo != 0u)
+                r[int(sumo) * 4 + i] = csum[i];
+        }
+        abo  = (oa >> 4) & 15u;
+        cdo  = oa & 15u;
+        sumo = (oa >> 8) & 15u;
+        if (abo != 0u)
+            r[int(abo) * 4 + 3] = aab[0];
+        if (cdo != 0u)
+            r[int(cdo) * 4 + 3] = acd[0];
+        if (sumo != 0u)
+            r[int(sumo) * 4 + 3] = asum[0];
+    }
+    {
+        bool sc = (s.f1 & 0x80u) != 0u;
+
+        e = rc_var(s.f1 >> 24, true, sc);
+        f = rc_var((s.f1 >> 16) & 0xFFu, true, sc);
+        for (int i = 0; i < 3; i++)
+            r[60 + i] = rc_mul(e[i], f[i]);
+        a  = rc_var(s.f0 >> 24, true, sc);
+        b  = rc_var((s.f0 >> 16) & 0xFFu, true, sc);
+        c  = rc_var((s.f0 >> 8) & 0xFFu, true, sc);
+        d  = rc_var(s.f0 & 0xFFu, true, sc);
+        gg = rc_var((s.f1 >> 8) & 0xFFu, false, sc);
+    }
+    for (int i = 0; i < 3; i++)
+        res[i] = uint(rc_clamp(rc_mul(a[i], b[i]) + rc_mul(255 - a[i], c[i]) + d[i], 0));
+    res[3] = uint(rc_clamp(gg[0], 0));
+    return res;
+}
+
+/* ---- fragment ops: nv15_3d_fragment ---- */
+
+bool
+cmp3d(uint func, uint a, uint b)
+{
+    switch (func & 7u) {
+        case 0u: return false;
+        case 1u: return a < b;
+        case 2u: return a == b;
+        case 3u: return a <= b;
+        case 4u: return a > b;
+        case 5u: return a != b;
+        case 6u: return a >= b;
+        default: return true;
+    }
+}
+
+uint
+blend_factor(uint fn, int i, uvec4 s, uvec4 d, uint kc)
+{
+    uvec4 k = uvec4((kc >> 16) & 0xFFu, (kc >> 8) & 0xFFu, kc & 0xFFu, kc >> 24);
+
+    switch (fn) {
+        case 0x0000u: return 0u;
+        case 0x0001u: return 255u;
+        case 0x0300u: return s[i];
+        case 0x0301u: return 255u - s[i];
+        case 0x0302u: return s[3];
+        case 0x0303u: return 255u - s[3];
+        case 0x0304u: return d[3];
+        case 0x0305u: return 255u - d[3];
+        case 0x0306u: return d[i];
+        case 0x0307u: return 255u - d[i];
+        case 0x0308u: return (i == 3) ? 255u : min(s[3], 255u - d[3]);
+        case 0x8001u: return k[i];
+        case 0x8002u: return 255u - k[i];
+        case 0x8003u: return k[3];
+        case 0x8004u: return 255u - k[3];
+        default: return 255u;
+    }
+}
+
+uvec4
+blend(State st, uvec4 s, uvec4 d)
+{
+    uvec4 o;
+
+    for (int i = 0; i < 4; i++) {
+        int a = rc_mul(int(s[i]), int(blend_factor(st.bsf, i, s, d, st.bkc)));
+        int b = rc_mul(int(d[i]), int(blend_factor(st.bdf, i, s, d, st.bkc)));
+        int v;
+
+        switch (st.beq) {
+            case 0x8007u: v = int(min(s[i], d[i])); break;
+            case 0x8008u: v = int(max(s[i], d[i])); break;
+            case 0x800au: v = a - b; break;
+            case 0x800bu: v = b - a; break;
+            default: v = a + b; break;
+        }
+        o[i] = uint(rc_clamp(v, 0));
+    }
+    return o;
+}
+
+uvec4
+unpack_c(uint fmt, uint p)
+{
+    switch (fmt & 15u) {
+        case 3u:
+            return uvec4((((p >> 11) << 3) | ((p >> 13) & 7u)) & 0xFFu, ((((p >> 5) & 63u) << 2) | ((p >> 9) & 3u)),
+                         ((p & 31u) << 3) | ((p >> 2) & 7u), 255u);
+        case 9u:
+            return uvec4(p & 0xFFu, p & 0xFFu, p & 0xFFu, 255u);
+        default:
+            return uvec4((p >> 16) & 0xFFu, (p >> 8) & 0xFFu, p & 0xFFu, ((fmt & 15u) == 8u) ? (p >> 24) : 255u);
+    }
+}
+
+uint
+pack_c(uint fmt, uvec4 c)
+{
+    switch (fmt & 15u) {
+        case 3u: return ((c[0] >> 3) << 11) | ((c[1] >> 2) << 5) | (c[2] >> 3);
+        case 9u: return c[2];
+        case 8u: return (c[3] << 24) | (c[0] << 16) | (c[1] << 8) | c[2];
+        default: return (c[0] << 16) | (c[1] << 8) | c[2];
+    }
+}
+
+uint
+rt_addr(Tri t, bool z, int x, int y)
+{
+    uint base = z ? t.zbase : t.cbase, bpp = z ? t.zbpp : t.cbpp;
+
+    if (t.swz != 0u)
+        return base + tex_swizzle(uint(x), uint(y), int(t.lw), int(t.lh)) * bpp;
+    return base + uint(y) * (z ? t.zpitch : t.cpitch) + uint(x) * bpp;
+}
+
+uvec4
+rgba8(uint v)
+{
+    return uvec4(v & 0xFFu, (v >> 8) & 0xFFu, (v >> 16) & 0xFFu, v >> 24);
+}
+
+int64_t
+edge(int ax, int ay, int bx, int by, int64_t px, int64_t py)
+{
+    return int64_t(bx - ax) * (py - int64_t(ay)) - int64_t(by - ay) * (px - int64_t(ax));
+}
+
+/* nv15_3d_pixel and nv15_3d_fragment for triangle i at x, y; true if a pixel was written */
+bool
+draw(uint i, int x, int y)
+{
+    Tri     t = tris.t[i];
+    int64_t px = int64_t(x) * 16L + 8L, py = int64_t(y) * 16L + 8L, w0, w1, w2, z;
+    uvec4   col, col2, tex0, tex1, c, d;
+    uint    fog = 255u, ca, p;
+    State   s;
+
+    if (x < t.x0 || x > t.x1 || y < t.y0 || y > t.y1)
+        return false;
+    w0 = edge(t.p[2], t.p[3], t.p[4], t.p[5], px, py);
+    w1 = edge(t.p[4], t.p[5], t.p[0], t.p[1], px, py);
+    w2 = edge(t.p[0], t.p[1], t.p[2], t.p[3], px, py);
+    if (w0 < 0L || (w0 == 0L && (t.flags & 4u) == 0u) || w1 < 0L || (w1 == 0L && (t.flags & 8u) == 0u) || w2 < 0L
+        || (w2 == 0L && (t.flags & 16u) == 0u))
+        return false;
+    s = states.s[t.st];
+    if ((t.flags & 1u) != 0u) {
+        col  = rgba8(t.pcol);
+        col2 = rgba8(t.pcol2);
+    } else {
+        uvec4 c0 = rgba8(t.col[0]), c1 = rgba8(t.col[1]), c2 = rgba8(t.col[2]);
+        uvec4 s0 = rgba8(t.col2[0]), s1 = rgba8(t.col2[1]), s2 = rgba8(t.col2[2]);
+
+        for (int k = 0; k < 4; k++) {
+            col[k]  = uint((w0 * int64_t(c0[k]) + w1 * int64_t(c1[k]) + w2 * int64_t(c2[k]) + t.area / 2L) / t.area)
+                    & 0xFFu;
+            col2[k] = uint((w0 * int64_t(s0[k]) + w1 * int64_t(s1[k]) + w2 * int64_t(s2[k]) + t.area / 2L) / t.area)
+                    & 0xFFu;
+        }
+    }
+    tex_px(t, 0, w0, w1, w2, tex0);
+    tex_px(t, 1, w0, w1, w2, tex1);
+    if ((t.flags & 2u) != 0u) {
+        uint64_t iw = d_add(d_add(d_div(d_from_i64(w0), d_from_f32(t.w[0])), d_div(d_from_i64(w1), d_from_f32(t.w[1]))),
+                            d_div(d_from_i64(w2), d_from_f32(t.w[2])));
+        uint64_t wd, lo = d_from_f32(t.wz[0]), hi = d_from_f32(t.wz[1]);
+
+        iw = d_div(iw, d_from_i64(t.area));
+        wd = d_lt(0UL, iw) ? d_div(0x3FF0000000000000UL, iw) : hi;
+        wd = d_lt(wd, lo) ? lo : d_lt(hi, wd) ? hi : wd;
+        z  = d_trunc(d_add(wd, 0x3FE0000000000000UL));
+    } else
+        z = (w0 * int64_t(t.zv[0]) + w1 * int64_t(t.zv[1]) + w2 * int64_t(t.zv[2]) + t.area / 2L) / t.area;
+    if (s.fogon != 0u) {
+        float f = f_add(f_add(f_mul(f_from_i64(w0), t.fog[0]), f_mul(f_from_i64(w1), t.fog[1])),
+                        f_mul(f_from_i64(w2), t.fog[2]));
+
+        f   = f_add(f_div(f_mul(f, 255.0), f_from_i64(t.area)), 0.5);
+        fog = uint(int(d_trunc(d_from_f32(f)))) & 0xFFu;
+    }
+    /* nv15_3d_fragment */
+    if (t.swz != 0u && (x >= (1 << t.lw) || y >= (1 << t.lh)))
+        return false;
+    ca = rt_addr(t, false, x, y);
+    c  = combine(s, col, col2, tex0, tex1, fog);
+    if (s.atest != 0u && !cmp3d(s.afunc, c[3], s.aref & 0xFFu))
+        return false;
+    if (s.ztest != 0u && (t.flags & 32u) == 0u) {
+        uint za = rt_addr(t, true, x, y), zw = vrd(za, int(t.zbpp)), zs = (t.zbpp == 2u) ? zw : (zw >> 8);
+
+        if (!cmp3d(s.zfunc, uint(z), zs))
+            return false;
+        if (s.zwrite != 0u)
+            vwr(za, int(t.zbpp), (t.zbpp == 2u) ? uint(z) : ((uint(z) << 8) | (zw & 0xFFu)));
+    }
+    d = unpack_c(t.fmt, vrd(ca, int(t.cbpp)));
+    if (s.blend != 0u)
+        c = blend(s, c, d);
+    for (int k = 0; k < 4; k++)
+        if (((s.mask >> ((k == 3) ? 24 : (16 - 8 * k))) & 1u) == 0u)
+            c[k] = d[k];
+    p = pack_c(t.fmt, c);
+    vwr(ca, int(t.cbpp), p);
+    return true;
+}
+
+shared uint hit[64];
+
+/* One workgroup per 8 by 8 pixel tile, one lane per pixel. The lanes test 64 triangles' bounds against the tile
+   at a time, then each lane draws the hits over its pixel in batch order, so a pixel sees its triangles in the
+   order the workers draw them. */
+void
+main()
+{
+    uint lid = gl_LocalInvocationIndex;
+    int  tx0 = pc.bx0 + int(gl_WorkGroupID.x) * 8, ty0 = pc.by0 + int(gl_WorkGroupID.y) * 8;
+    int  x = tx0 + int(gl_LocalInvocationID.x), y = ty0 + int(gl_LocalInvocationID.y);
+
+    for (uint base = 0u; base < pc.n; base += 64u) {
+        uint j = base + lid;
+        bool h = false;
+
+        if (j < pc.n) {
+            Tri t = tris.t[j];
+
+            h = t.x0 <= tx0 + 7 && t.x1 >= tx0 && t.y0 <= ty0 + 7 && t.y1 >= ty0;
+        }
+        hit[lid] = h ? 1u : 0u;
+        barrier();
+        for (uint k = 0u; k < 64u; k++)
+            if (hit[k] != 0u && draw(base + k, x, y))
+                atomicAdd(counts.px[tris.t[base + k].rec], 1u);
+        barrier();
+    }
+}

@@ -411,6 +411,9 @@ extern const device_t ati_rage128_pro_device;
 extern const device_t ati_xpert128_pci_device;
 extern const device_t ati_rage128_maxx_device;
 
+/* NVIDIA NV15 */
+extern const device_t nv15_agp_device;
+
 /* ATi 18800 */
 extern const device_t ati18800_wonder_device;
 extern const device_t ati18800_vga88_device;
