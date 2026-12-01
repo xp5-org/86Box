@@ -44,7 +44,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef _WIN32
+#    include <windows.h>
+#endif
 #include <wchar.h>
+#include <stdatomic.h>
 #define HAVE_STDARG_H
 #include <86box/86box.h>
 #include "cpu.h"
@@ -168,6 +172,7 @@ enum {
     PCX_ACK_RESET_CLEARS  = 2
 };
 
+#ifdef USE_POWERVR_PCX_DEV
 enum {
     PCX_LOG_OFF     = 0,
     PCX_LOG_SUMMARY = 1, /* start-up, problems, and speed every 100 frames */
@@ -187,6 +192,14 @@ typedef struct pcx_dump_hdr_t {
     uint32_t pci_command;
     uint32_t reserved[6];
 } pcx_dump_hdr_t;
+#endif
+
+/* Worst case for the runs of one row: every other pixel written. */
+#define PCX_ROW_SPANS ((PCXR_MAX_W + 1) / 2)
+#define PCX_MAX_SPANS (PCXR_MAX_H * PCX_ROW_SPANS)
+
+/* What the render helpers do when started: draw tiles, or pack rows. */
+enum { PCX_PHASE_TILES, PCX_PHASE_PACK };
 
 typedef struct pcx_t {
     int      chip;
@@ -231,6 +244,10 @@ typedef struct pcx_t {
     pcxr_job_t    *rjob;
     volatile int   render_quit;
     int            render_pending;
+    atomic_int     render_ready;   /* set by the render thread when the frame is drawn */
+#ifdef USE_POWERVR_PCX_DEV
+    double         render_late_us; /* emulated time the end of render was held back */
+#endif
     int            render_discard;
     uint32_t      *isp_buf;
     uint32_t      *rgb;
@@ -238,14 +255,18 @@ typedef struct pcx_t {
     pcxr_frame_t   job;
     pcxr_result_t  job_res;
     uint32_t       job_sofaddr, job_stride, job_packmode;
+#ifdef USE_POWERVR_PCX_DEV
     double         job_start_ms, job_ms; /* host time spent on the frame (render thread) */
+#endif
     /* Output prepared by the render thread: the frame packed to PACKMODE,
        and the runs of written pixels to bus-master to SOFADDR. */
-    uint8_t       *out_buf;
+    uint8_t       *out_buf; /* row y's bytes start at y * PCXR_MAX_W * 4 */
     struct pcx_span_t {
         uint32_t addr, off, len;
-    }             *spans;
-    uint32_t       n_spans;
+    }             *spans;   /* row y's runs start at y * PCX_ROW_SPANS */
+    uint16_t      *row_spans; /* number of runs in each row */
+    int            pack_x0, pack_x1, pack_y0, pack_y1; /* area to pack; empty if y1 < y0 */
+    int            phase;     /* what the helpers do next: draw tiles or pack rows */
 
     /* Configuration. */
     uint32_t revision_value;
@@ -255,6 +276,7 @@ typedef struct pcx_t {
     uint16_t subsys_id;
     int      render_delay_us;
     int      ack_mode;
+#ifdef USE_POWERVR_PCX_DEV
     int      log_level;
     int      debug_tile;
     int      dump_limit;
@@ -262,13 +284,15 @@ typedef struct pcx_t {
     int      dump_object_kb;
 
     /* Statistics. */
-    double   stat_render_ms, stat_render_max_ms, stat_wait_ms, stat_output_ms;
+    double   stat_render_ms, stat_render_max_ms, stat_wait_ms, stat_output_ms, stat_late_ms;
     uint32_t stat_frames;
     uint32_t frames;
     uint32_t dumps;
     uint32_t tex_writes_during_render;
+#endif
 } pcx_t;
 
+#ifdef USE_POWERVR_PCX_DEV
 static const char *
 pcx_reg_name(uint32_t idx)
 {
@@ -309,10 +333,22 @@ pcx_log(pcx_t *pcx, int level, const char *fmt, ...)
 static double
 pcx_now_ms(void)
 {
+#ifdef _WIN32
+    /* MSVCRT toolchains do not provide C11 timespec_get. Use the native
+       monotonic performance counter for the host rendering statistics. */
+    LARGE_INTEGER counter, frequency;
+    QueryPerformanceCounter(&counter);
+    QueryPerformanceFrequency(&frequency);
+    return counter.QuadPart * 1000.0 / frequency.QuadPart;
+#else
     struct timespec ts;
     timespec_get(&ts, TIME_UTC);
     return ts.tv_sec * 1000.0 + ts.tv_nsec / 1.0e6;
+#endif
 }
+#else
+#    define pcx_log(pcx, level, fmt, ...)
+#endif
 
 /* ---------------------------------------------------------------------- */
 /* Interrupts                                                              */
@@ -366,6 +402,7 @@ pcx_bus_master_enabled(const pcx_t *pcx)
     return !!(pcx->pci_regs[PCI_REG_COMMAND_L] & PCI_COMMAND_L_BM);
 }
 
+#ifdef USE_POWERVR_PCX_DEV
 /* Debug aid: draws a 32x32 square at the top-left of the target surface,
    cycling colour each frame, to prove SOFADDR / LSTRIDE / PACKMODE land
    in the 2D card's frame buffer. */
@@ -465,6 +502,9 @@ pcx_dump_frame(pcx_t *pcx)
     pcx_log(pcx, PCX_LOG_SUMMARY, "PowerVR: dumped frame %u to %s (%u TLB pages of %u bytes)\n",
             pcx->frames, fn, hdr.tlb_entries, page_bytes);
 }
+#endif
+
+static void pcx_pack_rows(pcx_t *pcx, int first, int step);
 
 static void
 pcx_render_helper(void *priv)
@@ -477,28 +517,27 @@ pcx_render_helper(void *priv)
         thread_reset_event(h->go);
         if (pcx->render_quit)
             break;
-        pcxr_render_tiles(pcx->rjob, pcx->rgb, h->index, pcx->n_helpers + 1);
+        if (pcx->phase == PCX_PHASE_TILES)
+            pcxr_render_tiles(pcx->rjob, pcx->rgb, h->index, pcx->n_helpers + 1);
+        else
+            pcx_pack_rows(pcx, h->index, pcx->n_helpers + 1);
         thread_set_event(h->done);
     }
 }
 
-/* Worst case for the run list: every other pixel written on every row. */
-#define PCX_MAX_SPANS (PCXR_MAX_H * ((PCXR_MAX_W + 1) / 2))
 
-/* Render thread, after the tiles: pack the pixels the chip wrote into the
-   PACKMODE format and list the runs that go out to the frame buffer, so
-   the emulation thread only has to issue the bus-master writes. */
+/* The area of the frame to pack, after the tiles are drawn: the rows and
+   columns the tiles cover, inside XCLIP. */
 static void
-pcx_render_pack(pcx_t *pcx)
+pcx_pack_area(pcx_t *pcx)
 {
     const pcxr_result_t *r  = &pcx->job_res;
     uint32_t             xc = pcx->job.xclip;
-    uint32_t             off = 0;
     int                  x0, x1;
 
-    pcx->n_spans = 0;
-
-    if (r->max_x < 0 || r->max_y < 0)
+    pcx->pack_y0 = 0;
+    pcx->pack_y1 = -1;
+    if (r->error || r->max_x < 0 || r->max_y < 0)
         return;
 
     x0 = r->min_x;
@@ -511,33 +550,68 @@ pcx_render_pack(pcx_t *pcx)
         x1 = PCXR_MAX_W - 1;
     if (x0 > x1)
         return;
+    pcx->pack_x0 = x0;
+    pcx->pack_x1 = x1;
+    pcx->pack_y0 = r->min_y;
+    pcx->pack_y1 = (r->max_y < PCXR_MAX_H) ? r->max_y : PCXR_MAX_H - 1;
+}
 
-    /* Only pixels the chip wrote go out; the masking plane leaves the frame
-       buffer as it was. Each run of written pixels is one bus-master write. */
-    for (int y = r->min_y; y <= r->max_y && y < PCXR_MAX_H; y++) {
-        const uint32_t *src = &pcx->rgb[y * PCXR_MAX_W];
-        int             x   = x0;
+/* Render threads, after the tiles: pack the pixels the chip wrote into the
+   PACKMODE format and list the runs that go out to the frame buffer, so
+   the emulation thread only has to issue the bus-master writes. Rows
+   pack_y0 + first, + step, ... ; each row has its own place in out_buf
+   and spans, so the threads share the rows between them. */
+static void
+pcx_pack_rows(pcx_t *pcx, int first, int step)
+{
+    int bpp = ((pcx->job_packmode & 3) == 0) ? 4 : ((pcx->job_packmode & 3) == 1) ? 3 : 2;
+
+    for (int y = pcx->pack_y0 + first; y <= pcx->pack_y1; y += step) {
+        const uint32_t    *src  = &pcx->rgb[y * PCXR_MAX_W];
+        uint8_t           *out  = &pcx->out_buf[(uint32_t) y * PCXR_MAX_W * 4];
+        struct pcx_span_t *sp   = &pcx->spans[(uint32_t) y * PCX_ROW_SPANS];
+        uint32_t           off  = 0;
+        int                n    = 0;
+        int                x    = pcx->pack_x0;
+        const int          x1   = pcx->pack_x1;
+
+        /* Only pixels the chip wrote go out; the masking plane leaves the
+           frame buffer as it was. Each run of written pixels is one
+           bus-master write. */
         while (x <= x1) {
-            uint32_t start_off;
-            int      start, bpp = 2;
+            int start;
             while (x <= x1 && !(src[x] & PCXR_WRITTEN))
                 x++;
             if (x > x1)
                 break;
-            start     = x;
-            start_off = off;
-            while (x <= x1 && (src[x] & PCXR_WRITTEN)) {
-                uint32_t px;
-                bpp = pcxr_pack(pcx->job_packmode, src[x], x, y, &px);
-                memcpy(&pcx->out_buf[off], &px, bpp);
-                off += bpp;
+            start = x;
+            while (x <= x1 && (src[x] & PCXR_WRITTEN))
                 x++;
-            }
-            pcx->spans[pcx->n_spans].addr = pcx->job_sofaddr + y * pcx->job_stride + start * bpp;
-            pcx->spans[pcx->n_spans].off  = start_off;
-            pcx->spans[pcx->n_spans].len  = off - start_off;
-            pcx->n_spans++;
+            sp[n].addr = pcx->job_sofaddr + y * pcx->job_stride + start * bpp;
+            sp[n].off  = (uint32_t) y * PCXR_MAX_W * 4 + off;
+            sp[n].len  = pcxr_pack_run(pcx->job_packmode, src, start, x - start, y, out + off);
+            off += sp[n].len;
+            n++;
         }
+        pcx->row_spans[y] = (uint16_t) n;
+    }
+}
+
+/* Start the helpers on the current phase, do share 0 here, and wait for
+   them. */
+static void
+pcx_run_phase(pcx_t *pcx, int phase)
+{
+    pcx->phase = phase;
+    for (int i = 0; i < pcx->n_helpers; i++)
+        thread_set_event(pcx->helper[i].go);
+    if (phase == PCX_PHASE_TILES)
+        pcxr_render_tiles(pcx->rjob, pcx->rgb, 0, pcx->n_helpers + 1);
+    else
+        pcx_pack_rows(pcx, 0, pcx->n_helpers + 1);
+    for (int i = 0; i < pcx->n_helpers; i++) {
+        thread_wait_event(pcx->helper[i].done, -1);
+        thread_reset_event(pcx->helper[i].done);
     }
 }
 
@@ -554,19 +628,19 @@ pcx_render_thread(void *priv)
                 thread_set_event(pcx->helper[i].go);
             break;
         }
+#ifdef USE_POWERVR_PCX_DEV
         pcx->job_start_ms = pcx_now_ms();
+#endif
         memset(pcx->rgb, 0, PCXR_MAX_W * PCXR_MAX_H * sizeof(uint32_t));
-        if (pcxr_prepare(pcx->rjob, &pcx->job, &pcx->job_res) > 0) {
-            for (int i = 0; i < pcx->n_helpers; i++)
-                thread_set_event(pcx->helper[i].go);
-            pcxr_render_tiles(pcx->rjob, pcx->rgb, 0, pcx->n_helpers + 1);
-            for (int i = 0; i < pcx->n_helpers; i++) {
-                thread_wait_event(pcx->helper[i].done, -1);
-                thread_reset_event(pcx->helper[i].done);
-            }
-        }
-        pcx_render_pack(pcx);
+        if (pcxr_prepare(pcx->rjob, &pcx->job, &pcx->job_res) > 0)
+            pcx_run_phase(pcx, PCX_PHASE_TILES);
+        pcx_pack_area(pcx);
+        if (pcx->pack_y1 >= pcx->pack_y0)
+            pcx_run_phase(pcx, PCX_PHASE_PACK);
+#ifdef USE_POWERVR_PCX_DEV
         pcx->job_ms = pcx_now_ms() - pcx->job_start_ms;
+#endif
+        atomic_store(&pcx->render_ready, 1);
         thread_set_event(pcx->render_finished);
     }
 }
@@ -617,6 +691,7 @@ pcx_render_frame(pcx_t *pcx)
     pcx->job.camera        = pcx->regs[PCX_CAMERA];
     pcx->job.xclip         = pcx->regs[PCX_XCLIP];
     pcx->job.bilinear      = pcx->regs[PCX_BILINEAR];
+    pcx->job.fastfog       = pcx->regs[PCX_FASTFOG];
     pcx->job.fog_table     = pcx->job_fog;
     pcx->job_sofaddr       = pcx->regs[PCX_SOFADDR];
     pcx->job_stride        = pcx->regs[PCX_LSTRIDE];
@@ -624,6 +699,10 @@ pcx_render_frame(pcx_t *pcx)
 
     pcx->render_pending = 1;
     pcx->render_discard = 0;
+#ifdef USE_POWERVR_PCX_DEV
+    pcx->render_late_us = 0.0;
+#endif
+    atomic_store(&pcx->render_ready, 0);
     thread_set_event(pcx->render_go);
 }
 
@@ -645,20 +724,45 @@ pcx_render_output(pcx_t *pcx)
         pcx_log(pcx, PCX_LOG_SUMMARY, "PowerVR: frame %u: malformed tile list (error %d)\n",
                 pcx->frames, pcx->job_res.error);
 
-    for (uint32_t i = 0; i < pcx->n_spans; i++) {
-        const struct pcx_span_t *s = &pcx->spans[i];
-        dma_bm_write(s->addr, &pcx->out_buf[s->off], s->len, 4);
+    for (int y = pcx->pack_y0; y <= pcx->pack_y1; y++) {
+        const struct pcx_span_t *s = &pcx->spans[(uint32_t) y * PCX_ROW_SPANS];
+        for (int i = 0; i < pcx->row_spans[y]; i++, s++)
+            dma_bm_write(s->addr, &pcx->out_buf[s->off], s->len, 4);
     }
 
     cycles = orig_cycles;
 }
+
+/* How often the end of render looks again for a frame the host has not
+   finished, in emulated microseconds. */
+#define PCX_RENDER_POLL_US 250.0
 
 static void
 pcx_render_done(void *priv)
 {
     pcx_t *pcx = (pcx_t *) priv;
 
+    /* If the host has not finished drawing the frame yet, the card is
+       simply still busy: hold the end of render back in emulated time
+       rather than stalling the emulated PC until the host catches up.
+       Stalling froze the guest's clocks, and the catch-up afterwards
+       could drop timer interrupts, so games that count them ran in slow
+       motion while reporting a normal frame rate. */
+    if (pcx->render_pending && !atomic_load(&pcx->render_ready)) {
+#ifdef USE_POWERVR_PCX_DEV
+        pcx->render_late_us += PCX_RENDER_POLL_US;
+#endif
+        timer_on_auto(&pcx->render_timer, PCX_RENDER_POLL_US);
+        return;
+    }
+
     if (pcx->render_pending) {
+#ifndef USE_POWERVR_PCX_DEV
+        pcx_render_wait(pcx);
+        if (!pcx->render_discard)
+            pcx_render_output(pcx);
+    }
+#else
         double t0 = pcx_now_ms(), t1;
         pcx_render_wait(pcx);
         t1 = pcx_now_ms();
@@ -669,6 +773,7 @@ pcx_render_done(void *priv)
            the frame buffer writes held up the emulation thread. */
         pcx->stat_wait_ms += t1 - t0;
         pcx->stat_output_ms += pcx_now_ms() - t1;
+        pcx->stat_late_ms += pcx->render_late_us / 1000.0;
         pcx->stat_render_ms += pcx->job_ms;
         if (pcx->job_ms > pcx->stat_render_max_ms)
             pcx->stat_render_max_ms = pcx->job_ms;
@@ -676,12 +781,12 @@ pcx_render_done(void *priv)
             pcx_log(pcx, PCX_LOG_SUMMARY,
                     "PowerVR: frames %u-%u: render %.1f ms average (%.1f max) on %d thread(s), "
                     "emulation waited %.1f ms and wrote output %.2f ms per frame; "
-                    "emulated render time %.1f ms\n",
+                    "emulated render time %.1f ms + %.1f ms held back for the host\n",
                     pcx->frames - 99, pcx->frames, pcx->stat_render_ms / 100.0, pcx->stat_render_max_ms,
                     pcx->n_helpers + 1, pcx->stat_wait_ms / 100.0, pcx->stat_output_ms / 100.0,
-                    pcx->render_delay_us / 1000.0);
+                    pcx->render_delay_us / 1000.0, pcx->stat_late_ms / 100.0);
             pcx->stat_frames = 0;
-            pcx->stat_render_ms = pcx->stat_render_max_ms = pcx->stat_wait_ms = pcx->stat_output_ms = 0.0;
+            pcx->stat_render_ms = pcx->stat_render_max_ms = pcx->stat_wait_ms = pcx->stat_output_ms = pcx->stat_late_ms = 0.0;
         }
     }
     if (pcx->debug_tile && pcx_bus_master_enabled(pcx)) {
@@ -689,6 +794,7 @@ pcx_render_done(void *priv)
         pcx_draw_debug_tile(pcx);
         cycles = orig_cycles;
     }
+#endif
 
     pcx->render_busy = 0;
     pcx->int_status |= PCX_INT_FRAME_DONE;
@@ -701,7 +807,9 @@ pcx_render_done(void *priv)
 static void
 pcx_start_render(pcx_t *pcx)
 {
+#ifdef USE_POWERVR_PCX_DEV
     pcx->frames++;
+#endif
 
     if (pcx->render_busy)
         pcx_log(pcx, PCX_LOG_EVENTS, "PowerVR: STARTRENDER while frame %u still busy\n", pcx->frames - 1);
@@ -718,8 +826,10 @@ pcx_start_render(pcx_t *pcx)
             pcx->tlb_hiwater, pcx->regs[PCX_FOGAMOUNT], pcx->regs[PCX_FOGCOL], pcx->regs[PCX_CAMERA],
             pcx->regs[PCX_BILINEAR]);
 
+#ifdef USE_POWERVR_PCX_DEV
     if ((pcx->frames >= (uint32_t) pcx->dump_from) && (pcx->dumps < (uint32_t) pcx->dump_limit))
         pcx_dump_frame(pcx);
+#endif
 
     pcx_render_frame(pcx);
 
@@ -781,8 +891,10 @@ pcx_reg_read(pcx_t *pcx, uint32_t idx)
             break;
     }
 
+#ifdef USE_POWERVR_PCX_DEV
     if ((pcx->log_level >= PCX_LOG_ALL) || ((pcx->log_level >= PCX_LOG_EVENTS) && (idx == PCX_REVISION || idx == PCX_ID)))
         pclog("PowerVR: read  %-13s [%03x] = %08x\n", pcx_reg_name(idx), idx, val);
+#endif
 
     return val;
 }
@@ -790,6 +902,7 @@ pcx_reg_read(pcx_t *pcx, uint32_t idx)
 static void
 pcx_reg_write(pcx_t *pcx, uint32_t idx, uint32_t val)
 {
+#ifdef USE_POWERVR_PCX_DEV
     int table = (idx >= PCX_FOG_TABLE);
 
     /* At the events level, individual writes are logged only until the
@@ -800,6 +913,7 @@ pcx_reg_write(pcx_t *pcx, uint32_t idx, uint32_t val)
 
     if ((pcx->chip == PCX_CHIP_PCX1) && (idx >= PCX_IEEEFP) && (idx < 0x20))
         pcx_log(pcx, PCX_LOG_SUMMARY, "PowerVR: PCX2-only register %s written on PCX1\n", pcx_reg_name(idx));
+#endif
 
     if (pcx->chip == PCX_CHIP_PCX2) {
         if ((idx >= PCX_FOG_TABLE) && (idx < PCX_TLB))
@@ -920,6 +1034,7 @@ pcx_bar0_writeb(uint32_t addr, uint8_t val, void *priv)
 /* BAR1: texture memory                                                    */
 /* ---------------------------------------------------------------------- */
 
+#ifdef USE_POWERVR_PCX_DEV
 static void
 pcx_tex_write_check(pcx_t *pcx)
 {
@@ -927,6 +1042,9 @@ pcx_tex_write_check(pcx_t *pcx)
     if (pcx->render_busy && (pcx->tex_writes_during_render++ == 0))
         pcx_log(pcx, PCX_LOG_SUMMARY, "PowerVR: texture memory written during render (frame %u)\n", pcx->frames);
 }
+#else
+#    define pcx_tex_write_check(pcx)
+#endif
 
 static uint8_t
 pcx_bar1_readb(uint32_t addr, void *priv)
@@ -1143,23 +1261,22 @@ pcx_init(const device_t *info)
     pcx->pci_revision   = device_get_config_int("pci_revision");
     pcx->subsys_vendor  = device_get_config_hex16("subsys_vendor");
     pcx->subsys_id      = device_get_config_hex16("subsys_id");
+    pcx->log_level      = device_get_config_int("log_level");
+    pcx->dump_limit     = device_get_config_int("dump_frames");
+    pcx->dump_from      = device_get_config_int("dump_from");
+    pcx->dump_object_kb = 256;
 #else
     /* The Matrox m3D as measured. */
     pcx->chip           = PCX_CHIP_PCX2;
     pcx->revision_value = 1;
     pcx->render_delay_us = 7600;
     pcx->ack_mode       = PCX_ACK_READ_CLEARS;
-    pcx->debug_tile     = 0;
     pcx->pci_revision   = 1;
     pcx->subsys_vendor  = 0;
     pcx->subsys_id      = 0;
 #endif
     pcx->device_id      = (pcx->chip == PCX_CHIP_PCX1) ? PCX1_DEVICE_ID : PCX2_DEVICE_ID;
     pcx->id_value       = ((uint32_t) PCX_VENDOR_NEC << 16) | pcx->device_id; /* m3D reads 0x10330046 */
-    pcx->log_level      = device_get_config_int("log_level");
-    pcx->dump_limit     = device_get_config_int("dump_frames");
-    pcx->dump_from      = device_get_config_int("dump_from");
-    pcx->dump_object_kb = 256;
 
     pcx->tex_mem = calloc(1, PCX_TEXMEM_SIZE);
     if (pcx->chip == PCX_CHIP_PCX2) {
@@ -1167,6 +1284,7 @@ pcx_init(const device_t *info)
         pcx->rgb             = calloc(PCXR_MAX_W * PCXR_MAX_H, sizeof(uint32_t));
         pcx->out_buf         = malloc(PCXR_MAX_W * PCXR_MAX_H * 4);
         pcx->spans           = malloc(PCX_MAX_SPANS * sizeof(struct pcx_span_t));
+        pcx->row_spans       = calloc(PCXR_MAX_H, sizeof(uint16_t));
         pcx->render_go       = thread_create_event();
         pcx->render_finished = thread_create_event();
         pcx->rjob            = pcxr_job_create();
@@ -1213,7 +1331,9 @@ pcx_close(void *priv)
 {
     pcx_t *pcx = (pcx_t *) priv;
 
+#ifdef USE_POWERVR_PCX_DEV
     pclog("PowerVR: %u frames rendered, %u dumped\n", pcx->frames, pcx->dumps);
+#endif
     if (pcx->render_thread) {
         pcx_render_wait(pcx);
         pcx->render_quit = 1;
@@ -1232,6 +1352,7 @@ pcx_close(void *priv)
     free(pcx->rgb);
     free(pcx->out_buf);
     free(pcx->spans);
+    free(pcx->row_spans);
     free(pcx->tex_mem);
     free(pcx);
 }
@@ -1324,7 +1445,7 @@ static const device_config_t pcx_config[] = {
         .description    = "Render threads",
         .type           = CONFIG_SPINNER,
         .default_string = NULL,
-        .default_int    = 4,
+        .default_int    = 3,
         .file_filter    = NULL,
         .spinner        = { .min = 1, .max = PCX_MAX_HELPERS + 1, .step = 1 },
         .selection      = { { 0 } },
@@ -1353,7 +1474,6 @@ static const device_config_t pcx_config[] = {
         .selection      = { { 0 } },
         .bios           = { { 0 } }
     },
-#endif
     {
         .name           = "log_level",
         .description    = "Logging",
@@ -1393,6 +1513,7 @@ static const device_config_t pcx_config[] = {
         .selection      = { { 0 } },
         .bios           = { { 0 } }
     },
+#endif
     { .name = "", .description = "", .type = CONFIG_END }
   // clang-format on
 };

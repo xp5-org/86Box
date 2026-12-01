@@ -223,7 +223,7 @@
         <normaloff>:/settings/qt/icons/isa_memory.ico</normaloff>:/settings/qt/icons/isa_memory.ico</iconset>
       </attribute>
       <attribute name="title">
-       <string>ISA Memory Expansion</string>
+       <string>ISA/MCA Memory Expansion</string>
       </attribute>
       <layout class="QVBoxLayout" name="verticalLayoutMemExp">
 
@@ -541,7 +541,7 @@
         <normaloff>:/settings/qt/icons/other_peripherals.ico</normaloff>:/settings/qt/icons/other_peripherals.ico</iconset>
       </attribute>
       <attribute name="title">
-       <string>External ISA Bridge</string>
+       <string>External ISA/PCI Bridge</string>
       </attribute>
       <layout class="QVBoxLayout" name="verticalLayoutIsaBridge">
        <item>
@@ -555,7 +555,7 @@
             </size>
            </property>
            <property name="toolTip">
-            <string>External devices (Verilog / FPGA) attached to the ISA bus, each through its own shared memory file.</string>
+            <string>External devices (Verilog / FPGA) attached to the ISA or PCI bus, each through its own shared memory file.</string>
            </property>
           </widget>
          </item>
@@ -564,7 +564,14 @@
            <item>
             <widget class="QPushButton" name="pushButtonIsaBridgeNew">
              <property name="text">
-              <string>+ New</string>
+              <string>+ ISA</string>
+             </property>
+            </widget>
+           </item>
+           <item>
+            <widget class="QPushButton" name="pushButtonPciBridgeNew">
+             <property name="text">
+              <string>+ PCI</string>
              </property>
             </widget>
            </item>
@@ -628,7 +635,7 @@
              <string>Mapped read-only at the address and size set under Configure, so the BIOS option-ROM scan finds it even before the device is running. Takes effect after a reset.</string>
             </property>
             <property name="text">
-             <string>Option ROM (video / disk controller BIOS)</string>
+             <string>Option ROM</string>
             </property>
            </widget>
           </item>
@@ -668,6 +675,19 @@
               </property>
              </widget>
             </item>
+            <item>
+             <widget class="QLabel" name="labelIsaBridgeServerStatus">
+              <property name="minimumSize">
+               <size>
+                <width>110</width>
+                <height>0</height>
+               </size>
+              </property>
+              <property name="text">
+               <string>Stopped</string>
+              </property>
+             </widget>
+            </item>
            </layout>
           </item>
           <item>
@@ -700,6 +720,19 @@
              <widget class="QPushButton" name="pushButtonIsaBridgeMonitor">
               <property name="text">
                <string>Launch</string>
+              </property>
+             </widget>
+            </item>
+            <item>
+             <widget class="QLabel" name="labelIsaBridgeMonitorStatus">
+              <property name="minimumSize">
+               <size>
+                <width>110</width>
+                <height>0</height>
+               </size>
+              </property>
+              <property name="text">
+               <string>Stopped</string>
               </property>
              </widget>
             </item>
@@ -874,6 +907,7 @@
   <tabstop>pushButtonConfigureIsaRomCard4</tabstop>
   <tabstop>listIsaBridges</tabstop>
   <tabstop>pushButtonIsaBridgeNew</tabstop>
+  <tabstop>pushButtonPciBridgeNew</tabstop>
   <tabstop>pushButtonIsaBridgeRemove</tabstop>
   <tabstop>pushButtonConfigureIsaBridge</tabstop>
   <tabstop>checkBoxIsaBridgeRom</tabstop>

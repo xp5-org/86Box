@@ -14,6 +14,7 @@ namespace Ui {
 class DeviceConfig;
 }
 
+class QTabWidget;
 class Settings;
 
 class DeviceConfig : public QDialog {
@@ -26,10 +27,12 @@ public:
     static int     ConfigureDevice(const _device_ *device, int instance = 0,
                                    Settings *settings = qobject_cast<Settings *>(Settings::settings));
     static QString DeviceName(const _device_ *device, const char *internalName = nullptr, int bus = 0);
+    static QString MouseName(int mouseId, int machineId);
 
 private:
     Ui::DeviceConfig * ui;
     int                machine_cfg_changed;
+    QTabWidget        *configTabs = nullptr;
 
     void               ProcessConfig(void *dc, const void *c, bool is_dep);
     void               GreyOutTakenEisaSlots(class QComboBox *cbox, int instance);

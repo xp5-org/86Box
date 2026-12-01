@@ -111,6 +111,33 @@ make_tar() {
 	return $?
 }
 
+# Download and extract sources separately, retrying incomplete transfers and
+# keeping partially extracted sources out of the build cache.
+download_source() {
+	local url="$1"
+	local source_dir="$2"
+	local source_name=$(basename "$source_dir")
+	local retry tmp_dir
+	for retry in 0 5 10 20 40
+	do
+		sleep $retry
+		tmp_dir=$(mktemp -d "$cache_dir/source.XXXXXX") || return 1
+		echo "[-] Downloading sources from [$url]"
+		if curl --fail --location --silent --show-error --connect-timeout 15 --max-time 120 \
+			--output "$tmp_dir/source.tar.gz" "$url" &&
+			tar zxf "$tmp_dir/source.tar.gz" -C "$tmp_dir" &&
+			[ -d "$tmp_dir/$source_name" ] &&
+			mv "$tmp_dir/$source_name" "$source_dir"
+		then
+			rm -rf "$tmp_dir"
+			return 0
+		fi
+		rm -rf "$tmp_dir"
+	done
+	echo "[!] Source download or extraction failed for [$url]" >&2
+	return 1
+}
+
 cache_dir="$HOME/86box-build-cache"
 [ ! -d "$cache_dir" ] && mkdir -p "$cache_dir"
 check_buildtag() {
@@ -625,6 +652,9 @@ then
 	[ "$arch" = "x86_64" -a -e "/opt/intel/bin/port" ] && macports="/opt/intel"
 	export PATH="$macports/bin:$macports/sbin:$macports/libexec/qt5/bin:$PATH"
 
+	# Stay on Qt 5.
+	cmake_flags_extra="$cmake_flags_extra -D USE_QT6=OFF"
+
 	# Enable MoltenVK.
 	cmake_flags_extra="$cmake_flags_extra -D MOLTENVK=ON -D \"MOLTENVK_INCLUDE_DIR=$macports\""
 
@@ -716,7 +746,7 @@ else
 	# ...and the ones we do want listed. Non-dev packages fill missing spots on the list.
 	libpkgs=""
 	longest_libpkg=0
-	for pkg in libc6-dev libstdc++6 libopenal-dev libfreetype-dev libx11-dev libsdl3-dev libpng-dev librtmidi-dev qt6-declarative-dev libwayland-dev libevdev-dev libxkbcommon-x11-dev libglib2.0-dev libslirp-dev libaudio-dev libjack-jackd2-dev libpipewire-0.3-dev libsamplerate0-dev libsndio-dev libvdeplug-dev libfluidsynth-dev libsndfile1-dev libserialport-dev libvncserver-dev libzstd-dev
+	for pkg in libc6-dev libstdc++6 libopenal-dev libfreetype-dev libx11-dev libsdl3-dev libpng-dev librtmidi-dev qt6-declarative-dev libwayland-dev libevdev-dev libxkbcommon-x11-dev libglib2.0-dev libslirp-dev libaudio-dev libjack-jackd2-dev libpipewire-0.3-dev libsamplerate0-dev libsndio-dev libvdeplug-dev libfluidsynth-dev libsndfile1-dev libserialport-dev libvncserver-dev libzstd-dev libarchive-dev
 	do
 		libpkgs="$libpkgs $pkg:$arch_deb"
 		length=$(echo -n $pkg | sed 's/-dev$//' | sed "s/-declarative$//" | wc -c)
@@ -782,9 +812,6 @@ EOF
 	else
 		echo [-] Not installing dependencies again
 	fi
-
-	# Enable Qt 6.
-	cmake_flags_extra="$cmake_flags_extra -D USE_QT6=ON"
 
 	# Set up the Rust environment.
 	[ ! -x "$HOME/.cargo/bin/cargo" ] && curl -sSf https://sh.rustup.rs | sh -s -- -y
@@ -1057,6 +1084,13 @@ then
 			mv archive_tmp/assets "$data_dir/Resources/assets"
 		fi
 
+		# Remove the code page conversion tables from ICU's data, as nothing uses them.
+		for icudata in "archive_tmp/"*".app/Contents/Frameworks/libicudata."*".dylib"
+		do
+			[ -f "$icudata" -a ! -L "$icudata" ] || continue
+			python3 .ci/trim_icu_data.py "$icudata" || echo [!] Failed to trim [$icudata]
+		done
+
 		# Sign app bundle, unless we're in an universal build.
 		[ $skip_archive -eq 0 ] && codesign --force --deep $(mac_signidentity) -o runtime --entitlements src/mac/entitlements.plist --timestamp "archive_tmp/"*".app"
 	elif [ "$BUILD_TAG" = "precondition" ]
@@ -1077,7 +1111,7 @@ else
 	if [ ! -d "$prefix" ]
 	then
 		rm -rf "$cache_dir/rtmidi-"* # remove old versions
-		wget -qO - https://github.com/thestk/rtmidi/archive/refs/tags/6.0.0.tar.gz | tar zxf - -C "$cache_dir" || rm -rf "$prefix"
+		download_source https://github.com/thestk/rtmidi/archive/refs/tags/6.0.0.tar.gz "$prefix" || exit 99
 	fi
 	prefix_build="$prefix/build-$arch_deb-$cmake_build_type"
 	cmake -G Ninja -D RTMIDI_API_JACK=OFF -D "CMAKE_BUILD_TYPE=$cmake_build_type" -D "CMAKE_TOOLCHAIN_FILE=$toolchain_file" -D "CMAKE_INSTALL_PREFIX=$cwd_root/archive_tmp/usr" -S "$prefix" -B "$prefix_build" || exit 99
@@ -1090,7 +1124,7 @@ else
 	if [ ! -d "$prefix" ]
 	then
 		rm -rf "$cache_dir/fluidsynth-"* # remove old versions
-		wget -qO - https://github.com/FluidSynth/fluidsynth/archive/refs/tags/v2.6.1.tar.gz | tar zxf - -C "$cache_dir" || rm -rf "$prefix"
+		download_source https://github.com/FluidSynth/fluidsynth/archive/refs/tags/v2.6.1.tar.gz "$prefix" || exit 99
 	fi
 	sed -i -e 's/SndFile_WITH_EXTERNAL_LIBS/1/g' "$prefix/CMakeLists.txt" # patch to enable sf3 support with packaged libsndfile
 	prefix_build="$prefix/build-$arch_deb-$cmake_build_type"
@@ -1107,9 +1141,10 @@ else
 	if [ ! -d "$prefix" ]
 	then
 		rm -rf "$cache_dir/SDL"[23]-* # remove old versions
-		wget -qO - https://www.libsdl.org/release/SDL3-3.4.18.tar.gz | tar zxf - -C "$cache_dir" || rm -rf "$prefix"
+		download_source https://www.libsdl.org/release/SDL3-3.4.18.tar.gz "$prefix" || exit 99
 	fi
-	prefix_build="$prefix-build-$arch_deb-$cmake_build_type"
+	# Keep generated SDL headers under the source root for source_group(TREE).
+	prefix_build="$prefix/build-$arch_deb-$cmake_build_type"
 	sdl_ui=OFF
 	cmake -G Ninja -D SDL_SHARED=ON -D SDL_STATIC=OFF \
 		\
@@ -1282,7 +1317,7 @@ EOF
 	# --appdir is a workaround for appimage-builder issue 270 reported by us.
 	for retry in 1 2 3 4 5
 	do
-		project="$project" project_id="$project_id" project_version="$project_version" project_icon="$project_icon" arch_deb="$arch_deb" \
+		project="$project" project_id="$project_id" project_version="$project_version" project_icon="$project_icon" libdir="$libdir" arch_deb="$arch_deb" \
 			arch_appimage="$arch_appimage" appimage_path="$cwd/$package_name.AppImage" "$appimage_builder_dir/bin/appimage-builder" \
 			--recipe AppImageBuilder-generated.yml --appdir "$(grep -oP '^\s+path: \K(.+)' AppImageBuilder-generated.yml)"
 		status=$?

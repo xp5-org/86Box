@@ -29,7 +29,7 @@ typedef struct mach_t {
     rom_t         bios_rom;
     rom_t         bios_rom2;
     mem_mapping_t mmio_linear_mapping;
-    mem_mapping_t banked_mapping;
+    mem_mapping_t rom_window[4];
 
     void *log;
 
@@ -38,6 +38,7 @@ typedef struct mach_t {
     int vlb_bus;
     int has_bios;
     int bus_width_8bit;
+    int rom_paged;
     uint8_t  byte_latch;
     uint16_t byte_rd;
     int      byte_rd_valid;
@@ -144,7 +145,7 @@ typedef struct mach_t {
         uint16_t scratch1;
         uint16_t test;
         uint16_t pattern;
-        uint16_t test2;
+        uint16_t mem_bnd_reg;
         int      patt_data_idx_reg;
         int      patt_data_idx;
         int      src_y_dir;
@@ -210,8 +211,6 @@ typedef struct mach_t {
 
     atomic_int force_busy;
     atomic_int fifo_test_idx;
-
-    uint16_t ctl;
 } mach_t;
 
 #endif /*VIDEO_ATI_MACH8_H*/

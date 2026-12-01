@@ -45,10 +45,9 @@
 
 #define CONFIG_TYPE_INT     (0 << CONFIG_SHIFT)
 #define CONFIG_TYPE_STRING  (1 << CONFIG_SHIFT)
-#define CONFIG_TYPE_STRHEX  (2 << CONFIG_SHIFT)
-#define CONFIG_TYPE_HEX16   (3 << CONFIG_SHIFT)
-#define CONFIG_TYPE_HEX20   (4 << CONFIG_SHIFT)
-#define CONFIG_TYPE_MAC     (5 << CONFIG_SHIFT)
+#define CONFIG_TYPE_HEX16   (2 << CONFIG_SHIFT)
+#define CONFIG_TYPE_HEX20   (3 << CONFIG_SHIFT)
+#define CONFIG_TYPE_MAC     (4 << CONFIG_SHIFT)
 
 #define CONFIG_INT          (0 | CONFIG_TYPE_INT)      /* config_get_int() */
 #define CONFIG_BINARY       (1 | CONFIG_TYPE_INT)      /* config_get_int() */
@@ -59,18 +58,20 @@
 #define CONFIG_MEMORY       (6 | CONFIG_TYPE_INT)      /* config_get_int() */
 
 #define CONFIG_STRING       (0 | CONFIG_TYPE_STRING)     /* config_get_string() */
-#define CONFIG_FNAME        (1 | CONFIG_TYPE_STRING)     /* config_get_string() */
-#define CONFIG_SERPORT      (2 | CONFIG_TYPE_STRING)     /* config_get_string() */
+#define CONFIG_STRHEX       (1 | CONFIG_TYPE_STRING)     /* config_get_string() */
+#define CONFIG_FNAME        (2 | CONFIG_TYPE_STRING)     /* config_get_string() */
 #define CONFIG_BIOS         (3 | CONFIG_TYPE_STRING)     /* config_get_string() */
+#define CONFIG_SERPORT      (4 | CONFIG_TYPE_STRING)     /* config_get_string() */
+#define CONFIG_KEYCARD      (5 | CONFIG_TYPE_STRING)     /* config_get_string() */
 #define CONFIG_VARIANT      CONFIG_BIOS
-
-#define CONFIG_STRHEX       (0 | CONFIG_TYPE_STRHEX)     /* config_get_string() */
 
 #define CONFIG_HEX16        (0 | CONFIG_TYPE_HEX16)      /* config_get_hex16() */
 
 #define CONFIG_HEX20        (0 | CONFIG_TYPE_HEX20)      /* config_get_hex20() */
 
 #define CONFIG_MAC          (0 | CONFIG_TYPE_MAC)        /* N/A */
+
+#define CONFIG_ADVANCED     ((5 << CONFIG_SHIFT) | 1)   /* Starts the Advanced page. Use an empty name. */
 
 #define CONFIG_SUBTYPE_MASK (CONFIG_IS_STRING - 1)
 
@@ -189,8 +190,6 @@ typedef struct _device_ {
     const char *machine;
     const device_config_t *config;
 
-    void (*power_button)(void *priv); /* Optional emulated power-button press. */
-
     const char *short_name;                           /* Short label, as on an IDE channel; name if NULL. */
     uint32_t  (*ide_boards)(const struct _device_ *); /* The IDE boards the device claims, with its
                                                          configuration as the current context. */
@@ -237,15 +236,13 @@ extern void  device_close_inst_params(const device_t *device, int inst, void *pa
 extern void  device_close(const device_t *device);
 extern void  device_close_all(void);
 extern void  device_close_by_flags(uint32_t match_flags);
+extern void  device_close_by_flags_inst(uint32_t match_flags, int inst);
 extern void  device_reset_all(uint32_t match_flags);
 extern void *device_find_first_priv(uint32_t match_flags);
 extern void *device_get_priv(const device_t *dev);
 extern int   device_available(const device_t *dev);
 extern void  device_speed_changed(void);
 extern void  device_force_redraw(void);
-extern int   device_has_power_button(void);
-/* Call with the CPU paused before dispatching to device state. */
-extern void  device_power_button(void);
 extern const char *device_get_bus_name(const device_t *dev);
 extern void  device_get_name(const device_t *dev, int bus, char *name);
 extern int   device_has_config(const device_t *dev);
@@ -276,6 +273,7 @@ extern void        device_migrate_config_bios(const void *priv, const char *name
 extern const char *device_get_config_string(const char *name);
 extern void        device_set_config_string(const char *str, const char *val);
 extern int         device_get_instance(void);
+extern const device_t *device_get_current(void);
 
 extern const char *device_get_internal_name(const device_t *dev);
 

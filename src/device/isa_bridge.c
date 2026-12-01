@@ -73,6 +73,11 @@ typedef struct isa_bridge_t {
 
     uint32_t irq_level;
     int      bad_warned;
+
+    /* ISAB_CAP_EVENTS: DMA cycles an event asked for that the channel could
+       not give yet, masked or not programmed; retried while DRQ stays high. */
+    uint32_t ev_bit;
+    uint32_t ev_want;
 } isa_bridge_t;
 
 int isa_bridge_enabled[ISA_BRIDGE_MAX];
@@ -255,12 +260,8 @@ isab_unmap(bus_bridge_t *br)
 }
 
 static void
-isab_pins(bus_bridge_t *br)
+isab_set_pins(isa_bridge_t *dev, uint32_t irq, uint32_t drq)
 {
-    isa_bridge_t *dev = (isa_bridge_t *) br->fe;
-    uint32_t      irq = (br->desc.n_irq != 0) ? (br->shm->resp_irq & 1) : 0;
-    uint32_t      drq = br->shm->resp_drq;
-
     if (dev->irq && (irq != dev->irq_level)) {
         if (irq)
             picint(1 << dev->irq);
@@ -273,6 +274,99 @@ isab_pins(bus_bridge_t *br)
         dma_set_drq(dev->dma8, !!(drq & ISAB_DRQ_8));
     if (dev->dma16 >= 0)
         dma_set_drq(dev->dma16, !!(drq & ISAB_DRQ_16));
+}
+
+static void
+isab_pins(bus_bridge_t *br)
+{
+    isa_bridge_t *dev = (isa_bridge_t *) br->fe;
+
+    isab_set_pins(dev, (br->desc.n_irq != 0) ? (br->shm->resp_irq & 1) : 0, br->shm->resp_drq);
+}
+
+/* `want` DMA cycles memory->device on channel `ch` of request line `bit`: one
+   ISAB_DACK_RD_N with ISAB_CAP_DMA_BURST, else one ISAB_DACK_RD each. Stops at
+   terminal count or when the channel has nothing to give. */
+static uint32_t
+isab_dma_read(isa_bridge_t *dev, uint32_t bit, int ch, uint32_t want)
+{
+    bus_bridge_t     *br  = &dev->br;
+    volatile uint8_t *buf = (volatile uint8_t *) br->shm + ISAB_DMA_BUF_OFF;
+    uint32_t          w   = (bit == ISAB_DRQ_16) ? 2 : 1;
+    uint32_t          k   = 0;
+    uint32_t          tc  = 0;
+    int               val;
+
+    if (!(br->desc.caps & ISAB_CAP_DMA_BURST)) {
+        while ((k < want) && (br->shm != NULL)) {
+            val = dma_channel_read(ch);
+            if (val == DMA_NODATA)
+                break;
+            k++;
+            isab_xfer(dev, ISAB_DACK_RD, 0, 0, val & 0xffff, w, (val & DMA_OVER) ? ISAB_FLAG_TC : 0);
+            if (val & DMA_OVER)
+                break;
+        }
+        return k;
+    }
+    if (want > (ISAB_DMA_BUF_BYTES / w))
+        want = ISAB_DMA_BUF_BYTES / w;
+    while (k < want) {
+        val = dma_channel_read(ch);
+        if (val == DMA_NODATA)
+            break;
+        buf[k * w] = (uint8_t) val;
+        if (w == 2)
+            buf[k * w + 1] = (uint8_t) (val >> 8);
+        k++;
+        if (val & DMA_OVER) {
+            tc = 1;
+            break;
+        }
+    }
+    if (k != 0)
+        isab_xfer(dev, ISAB_DACK_RD_N, 0, 0, k, w, tc ? ISAB_FLAG_TC : 0);
+    return k;
+}
+
+/* The DMA cycles of the last event, while the channel gives none. Any cycle
+   done answers the event: the device asks again if it still wants more. */
+static void
+isab_ev_dma(isa_bridge_t *dev)
+{
+    int ch = (dev->ev_bit == ISAB_DRQ_16) ? dev->dma16 : dev->dma8;
+
+    if ((dev->ev_want == 0) || (ch < 0))
+        return;
+    if (isab_dma_read(dev, dev->ev_bit, ch, dev->ev_want) != 0)
+        dev->ev_want = 0;
+}
+
+static void
+isab_tick(bus_bridge_t *br)
+{
+    isab_ev_dma((isa_bridge_t *) br->fe);
+}
+
+/* ISAB_CAP_EVENTS: one event from the device's ring, at its virtual time. */
+static void
+isab_event(bus_bridge_t *br, uint32_t irq, uint32_t drq, uint32_t burst)
+{
+    isa_bridge_t *dev = (isa_bridge_t *) br->fe;
+
+    isab_set_pins(dev, (br->desc.n_irq != 0) ? (irq & 1) : 0, drq);
+    if (!(drq & (ISAB_DRQ_8 | ISAB_DRQ_16)))
+        dev->ev_want = 0;
+    if (burst == 0)
+        return;
+    if ((drq & ISAB_DRQ_8) && (dev->dma8 >= 0))
+        dev->ev_bit = ISAB_DRQ_8;
+    else if ((drq & ISAB_DRQ_16) && (dev->dma16 >= 0))
+        dev->ev_bit = ISAB_DRQ_16;
+    else
+        return;
+    dev->ev_want = burst;
+    isab_ev_dma(dev);
 }
 
 static void
@@ -305,6 +399,13 @@ isab_service_dma(bus_bridge_t *br)
             val = (int) isab_xfer(dev, ISAB_DACK_WR, 0, 0, 0, 0, (bit == ISAB_DRQ_16) ? 2 : 1);
             if (dma_channel_write(ch, (uint16_t) val) == DMA_NODATA)
                 break;
+        } else if ((br->desc.caps & ISAB_CAP_DMA_BURST) && (br->shm->resp_dma_burst > 1)) {
+            /* The device takes this many cycles before it drops DRQ: read them
+               all, up to terminal count, and send them as one request. */
+            uint32_t want = br->shm->resp_dma_burst;
+
+            isab_dma_read(dev, bit, ch, want);
+            n += (int) want - 1;
         } else {
             val = dma_channel_read(ch);
             if (val == DMA_NODATA)
@@ -321,7 +422,9 @@ static const bus_bridge_ops_t isab_ops = {
     .map     = isab_map,
     .unmap   = isab_unmap,
     .pins    = isab_pins,
-    .service = isab_service_dma
+    .service = isab_service_dma,
+    .event   = isab_event,
+    .tick    = isab_tick
 };
 
 static void
@@ -332,13 +435,36 @@ isab_reset(void *priv)
     isab_xfer(dev, ISAB_RESET, 0, 0, 0, 0, 0);
 }
 
+static const char *
+isa_bridge_shm_path(int inst, const char *sec, char *buf, size_t len)
+{
+    const char *path = config_get_string((char *) sec, "shm_path", "");
+
+    if ((path == NULL) || (*path == '\0'))
+        snprintf(buf, len, "/dev/shm/isabridge%i", inst);
+    else
+        snprintf(buf, len, "%s", path);
+    return buf;
+}
+
 int
 isa_bridge_launch_server(int inst)
 {
     char sec[64];
+    char shm[512];
 
     isa_bridge_section(inst, sec, sizeof(sec));
-    return bus_bridge_launch(inst, sec, BUS_PROG_SERVER);
+    return bus_bridge_launch(inst, sec, BUS_PROG_SERVER, isa_bridge_shm_path(inst, sec, shm, sizeof(shm)));
+}
+
+int
+isa_bridge_prog_status(int inst, int prog, const char *cmd)
+{
+    char sec[64];
+    char shm[512];
+
+    isa_bridge_section(inst, sec, sizeof(sec));
+    return bus_bridge_prog_status(inst, prog, cmd, isa_bridge_shm_path(inst, sec, shm, sizeof(shm)));
 }
 
 int
@@ -347,7 +473,7 @@ isa_bridge_launch_monitor(int inst)
     char sec[64];
 
     isa_bridge_section(inst, sec, sizeof(sec));
-    return bus_bridge_launch(inst, sec, BUS_PROG_MONITOR);
+    return bus_bridge_launch(inst, sec, BUS_PROG_MONITOR, NULL);
 }
 
 /* ---- Config helpers for the settings UI ----------------------------- */

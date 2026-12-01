@@ -34,6 +34,7 @@
 #include <86box/pit.h>
 #include <86box/device.h>
 #include <86box/chipset.h>
+#include <86box/i8018x.h>
 #include <86box/apm.h>
 #include <86box/nvr.h>
 #include <86box/acpi.h>
@@ -51,12 +52,13 @@ enum {
 
 pic_t pic;
 pic_t pic2;
-
-static pc_timer_t pic_timer;
+int cascade = 0;
 
 static int shadow = 0;
-static int elcr_enabled = 0;
 static int tmr_inited = 0;
+static int elcr_enabled = 0;
+static pc_timer_t pic_timer;
+
 /* Persistent override for machines pairing a 286-or-higher accelerator CPU with a genuine
    single-PIC XT board (e.g. the Intel Inboard 386/PC on a stock 5150/5160), where is286-driven
    IMR-write timing would otherwise silently never schedule a pending-IRQ check at all. Set once
@@ -91,6 +93,9 @@ static void (*update_pending)(void);
    PCI interrupt steered by the chipset's router reaches the 8259 alone
    (picint_steered), so the line can be up for one and not the other. */
 static uint32_t pic_ioapic_lines[16];
+
+static uint8_t pic_i86_mode(pic_t *dev);
+static uint8_t pic_irq_ack_read(pic_t *dev, int phase);
 
 #ifdef USE_VFIO
 /* IRQs delivered since their level was last known to be current. VFIO cannot report
@@ -134,6 +139,19 @@ pic_log(const char *fmt, ...)
 #else
 #    define pic_log(fmt, ...)
 #endif
+
+void
+pic_set_output_callback(pic_t *dev, void (*callback)(void *priv, int level), void *priv)
+{
+    if (dev == NULL)
+        return;
+
+    dev->out_cb   = callback;
+    dev->out_priv = priv;
+
+    if (callback != NULL)
+        callback(priv, dev->int_pending);
+}
 
 void
 pic_set_irq_callback(void (*callback)(uint16_t, int, void *), void *priv)
@@ -315,6 +333,16 @@ pic_update_pending_xt(void)
     pic_intr_report();
 }
 
+/* Cascade a slave PIC to the master's input irq. The slave keeps that as
+   its master_irq: it's the board's wiring, and doesn't depend on either
+   PIC's ICW3. */
+static void
+pic_attach_slave(pic_t *slave, uint8_t irq)
+{
+    pic.slaves[irq]   = slave;
+    slave->master_irq = irq;
+}
+
 /* Only check if PIC 1 frozen, because it should not happen
    that one is frozen but the other is not. */
 static __inline void
@@ -325,22 +353,23 @@ pic_update_pending_at(void)
         return;
 #endif
     if (!(pic.interrupt & 0x20)) {
-        pic2.int_pending = (find_best_interrupt(&pic2) != -1);
+        /* Feed each slave's output into the master input it is wired to,
+           its master_irq. A slave's ICW3 selects its cascade identity for
+           INTA, not the wired input: before the slave is initialized its
+           ICW3 is 0, and going by it would clear the master's IRQ 0
+           instead. */
+        for (uint8_t i = 0; i < 8; i++) {
+            pic_t *slave = pic.slaves[i];
 
-        /* The slave's INT output is hard-wired to the master's IR2 (see
-           pic.slaves[2]), regardless of the cascade ID programmed into the
-           slave's ICW3 - firmware that never initializes the slave (eg. the
-           Tandy VIS) would otherwise have its IRQ 0 cleared here. */
-        if (machines[machine].init == machine_at_tandy_vis_init) {
-            if (pic2.int_pending)
-                pic.irr |= 0x04;
+            if (slave == NULL)
+                continue;
+
+            slave->int_pending = (find_best_interrupt(slave) != -1);
+
+            if (slave->int_pending)
+                pic.irr |= (1 << slave->master_irq);
             else
-                pic.irr &= ~0x04;
-        } else {
-            if (pic2.int_pending)
-                pic.irr |= (1 << pic2.icw3);
-            else
-                pic.irr &= ~(1 << pic2.icw3);
+                pic.irr &= ~(1 << slave->master_irq);
         }
 
         pic.int_pending = (find_best_interrupt(&pic) != -1);
@@ -348,10 +377,46 @@ pic_update_pending_at(void)
     }
 }
 
+/* Two independent controllers: each computes its own pending state,
+   and neither feeds the other's IRR. */
+static void
+pic_update_pending_dual(void)
+{
+#ifdef USE_VFIO
+    if (pic_resampling)
+        return;
+#endif
+    if (!(pic.interrupt & 0x20))
+        pic.int_pending = (find_best_interrupt(&pic) != -1);
+    if (!(pic2.interrupt & 0x20))
+        pic2.int_pending = (find_best_interrupt(&pic2) != -1);
+
+    if (pic.out_cb != NULL)
+        pic.out_cb(pic.out_priv, pic.int_pending);
+    if (pic2.out_cb != NULL)
+        pic2.out_cb(pic2.out_priv, pic2.int_pending);
+}
+
+static __inline void
+pic_notify(void)
+{
+    if (update_pending == NULL)
+        return;
+
+    if (!cascade)
+        pic_update_pending_dual();
+    else
+        update_pending();
+
+    /* May run off the CPU thread: int_pending is stored before the flag. */
+    if (pic.int_pending || pic2.int_pending)
+        __atomic_store_n(&cpu_events.irq, 1, __ATOMIC_RELEASE);
+}
+
 static void
 pic_callback(UNUSED(void *priv))
 {
-    update_pending();
+    pic_notify();
 }
 
 void
@@ -360,7 +425,13 @@ pic_reset(void)
     int is_at     = IS_AT(machine);
     int is_zenith = !!machine_has_flags_64(machine, MACHINE_ZENITH);
     is_at         = is_at || (machines[machine].init == machine_xt_xi8088_init);
-    const uint8_t board_flags = pic.flags & PIC_IBM5140;
+    const int     is_pc98     = machine_has_bus(machine, MACHINE_BUS_CBUS);
+    const int     is_dual     = is_at || is_pc98;
+    const uint8_t board_flags    = pic.flags & PIC_IBM5140;
+    void (*out_cb)(void *, int)  = pic.out_cb;
+    void (*out_cb2)(void *, int) = pic2.out_cb;
+    void *out_priv               = pic.out_priv;
+    void *out_priv2              = pic2.out_priv;
 
     memset(&pic, 0, sizeof(pic_t));
     memset(pic_ioapic_lines, 0, sizeof(pic_ioapic_lines));
@@ -368,23 +439,33 @@ pic_reset(void)
     ioapic_pic_intr(0); /* INTR is inactive after reset, for INTIN0 too */
     memset(&pic2, 0, sizeof(pic_t));
     /* Controller reset preserves the integrated controller's hardware type. */
-    pic.flags = board_flags;
+    pic.flags     = board_flags;
+    pic.out_cb    = out_cb;
+    pic2.out_cb   = out_cb2;
+    pic.out_priv  = out_priv;
+    pic2.out_priv = out_priv2;
 
     pic.is_master = 1;
     pic.interrupt = pic2.interrupt = 0x17;
 
-    if (is_at)
-        pic.slaves[2] = &pic2;
+    if (!cascade) {
+        pic2.is_master = 1;
+        pic.at = pic2.at = 0;
+        update_pending = pic_update_pending_dual;
+    } else {
+        if (is_dual)
+            pic_attach_slave(&pic2, is_pc98 ? 7 : 2);
+
+        update_pending = is_dual ? pic_update_pending_at : pic_update_pending_xt;
+        pic.at = pic2.at = is_at;
+    }
+    pic.zenith = pic2.zenith = is_zenith;
 
     if (tmr_inited)
         timer_on_auto(&pic_timer, 0.0);
     memset(&pic_timer, 0x00, sizeof(pc_timer_t));
     timer_add(&pic_timer, pic_callback, &pic, 0);
     tmr_inited = 1;
-
-    update_pending = is_at ? pic_update_pending_at : pic_update_pending_xt;
-    pic.at     = pic2.at     = is_at;
-    pic.zenith = pic2.zenith = is_zenith;
 
     smi_irq_mask = smi_irq_status = 0x0000;
 
@@ -458,8 +539,7 @@ pic_set_line_pinned(int irq, int pinned)
     else
         dev->imr &= (uint8_t) ~b;
 
-    if (update_pending != NULL)
-        update_pending();
+    pic_notify();
 }
 
 static uint8_t
@@ -509,7 +589,7 @@ pic_resample_delivered(pic_t *dev)
     }
 
     if (resampled)
-        update_pending();
+        pic_notify();
 }
 #endif
 
@@ -554,7 +634,7 @@ pic_action(pic_t *dev, uint8_t irq, uint8_t eoi, uint8_t rotate)
         if (rotate && !(dev->flags & PIC_IBM5140))
             dev->priority = (irq + 1) & 7;
 
-        update_pending();
+        pic_notify();
     }
 }
 
@@ -680,7 +760,7 @@ pic_read(uint16_t addr, void *priv)
                 dev->data_bus = 0x80 | (dev->interrupt & 7);
                 pic_acknowledge(dev);
                 dev->int_pending = 0;
-                update_pending();
+                pic_notify();
             } else
                 dev->data_bus = (dev->flags & PIC_IBM5140) ? (dev->interrupt & 7) : 0x00;
             dev->ocw3 &= ~0x04;
@@ -738,12 +818,12 @@ pic_write(uint16_t addr, uint8_t val, void *priv)
                 dev->icw4  = val;
                 dev->state = STATE_NONE;
                 if (dev->flags & PIC_IBM5140)
-                    update_pending();
+                    pic_notify();
                 break;
             case STATE_NONE:
                 dev->imr = (uint8_t) (val | (uint8_t) ((dev == &pic2) ? (pic_pinned_irqs >> 8) : pic_pinned_irqs));
                 if ((dev->flags & PIC_IBM5140) || (is286 && !force_xt_imr_timing) || dev->zenith)
-                    update_pending();
+                    pic_notify();
                 else if (force_xt_imr_timing)
                     /* Deliberately small but non-zero, unlike the stock formula below (which
                        evaluates to exactly 0.0 and so hits timer_on_auto()'s "else timer_stop()"
@@ -787,7 +867,7 @@ pic_write(uint16_t addr, uint8_t val, void *priv)
             dev->interrupt                                = 0x17;
             dev->int_pending                              = 0x00;
             dev->state                                    = STATE_ICW2;
-            update_pending();
+            pic_notify();
         } else if (val & 0x08) {
             /* RR is a command strobe: a poll or special-mask command must not
              * replace the integrated controller's current ISR/IRR selection. */
@@ -802,6 +882,20 @@ pic_write(uint16_t addr, uint8_t val, void *priv)
             pic_command(dev);
         }
     }
+}
+
+/* The 8259s sit on the 16-bit bus, so their A0 comes from CPU A1: the
+   register pair shows up on even addresses within the chip-select block. */
+static uint8_t
+pic_read_even(uint16_t addr, void *priv)
+{
+    return pic_read((uint16_t) ((addr & 0x0002u) >> 1), priv);
+}
+
+static void
+pic_write_even(uint16_t addr, uint8_t val, void *priv)
+{
+    pic_write((uint16_t) ((addr & 0x0002u) >> 1), val, priv);
 }
 
 void
@@ -889,15 +983,68 @@ pic_toggle_latch(int is_ps2)
     }
 }
 
+/* Machine init must not inherit the previous board's PIC output hooks. */
+static void
+pic_clear_output_callback(void)
+{
+    pic.out_cb = pic2.out_cb = NULL;
+    pic.out_priv = pic2.out_priv = NULL;
+}
+
+uint8_t
+pic_any_pending(void)
+{
+    if (!cascade && i8018x_pcb_cascade)
+        return 0;
+
+    return pic.int_pending || (!cascade && pic2.int_pending);
+}
+
+/* PC-98 exposes the master PIC on even ports 00h-06h and the slave PIC on
+ * even ports 08h-1eh.  A0 of each 8259 is CPU A1; the remaining addresses are
+ * aliases caused by the PC-98 low-I/O decode. */
+static uint8_t
+pic_pc98_read(uint16_t addr, UNUSED(void *priv))
+{
+    pic_t *dev = (addr >= 0x0008) ? &pic2 : &pic;
+    return pic_read((addr >> 1) & 1, dev);
+}
+
+static void
+pic_pc98_write(uint16_t addr, uint8_t val, UNUSED(void *priv))
+{
+    pic_t *dev = (addr >= 0x0008) ? &pic2 : &pic;
+    pic_write((addr >> 1) & 1, val, dev);
+}
+
+void
+pic_init_pc98(void)
+{
+    for (uint8_t irq = 0; irq < 8; irq++)
+        irq_vector_override[irq] = -1;
+
+    pic_clear_output_callback();
+    /* The slave 8259 signals the master on IR7. */
+    cascade = 1;
+    pic_reset_hard();
+    shadow = 0;
+
+    for (uint16_t port = 0x0000; port <= 0x001e; port += 2)
+        io_sethandler(port, 0x0001, pic_pc98_read, NULL, NULL,
+                      pic_pc98_write, NULL, NULL, NULL);
+}
+
 void
 pic_init(void)
 {
     for (uint8_t irq = 0; irq < 8; irq++)
         irq_vector_override[irq] = -1;
 
-    pic_reset_hard();
+    pic_clear_output_callback();
 
     shadow = 0;
+    cascade = 1;
+    pic_reset_hard();
     io_sethandler(0x0020, 0x0002, pic_read, NULL, NULL, pic_write, NULL, NULL, &pic);
 }
 
@@ -961,17 +1108,61 @@ pic_handler(int set, uint16_t base, int size)
 void
 pic_init_pcjr(void)
 {
-    pic_reset_hard();
+    pic_clear_output_callback();
 
     shadow = 0;
+    cascade = 1;
+    pic_reset_hard();
     pic_handler(1, 0x0020, 0x0008);
+}
+
+/* ACK one independent controller; both INTA phases happen here because the
+   80186 embeds the vectoring that the 286+ core performs for the pair. */
+uint8_t
+pic_irq_ack_instance(pic_t *dev)
+{
+    uint8_t ret = 0;
+    uint8_t phases;
+
+    if (dev == NULL)
+        return 0;
+
+    phases = pic_i86_mode(dev) ? 2 : 3;
+
+    for (uint8_t i = 0; i < phases; i++) {
+        ret = pic_irq_ack_read(dev, dev->ack_bytes);
+        dev->ack_bytes = (dev->ack_bytes + 1) % phases;
+    }
+
+    dev->interrupt = 0x17;
+    dev->int_pending = 0;
+    pic_notify();
+
+    return ret;
+}
+
+/* Tandy 2000 wires two 8259s to separate CPU inputs, so neither is the
+   other's slave and each keeps its own vector base. */
+void
+pic_init_tandy2k(void)
+{
+    for (uint8_t irq = 0; irq < 8; irq++)
+        irq_vector_override[irq] = -1;
+
+    pic_clear_output_callback();
+
+    shadow = 0;
+    cascade = 0;
+    pic_reset_hard();
+    io_sethandler(0x0060, 0x0010, pic_read_even, NULL, NULL, pic_write_even, NULL, NULL, &pic);
+    io_sethandler(0x0070, 0x0010, pic_read_even, NULL, NULL, pic_write_even, NULL, NULL, &pic2);
 }
 
 void
 pic2_init(void)
 {
     io_sethandler(0x00a0, 0x0002, pic_read, NULL, NULL, pic_write, NULL, NULL, &pic2);
-    pic.slaves[2] = &pic2;
+    pic_attach_slave(&pic2, 2);
 }
 
 static void
@@ -991,21 +1182,27 @@ picint_lines(uint16_t num, int level, int set, uint8_t *irq_state, int to_ioapic
     if (update_pending == NULL)
         return;
 
-    /* Make sure to ignore all slave IRQ's, and in case of AT+,
-       translate IRQ 2 to IRQ 9. */
-    for (uint8_t i = 0; i < 8; i++) {
-        b     = (uint8_t) (1 << i);
-        raise = num & b;
+    /* In cascade mode, ignore all slave IRQ's and translate IRQ 2 to IRQ 9
+       on AT+. In dual mode 0-7 belong to the first controller and 8-15 to
+       the second. */
+    if (cascade) {
+        for (uint8_t i = 0; i < 8; i++) {
+            b     = (uint8_t) (1 << i);
+            raise = num & b;
 
-        if (pic.icw3 & b) {
-            slaves++;
+            if (pic.icw3 & b) {
+                slaves++;
 
-            if (raise) {
-                num &= ~b;
-                if (pic.at && (i == 2))
-                    num |= (1 << 9);
+                if (raise) {
+                    num &= ~b;
+                    if (pic.at && (i == 2))
+                        num |= (1 << 9);
+                }
             }
         }
+    } else {
+        slaves = 1;
+        max = 16;
     }
 
     uint16_t lines = level ? 0x0000 : num;
@@ -1014,12 +1211,12 @@ picint_lines(uint16_t num, int level, int set, uint8_t *irq_state, int to_ioapic
        every raise. */
     uint16_t apic_lines = (level || !to_ioapic) ? 0x0000 : num;
 
-    /* The Tandy VIS firmware leaves the master's ICW3 at 0 and never
-       initializes the slave, but the slave is still wired to the master's
-       IR2 and its IRQ's still reach its IRR - Modular Windows probes IRQ 9
-       through the IRR's at startup, and the VIS reboots in a loop if the
-       probe fails. */
-    if (!slaves && (machines[machine].init == machine_at_tandy_vis_init))
+    /* IRQ 8-15 are wired to the slave's inputs whatever the master's ICW3
+       says - that only tells the master which inputs have a slave at INTA
+       time. Firmware that leaves the master's ICW3 at 0 still sees those
+       IRQ's in the slave's IRR: the Tandy VIS never sets it, and Modular
+       Windows probes IRQ 9 through the IRR's at startup. */
+    if (!slaves && (pic.slaves[pic2.master_irq] == &pic2))
         slaves = 1;
 
     if (!slaves)
@@ -1042,7 +1239,11 @@ picint_lines(uint16_t num, int level, int set, uint8_t *irq_state, int to_ioapic
 
             if (num & w) {
                 if ((!!*irq_state) != !!set) {
-                    set ? dev->lines[b]++ : dev->lines[b]--;
+                    /* Don't let an unmatched lower wrap the count. */
+                    if (set)
+                        dev->lines[b]++;
+                    else if (dev->lines[b])
+                        dev->lines[b]--;
 
                     if (to_ioapic) {
                         if (set)
@@ -1070,14 +1271,28 @@ picint_lines(uint16_t num, int level, int set, uint8_t *irq_state, int to_ioapic
    if (!slaves)
        apic_lines &= 0x00ff;
 
-   if (num & 0x0100)
-       acpi_rtc_status = !!set;
+   /* RTC_STS is set by the RTC's interrupt and stays set until software
+      writes 1 to it (ACPI 1.0 Table 4-9). */
+   if ((num & 0x0100) && set)
+       acpi_rtc_status = 1;
 
    if (num) {
        if (irq_callback != NULL)
            irq_callback(num, set, irq_callback_priv);
 
        if (set) {
+            /* An IRQ can resume the machine from a sleeping state
+               (acpi_irq_resume()), on some chips only one the 8259s let
+               through; a slave IRQ needs the master's cascade input
+               unmasked as well. */
+            if (UNLIKELY(acpi_sleeping)) {
+                uint16_t unmasked = num & ~pic.imr & 0x00ff;
+
+                if (!(pic.imr & (1 << pic2.master_irq)))
+                    unmasked |= num & ~(pic2.imr << 8) & 0xff00;
+                acpi_irq_resume(num, unmasked);
+            }
+
             if (smi_irq_mask & num) {
                 smi_raise();
                 smi_irq_status |= num;
@@ -1118,7 +1333,7 @@ picint_lines(uint16_t num, int level, int set, uint8_t *irq_state, int to_ioapic
             }
         }
 
-        update_pending();
+        pic_notify();
     }
 
     /* APIC mirror runs after PIC state/latches settle for this request. */
@@ -1144,10 +1359,55 @@ picint_steered(uint16_t num, int level, int set, uint8_t *irq_state)
     picint_lines(num, level, set, irq_state, 0);
 }
 
+#ifdef USE_VFIO
+/* The I/O APIC side of an IRQ line, for a level source which reaches the 8259 by
+   picint_steered: the wired-OR of every level source on the line. */
+void
+picint_ioapic_level(uint16_t num, int set, uint8_t *irq_state)
+{
+    uint16_t apic_lines = 0x0000;
+
+    if ((!!*irq_state) == !!set)
+        return;
+    *irq_state = !!set;
+
+    /* IRQ 2 on the bus is IRQ 9. */
+    if (num & 0x0004)
+        num = (num & ~0x0004) | 0x0200;
+
+    for (uint8_t i = 0; i < 16; i++) {
+        if (!(num & (1 << i)))
+            continue;
+        if (set)
+            pic_ioapic_lines[i]++;
+        else if (pic_ioapic_lines[i])
+            pic_ioapic_lines[i]--;
+        if (pic_ioapic_lines[i] == (!!set))
+            apic_lines |= 1 << i;
+    }
+
+    if (apic_lines)
+        ioapic_legacy_irq(apic_lines, PIC_IRQ_LEVEL, set);
+}
+#endif
+
 static uint8_t
 pic_i86_mode(pic_t *dev)
 {
     return (dev->flags & PIC_IBM5140) || (dev->icw4 & 1);
+}
+
+/* The master puts the input the slave is on onto CAS0-2, and a slave in
+   cascade mode only answers INTA if that is the ID in its ICW3 - otherwise,
+   nothing drives the bus. An uninitialized slave's ICW3 is 0, so it doesn't
+   answer for the input it is wired to. */
+static uint8_t
+pic_slave_ack_read(pic_t *slave, uint8_t cascade_id, int phase)
+{
+    if (pic_cascade_mode(slave) && ((slave->icw3 & 0x07) != cascade_id))
+        return 0xff;
+
+    return pic_irq_ack_read(slave, phase);
 }
 
 static uint8_t
@@ -1164,13 +1424,13 @@ pic_irq_ack_read(pic_t *dev, int phase)
                                        override the one currently being processed. */
             pic_acknowledge(dev);
             if (slave)
-                dev->data_bus = pic_irq_ack_read(dev->slaves[intr], phase);
+                dev->data_bus = pic_slave_ack_read(dev->slaves[intr], intr, phase);
             else
                 dev->data_bus = pic_i86_mode(dev) ? 0xff : 0xcd;
         } else if (pic_i86_mode(dev)) {
             dev->int_pending = 0;
             if (slave)
-                dev->data_bus = pic_irq_ack_read(dev->slaves[intr], phase);
+                dev->data_bus = pic_slave_ack_read(dev->slaves[intr], intr, phase);
             else if ((dev == &pic) && (irq_vector_override[intr] >= 0))
                 dev->data_bus = irq_vector_override[intr];
             else
@@ -1178,7 +1438,7 @@ pic_irq_ack_read(pic_t *dev, int phase)
             pic_auto_non_specific_eoi(dev);
         } else if (phase == 1) {
             if (slave)
-                dev->data_bus = pic_irq_ack_read(dev->slaves[intr], phase);
+                dev->data_bus = pic_slave_ack_read(dev->slaves[intr], intr, phase);
             else if (dev->icw1 & 0x04)
                 dev->data_bus = (intr << 2) + (dev->icw1 & 0xe0);
             else
@@ -1186,7 +1446,7 @@ pic_irq_ack_read(pic_t *dev, int phase)
         } else if (phase == 2) {
             dev->int_pending = 0;
             if (slave)
-                dev->data_bus = pic_irq_ack_read(dev->slaves[intr], phase);
+                dev->data_bus = pic_slave_ack_read(dev->slaves[intr], intr, phase);
             else
                 dev->data_bus = dev->icw2;
             pic_auto_non_specific_eoi(dev);
@@ -1220,7 +1480,7 @@ pic_irq_ack(void)
         if (pic.interrupt & 0x40)
             pic2.interrupt = 0x17;
         pic.interrupt = 0x17;
-        update_pending();
+        pic_notify();
     }
 
     return ret;
@@ -1272,7 +1532,7 @@ picinterrupt(void)
                again, a new edge. */
             pic.int_pending = 0;
             pic_intr_report();
-            update_pending();
+            pic_notify();
         }
     }
 

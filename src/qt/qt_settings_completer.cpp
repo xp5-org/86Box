@@ -28,8 +28,6 @@
 #endif
 
 extern "C" {
-#include "../cpu/cpu.h"
-
 #include <86box/86box.h>
 #include <86box/config.h>
 #include <86box/device.h>
@@ -150,6 +148,8 @@ SettingsCompleter::addMachine(int i, int j)
     addRow(machines[j].name, machines[j].name, 0, machine_types[machine_get_type(j)].id);
 
     int k = 0;
+    if (machines[j].aliases[k] == NULL)
+        return;
     while (machines[j].aliases[k][0] != 0x00) {
         addRow(machines[j].name, machines[j].aliases[k], 0, machine_types[machine_get_type(j)].id);
         k++;

@@ -30,6 +30,7 @@ add_library(vid OBJECT
     ramdac/vid_ramdac_ati68875.c 
     ramdac/vid_ramdac_att20c49x.c
     ramdac/vid_ramdac_att2xc498.c
+    ramdac/vid_ramdac_bt473.c
     ramdac/vid_ramdac_bt48x.c 
     ramdac/vid_ramdac_bt481.c 
     ramdac/vid_ramdac_ibm_rgb528.c
@@ -45,6 +46,7 @@ add_library(vid OBJECT
     clockgen/vid_clockgen_av9194.c 
     clockgen/vid_clockgen_ch9201.c
     clockgen/vid_clockgen_ch9204.c 
+    clockgen/vid_clockgen_icd2042.c
     clockgen/vid_clockgen_icd2047.c
     clockgen/vid_clockgen_icd2061.c
     clockgen/vid_clockgen_ics1494.c 
@@ -76,8 +78,11 @@ add_library(vid OBJECT
 
     # PCjr/PC JX/Tandy
     vid_pcjr.c
+    vid_pcjr_comp.c
     vid_pcjx.c
-    vid_tandy.c
+    vid_tandy1k.c
+    vid_tandy2k.c
+    vid_tandy_vis.c
 
     # Hercules
     vid_mda.c
@@ -89,10 +94,15 @@ add_library(vid OBJECT
     vid_3270pc.c
     vid_genius.c
     vid_sigma.c
+    vid_vaxmate.c
 
     # PGC / IM1024 / WY700 high-resolution
     vid_pgc.c
     vid_im1024.c
+    # NEC PC-9801 dual GDC / GRCG / EGC
+    vid_upd7220.c
+    vid_pc98_core.c
+    vid_pc98.c
     vid_wy700.c
 
     # EGA
@@ -103,6 +113,9 @@ add_library(vid OBJECT
     # (Real IBM) VGA 
     vid_vga.c
     vid_mcga.c
+
+    # Hercules Graphics Station GB1024 (TMS34010 + 82706 VGA)
+    vid_gb1024.c
 
     # Super VGA core
     vid_svga.c
@@ -124,6 +137,8 @@ add_library(vid OBJECT
     vid_ati_mach64.c
     vid_ati_mach64_accel.c
     vid_ati_mach64_3d.c
+    vid_ati_mach64_ragepro.c
+    vid_ati_mach64_idct.c
     vid_ati_rage128.c
     vid_ati_rage128_vga.c
     vid_ati_rage128_display.c
@@ -132,6 +147,8 @@ add_library(vid OBJECT
     vid_ati_rage128_pm4.c
     vid_ati_rage128_3d.c
     vid_ati_rage128_mpeg.c
+    vid_ati_rage128_i2c.c
+    vid_ati_rage128_bm.c
     vid_ati_rage128_raster.c
     vid_ati_rage128_mem.c
     vid_ati_rage128_jit.c
@@ -141,10 +158,14 @@ add_library(vid OBJECT
     vid_ati_rage128_maxx.c
 
     # Chips & Technologies
+    vid_chips_45x.c
     vid_chips_69000.c
 
     # Cirrus Logic
     vid_cl54xx.c
+
+    # Compaq QVision
+    vid_compaq_qvision.c
 
     # Tseng Labs
     vid_et3000.c
@@ -158,6 +179,7 @@ add_library(vid OBJECT
     # Paradise
     vid_paradise.c
     vid_wd90c31.c
+    vid_wd90c33.c
     vid_rtg310x.c
     vid_f82c425.c
     vid_ti_cf62011.c
@@ -169,6 +191,17 @@ add_library(vid OBJECT
     # S3 Graphics
     vid_s3.c 
     vid_s3_virge.c
+    vid_s3_savage.c
+    vid_s3_savage_engine.c
+    vid_s3_savage_3d.c
+    vid_s3_savage_legacy.c
+
+    # Weitek
+    vid_p9100.c
+
+    # Texas Instruments TMS34010 (TIGA)
+    vid_tms34010.c
+    vid_tms34010_ops.c
 
     # SiS
     vid_sis6306.c
@@ -181,8 +214,8 @@ add_library(vid OBJECT
 
     # Generic
     vid_bochs_vbe.c
+    vid_cyrix_gxm.c
     vid_hd44780.c
-    vid_tandy_vis.c
 )
 
 if(CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
@@ -218,6 +251,8 @@ if(ENABLE_RAGE128_LOG)
         vid_ati_rage128_pm4.c
         vid_ati_rage128_3d.c
         vid_ati_rage128_mpeg.c
+        vid_ati_rage128_i2c.c
+        vid_ati_rage128_bm.c
         vid_ati_rage128_raster.c
         vid_ati_rage128_mem.c
         vid_ati_rage128_jit.c
@@ -243,6 +278,8 @@ if(NOT MSVC)
         vid_ati_rage128_pm4.c
         vid_ati_rage128_3d.c
         vid_ati_rage128_mpeg.c
+        vid_ati_rage128_i2c.c
+        vid_ati_rage128_bm.c
         vid_ati_rage128_raster.c
         vid_ati_rage128_mem.c
         vid_ati_rage128_jit.c

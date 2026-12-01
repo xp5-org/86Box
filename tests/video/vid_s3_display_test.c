@@ -24,6 +24,64 @@ void svga_writel_linear(uint32_t addr, uint32_t val, void *priv) { abort(); }
 uint8_t xga_read_test(uint32_t addr, void *priv) { abort(); }
 void xga_write_test(uint32_t addr, uint8_t val, void *priv) { abort(); }
 
+/* Outside the tested paths; the shared ones are in vid_s3_test_stubs.c. */
+int xga_active;
+// clang-format off
+void bt48x_hwcursor_draw(svga_t *svga, int displine) { abort(); }
+void bt48x_ramdac_out(uint16_t addr, int rs2, int rs3, uint8_t val, void *priv, svga_t *svga) { abort(); }
+uint8_t bt48x_ramdac_in(uint16_t addr, int rs2, int rs3, void *priv, svga_t *svga) { abort(); }
+void att49x_ramdac_out(uint16_t addr, int rs2, uint8_t val, void *priv, svga_t *svga) { abort(); }
+uint8_t att49x_ramdac_in(uint16_t addr, int rs2, void *priv, svga_t *svga) { abort(); }
+void att498_ramdac_out(uint16_t addr, int rs2, uint8_t val, void *priv, svga_t *svga) { abort(); }
+uint8_t att498_ramdac_in(uint16_t addr, int rs2, void *priv, svga_t *svga) { abort(); }
+void ibm_rgb528_ramdac_out(uint16_t addr, int rs2, uint8_t val, void *priv, svga_t *svga) { abort(); }
+uint8_t ibm_rgb528_ramdac_in(uint16_t addr, int rs2, void *priv, svga_t *svga) { abort(); }
+void mu9c1880_ramdac_out(uint16_t addr, int rs2, uint8_t val, void *priv, svga_t *svga) { abort(); }
+uint8_t mu9c1880_ramdac_in(uint16_t addr, int rs2, void *priv, svga_t *svga) { abort(); }
+void sc1148x_ramdac_out(uint16_t addr, int rs2, uint8_t val, void *priv, svga_t *svga) { abort(); }
+uint8_t sc1148x_ramdac_in(uint16_t addr, int rs2, void *priv, svga_t *svga) { abort(); }
+void sc1502x_ramdac_out(uint16_t addr, uint8_t val, void *priv, svga_t *svga) { abort(); }
+uint8_t sc1502x_ramdac_in(uint16_t addr, void *priv, svga_t *svga) { abort(); }
+void sdac_ramdac_out(uint16_t addr, int rs2, uint8_t val, void *priv, svga_t *svga) { abort(); }
+uint8_t sdac_ramdac_in(uint16_t addr, int rs2, void *priv, svga_t *svga) { abort(); }
+void stg_ramdac_out(uint16_t addr, uint8_t val, void *priv, svga_t *svga) { abort(); }
+uint8_t stg_ramdac_in(uint16_t addr, void *priv, svga_t *svga) { abort(); }
+void tvp3026_ramdac_out(uint16_t addr, int rs2, int rs3, uint8_t val, void *priv, svga_t *svga) { abort(); }
+uint8_t tvp3026_ramdac_in(uint16_t addr, int rs2, int rs3, void *priv, svga_t *svga) { abort(); }
+bool nmc93cxx_eeprom_read(nmc93cxx_eeprom_t *dev) { abort(); }
+void nmc93cxx_eeprom_write(nmc93cxx_eeprom_t *dev, bool eecs, bool eesk, bool eedi) { abort(); }
+void i2c_gpio_set(void *dev_handle, uint8_t scl, uint8_t sda) { abort(); }
+uint8_t i2c_gpio_get_sda(void *dev_handle) { abort(); }
+uint8_t i2c_gpio_get_scl(void *dev_handle) { abort(); }
+void io_sethandler(uint16_t base, uint16_t size, uint8_t (*inb)(uint16_t port, void *priv),
+                   uint16_t (*inw)(uint16_t port, void *priv), uint32_t (*inl)(uint16_t port, void *priv),
+                   void (*outb)(uint16_t port, uint8_t val, void *priv), void (*outw)(uint16_t port, uint16_t val, void *priv),
+                   void (*outl)(uint16_t port, uint32_t val, void *priv), void *priv) { abort(); }
+void io_removehandler(uint16_t base, uint16_t size, uint8_t (*inb)(uint16_t port, void *priv),
+                      uint16_t (*inw)(uint16_t port, void *priv), uint32_t (*inl)(uint16_t port, void *priv),
+                      void (*outb)(uint16_t port, uint8_t val, void *priv), void (*outw)(uint16_t port, uint16_t val, void *priv),
+                      void (*outl)(uint16_t port, uint32_t val, void *priv), void *priv) { abort(); }
+void mem_mapping_enable(mem_mapping_t *map) { abort(); }
+void mem_mapping_disable(mem_mapping_t *map) { abort(); }
+void mem_mapping_set_addr(mem_mapping_t *map, uint32_t base, uint32_t size) { abort(); }
+void mem_mapping_set_handler(mem_mapping_t *map, uint8_t (*read_b)(uint32_t addr, void *priv),
+                             uint16_t (*read_w)(uint32_t addr, void *priv),
+                             uint32_t (*read_l)(uint32_t addr, void *priv),
+                             void (*write_b)(uint32_t addr, uint8_t val, void *priv),
+                             void (*write_w)(uint32_t addr, uint16_t val, void *priv),
+                             void (*write_l)(uint32_t addr, uint32_t val, void *priv)) { abort(); }
+void pci_irq(uint8_t slot, uint8_t pci_int, int level, int set, uint8_t *irq_state) { abort(); }
+uint64_t plat_timer_read(void) { abort(); }
+void thread_set_event(event_t *arg) { abort(); }
+void thread_reset_event(event_t *arg) { abort(); }
+int thread_wait_event(event_t *arg, int timeout) { abort(); }
+uint8_t svga_in(uint16_t addr, void *priv) { abort(); }
+void svga_out(uint16_t addr, uint8_t val, void *priv) { abort(); }
+void svga_recalctimings(svga_t *svga) { abort(); }
+void svga_vert_int_crtc_write(svga_t *svga) { abort(); }
+int svga_vert_int_active(const svga_t *svga) { abort(); }
+// clang-format on
+
 static float
 test_clock(int clock, void *priv)
 {
@@ -196,19 +254,71 @@ test_16color(int chip, int width, int accelerated)
     assert(svga->rowoffset == 40);
     assert(svga->render == svga_render_4bpp_highres);
 
-    /* Later S3 chips retain their existing enhanced 4bpp stride handling. */
+    /* The 80x/928 handle enhanced 4bpp modes like the 911/924. */
     s3.chip = S3_86C928;
     svga->crtc[0x31] = 0x08;
     svga->crtc[0x3a] = 0;
     svga->rowoffset = 64;
     s3_recalctimings(svga);
-    assert(svga->rowoffset == 128);
-    assert(svga->render == svga_render_8bpp_highres);
+    assert(svga->rowoffset == 64);
+    assert(svga->render == (accelerated ? svga_render_8bpp_highres : s3_render_4bpp_highres));
+}
+
+/* Horizontal blanking: an end of 0 that isn't reached before the line wraps blanks until the end of
+   the line (a real Trio64V+ shows the first character; ends of 1 and 2 hide the first 2 and 3). The
+   CRTC values are those of VBE modes 101h and 103h in BIOSes of the Vision864. */
+static void
+test_hblank_end(int chip)
+{
+    static const struct {
+        uint8_t cr0, cr2, cr3, cr5;
+        int     end; /* Expected hblank_end_val */
+    } cases[] = {
+        { 0x64, 0x4f, 0x80, 0x1a, 104 }, /* Phoenix, 640x480: ends at 0, at the wrap */
+        { 0x7b, 0x64, 0x80, 0x11, 127 }, /* DEC, 800x600: the same */
+        { 0x64, 0x4f, 0x81, 0x1a, 1   }, /* Ends at 1 after the wrap */
+        { 0x7f, 0x63, 0x00, 0x10, 0   }, /* Phoenix, 800x600: ends at 80h, before the wrap */
+        { 0x5f, 0x50, 0x82, 0x80, 34  }  /* VGA, 640x480: ends before the wrap */
+    };
+    static s3_t      s3;
+    static uint8_t   vram[0x100000];
+    static monitor_t monitor;
+    svga_t          *svga = &s3.svga;
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        memset(&s3, 0, sizeof(s3));
+        svga->priv                = &s3;
+        svga->monitor             = &monitor;
+        svga->getclock            = test_clock;
+        svga->vram                = vram;
+        svga->bpp                 = 8;
+        svga->miscout             = 0x01;
+        svga->attr_palette_enable = 1;
+        svga->gdcreg[6]           = 5;
+        svga->crtc[0]             = cases[i].cr0;
+        svga->crtc[2]             = cases[i].cr2;
+        svga->crtc[3]             = cases[i].cr3;
+        svga->crtc[5]             = cases[i].cr5;
+        svga->htotal              = cases[i].cr0 + 5;
+        svga->hblankstart         = cases[i].cr2; /* As svga_recalctimings() sets them before the card's part */
+        svga->hblank_end_val      = (cases[i].cr3 & 0x1f) | ((cases[i].cr5 & 0x80) ? 0x20 : 0x00);
+        s3.chip                   = chip;
+        s3.vram_mask              = sizeof(vram) - 1;
+        s3_recalctimings(svga);
+        assert(svga->hblankstart == cases[i].cr2);
+        assert(svga->hblank_end_val == cases[i].end);
+    }
 }
 
 int
 main(void)
 {
+    static const int hblank_chips[] = { S3_86C911, S3_86C924, S3_86C928, S3_86C928PCI, S3_86C801, S3_86C805, S3_86C805I,
+                                        S3_VISION964, S3_VISION864, S3_VISION868, S3_TRIO32, S3_TRIO64 };
+
+    for (size_t i = 0; i < sizeof(hblank_chips) / sizeof(hblank_chips[0]); i++)
+        test_hblank_end(hblank_chips[i]);
+
     for (int chip = S3_86C911; chip <= S3_86C924; chip += 2) {
         for (int accelerated = 0; accelerated <= 1; accelerated++) {
             test_16color(chip, 800, accelerated);

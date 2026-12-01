@@ -244,6 +244,11 @@ mm58174_start(nvr_t *nvr)
     /* Initialize the internal and chip times. */
     if (time_sync & TIME_SYNC_ENABLED) {
         /* Use the internal clock's time. */
+        if (time_keep_date) {
+            /* Keep the chip's own date. */
+            mm58174_time_get(nvr->regs, &tm);
+            nvr_time_set_date(&tm);
+        }
         nvr_time_get(&tm);
         mm58174_time_set(nvr->regs, &tm);
     } else {
@@ -403,6 +408,11 @@ mm58274_start(nvr_t *nvr)
     /* Initialize the internal and chip times. */
     if (time_sync & TIME_SYNC_ENABLED) {
         /* Use the internal clock's time. */
+        if (time_keep_date) {
+            /* Keep the chip's own date. */
+            mm58274_time_get(nvr->regs, &tm);
+            nvr_time_set_date(&tm);
+        }
         nvr_time_get(&tm);
         mm58274_time_set(nvr->regs, &tm);
     } else {
@@ -626,11 +636,7 @@ m24_kbd_write(uint16_t port, uint8_t val, void *priv)
         case 0x61:
             ppi.pb = val;
 
-            speaker_update();
-            speaker_gated  = val & 1;
-            speaker_enable = val & 2;
-            if (speaker_enable)
-                was_speaker_enable = 1;
+            speaker_set_input(val & 1, val & 2);
             pit_devs[0].set_gate(pit_devs[0].data, 2, val & 1);
             break;
 

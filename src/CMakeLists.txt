@@ -26,6 +26,9 @@ endif()
 
 add_executable(86Box
     86box.c
+    runctl.c
+    debugger.c
+    debugger_register.c
     config.c
     timer.c
     io.c
@@ -46,11 +49,21 @@ add_executable(86Box
     eisa.c
     mca.c
     usb.c
+    usb_audio.c
+    usb_card.c
+    usb_card_via.c
+    usb_dev.c
+    usb_flash.c
+    usb_hid.c
+    usb_hub.c
+    usb_legacy.c
+    usb_msd.c
     device.c
+    upi42.c
     nvr.c
     nvr_at.c
     nvr_ps2.c
-    machine_status.cpp
+    indicator.c
 )
 
 if(CMAKE_SYSTEM_NAME MATCHES "Linux")
@@ -75,7 +88,9 @@ if(AUTOMATION)
 endif()
 
 if(RELEASE)
-    add_compile_definitions(RELEASE_BUILD)
+    # Explicit Debug configurations retain diagnostics even in a release
+    # packaging checkout.
+    add_compile_definitions("$<$<NOT:$<CONFIG:Debug>>:RELEASE_BUILD>")
 endif()
 
 if(DYNAREC)
@@ -131,6 +146,7 @@ target_link_libraries(86Box
     cdrom
     rdisk
     mo
+    md
     hdd
     net
     print
@@ -223,6 +239,41 @@ if(WIN32 OR (APPLE AND CMAKE_MACOSX_BUNDLE))
 else()
     # On Linux we want to copy the binary to the `bin` folder.
     install(TARGETS 86Box)
+endif()
+
+if(APPLE AND CMAKE_MACOSX_BUNDLE)
+    # Ghostscript is dynamically loaded by the emulator. MacPorts and Homebrew
+    # both build it with --disable-compile-inits, so libgs looks for its
+    # PostScript resources at an absolute path from the build machine. Copy the
+    # resources to the bundle; prt_ps.c points Ghostscript at them at runtime.
+    find_library(GHOSTSCRIPT_LIBRARY NAMES gs)
+    if(GHOSTSCRIPT_LIBRARY)
+        # Resolve symlinks (Homebrew links into the Cellar), then go from lib/ to the prefix
+        get_filename_component(GHOSTSCRIPT_REALPATH "${GHOSTSCRIPT_LIBRARY}" REALPATH)
+        get_filename_component(GHOSTSCRIPT_PREFIX "${GHOSTSCRIPT_REALPATH}/../.." ABSOLUTE)
+
+        # The data directory is versioned or unversioned depending on the package
+        file(GLOB GHOSTSCRIPT_INIT
+            "${GHOSTSCRIPT_PREFIX}/share/ghostscript/*/Resource/Init/gs_init.ps"
+            "${GHOSTSCRIPT_PREFIX}/share/ghostscript/Resource/Init/gs_init.ps")
+
+        if(GHOSTSCRIPT_INIT)
+            list(GET GHOSTSCRIPT_INIT 0 GHOSTSCRIPT_INIT)
+            get_filename_component(GHOSTSCRIPT_DATA_DIR "${GHOSTSCRIPT_INIT}/../../.." ABSOLUTE)
+            message(STATUS "Ghostscript resources: ${GHOSTSCRIPT_DATA_DIR}")
+
+            foreach(GHOSTSCRIPT_SUBDIR Resource lib iccprofiles)
+                if(EXISTS "${GHOSTSCRIPT_DATA_DIR}/${GHOSTSCRIPT_SUBDIR}")
+                    install(DIRECTORY "${GHOSTSCRIPT_DATA_DIR}/${GHOSTSCRIPT_SUBDIR}"
+                        DESTINATION "86Box.app/Contents/Resources/ghostscript"
+                        COMPONENT Runtime)
+                endif()
+            endforeach()
+        else()
+            message(WARNING "Ghostscript resources not found under ${GHOSTSCRIPT_PREFIX}; "
+                            "PostScript to PDF conversion will not work in the app bundle")
+        endif()
+    endif()
 endif()
 
 if(CMAKE_SYSTEM_NAME MATCHES "Linux")

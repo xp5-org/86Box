@@ -62,6 +62,7 @@
  *
  *          Copyright 2026 skiretic.
  */
+#include <assert.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -114,6 +115,9 @@ rage128_gpu_mode(void)
 #    include <86box/plat.h>
 #    include <86box/vid_ati_rage128_gpu_spv.h>
 #    include <86box/vid_ati_rage128_gpu_comb.h>
+#    ifdef __APPLE__
+#        include <pthread/qos.h>
+#    endif
 
 /* Tester telemetry. With R128_GPU_TELEMETRY set, every line this file
    logs is also written to a telemetry file in the VM folder, flushed per
@@ -262,9 +266,11 @@ gpu_tel_close(void)
     }
 }
 
-/* The 64-bit fields of seg_span_t/seg_tri_t (edge functions, zline,
-   FOG_TABLE) are written as host words and read as uvec2 limbs, low
-   half first -- the whole record ABI is little-endian by construction. */
+/* The 64-bit fields of seg_tri_t (edge steps and plane seeds, the
+   depth step) are written as host words and read as uvec2 limbs, low
+   half first, and seg_draw_t packs the FOG_TABLE bytes four to a word,
+   entry 0 lowest -- the whole record ABI is little-endian by
+   construction. */
 #    if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) \
         && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
 #        error "rage128 GPU backend: the segment record ABI is little-endian only"
@@ -368,6 +374,7 @@ r128_unsetenv(const char *key)
         X(vkCreateCommandPool)                      \
         X(vkAllocateCommandBuffers)                 \
         X(vkCreateFence)                            \
+        X(vkCreateSemaphore)                        \
         X(vkCreateQueryPool)                        \
         X(vkBeginCommandBuffer)                     \
         X(vkCmdResetQueryPool)                      \
@@ -388,6 +395,7 @@ r128_unsetenv(const char *key)
         X(vkDeviceWaitIdle)                         \
         X(vkDestroyQueryPool)                       \
         X(vkDestroyFence)                           \
+        X(vkDestroySemaphore)                       \
         X(vkDestroyCommandPool)                     \
         X(vkDestroyDescriptorPool)                  \
         X(vkDestroyPipeline)                        \
@@ -524,6 +532,7 @@ r128_vk_load_instance(VkInstance inst)
 #    define vkCreateCommandPool                      r128_vk.vkCreateCommandPool
 #    define vkAllocateCommandBuffers                 r128_vk.vkAllocateCommandBuffers
 #    define vkCreateFence                            r128_vk.vkCreateFence
+#    define vkCreateSemaphore                        r128_vk.vkCreateSemaphore
 #    define vkCreateQueryPool                        r128_vk.vkCreateQueryPool
 #    define vkBeginCommandBuffer                     r128_vk.vkBeginCommandBuffer
 #    define vkCmdResetQueryPool                      r128_vk.vkCmdResetQueryPool
@@ -544,6 +553,7 @@ r128_vk_load_instance(VkInstance inst)
 #    define vkDeviceWaitIdle                         r128_vk.vkDeviceWaitIdle
 #    define vkDestroyQueryPool                       r128_vk.vkDestroyQueryPool
 #    define vkDestroyFence                           r128_vk.vkDestroyFence
+#    define vkDestroySemaphore                       r128_vk.vkDestroySemaphore
 #    define vkDestroyCommandPool                     r128_vk.vkDestroyCommandPool
 #    define vkDestroyDescriptorPool                  r128_vk.vkDestroyDescriptorPool
 #    define vkDestroyPipeline                        r128_vk.vkDestroyPipeline
@@ -608,12 +618,6 @@ r128_vk_load_instance(VkInstance inst)
 /* format fields only: this stage's texel format stays a runtime
    selector in the folded pipeline (off/dead stages, seed tuples) */
 #    define GPU_TUPLE_FMT_ANY 0xffffffffu
-/* z-ladder words per segment (u32 each; a table-fog pixel takes two: the
-   rung and the fog fraction). Raising this together with GPU_SPAN_CAP
-   lets segments grow, but the host-side leveling in gpu_batch_row is
-   quadratic in spans per row, so its cost grows faster than the GPU
-   wait shrinks. */
-#    define GPU_PX_CAP (8u << 20)
 /* Serial (self-aliasing) draws run one lane in one workgroup, measured
    at about 17 us per pixel on an Apple M1 Pro, so this cap holds one
    such draw to about a quarter second of GPU time. A larger alias draw
@@ -629,16 +633,39 @@ r128_vk_load_instance(VkInstance inst)
    ifaca, x}, where x is the texture-lighting word in stage 0 and unused
    in stage 1. */
 typedef struct seg_span_t {
-    int64_t  e0, e1, e2;
-    uint64_t zline;
-    int32_t  x0, x1, py, tri;
-    uint32_t drow, zrow, px_base, pad1;
+    /* x0 | (x1 - x0) << 14 | 32-bit edge flag << 31, and py | tri << 14
+       (gpu_span_pack) */
+    uint32_t xw, pt;
+    uint32_t drow, zrow;
 } seg_span_t;
 
+/* The values that change from one triangle to the next; draw indexes
+   the triangle's seg_draw_t. */
 typedef struct seg_tri_t {
     int64_t  e0dxi, e1dxi, e2dxi;
-    uint64_t dZdx;
-    float    invs, lod_bias;
+    int64_t  dZdx; /* per-pixel step of the fixed-point depth */
+    /* plane seeds: the values at pixel (0, 0) and the per-row steps */
+    int64_t  e0o, e1o, e2o;
+    int64_t  e0dyi, e1dyi, e2dyi;
+    int64_t  zo, dzy;
+    float    invs;
+    uint32_t draw;
+    float    vca[4], vcb[4], vcc[4];
+    float    sta, stb, stc, tta, ttb, ttc;
+    float    s2a, s2b, s2c, t2a, t2b, t2c;
+    float    arhw, brhw, crhw;
+    float    dSdx, dSdy, dTdx, dTdy, dWdx, dWdy;
+    float    dS2dx, dS2dy, dT2dx, dT2dy;
+    /* the secondary stage's own W per vertex and its screen gradients */
+    float    a2rhw, b2rhw, c2rhw, dW2dx, dW2dy;
+    float    spa[3], spb[3], spc[3];
+    float    fga, fgb, fgc;
+} seg_tri_t;
+
+/* The draw state the triangles of a draw share. A segment holds one
+   record per run of triangles with identical state (gpu_draw_append). */
+typedef struct seg_draw_t {
+    float    lod_bias;
     float    texw0, texh0, texw1, texh1;
     uint32_t zfn, z_wr;
     uint32_t atest_en, atest_fn, atest_ref;
@@ -646,17 +673,9 @@ typedef struct seg_tri_t {
     uint32_t aux_cntl;
     int32_t  aux_x0[3], aux_x1[3], aux_y0[3], aux_y1[3];
     float    cc[4];
-    float    vca[4], vcb[4], vcc[4];
-    float    sta, stb, stc, tta, ttb, ttc;
-    float    s2a, s2b, s2c, t2a, t2b, t2c;
-    float    arhw, brhw, crhw;
-    float    dSdx, dSdy, dTdx, dTdy, dWdx, dWdy;
-    float    dS2dx, dS2dy, dT2dx, dT2dy;
-    /* the secondary stage's own W per vertex and its screen gradients,
-       with its perspective enable and whether that W is the vertex
-       rhw2 (SEC_SRC_SEL_W); see sec_persp_diff and sel_w in
+    /* the secondary stage's perspective enable and whether its W is
+       the vertex rhw2 (SEC_SRC_SEL_W); see sec_persp_diff and sel_w in
        r3d_draw_state_derive */
-    float    a2rhw, b2rhw, c2rhw, dW2dx, dW2dy;
     uint32_t persp2, sel_w, stip_en;
     uint32_t sec_sel, need_lod2;
     int32_t  top0, top1;
@@ -666,24 +685,53 @@ typedef struct seg_tri_t {
     uint32_t slot1[44];
     uint32_t dst_dt, wmask, dither, persp;
     uint32_t zbpp, zshift, sten_ctl, sten_rm;
-    float    spa[3], spb[3], spc[3];
     uint32_t spec_en;
-    float    fga, fgb, fgc;
     float    fogr, fogg, fogb;
     uint32_t fog_en, ftab_en;
     uint32_t ck3d_clr, ck3d_msk, ckc_clr, ckc_msk;
     uint32_t ck_ctl, pal_base;
     uint32_t fog_table[64]; /* FOG_TABLE snapshot, packed little-endian */
     uint32_t stipple[32];
-} seg_tri_t;
+} seg_draw_t;
 
-_Static_assert(sizeof(seg_span_t) == 64, "span layout drift");
-_Static_assert(sizeof(seg_tri_t) == 1344, "tri layout drift");
-_Static_assert(offsetof(seg_tri_t, stip_en) == 332, "tri layout drift");
-_Static_assert(offsetof(seg_tri_t, stipple) == 1216, "tri layout drift");
-_Static_assert(offsetof(seg_tri_t, cc) == 140, "tri layout drift");
-_Static_assert(offsetof(seg_tri_t, st_cfg) == 352, "tri layout drift");
-_Static_assert(offsetof(seg_tri_t, slot0) == 480, "tri layout drift");
+_Static_assert(sizeof(seg_span_t) == 16, "span layout drift");
+_Static_assert(sizeof(seg_tri_t) == 320, "tri layout drift");
+_Static_assert(offsetof(seg_tri_t, vca) == 104, "tri layout drift");
+_Static_assert(offsetof(seg_tri_t, spa) == 272, "tri layout drift");
+_Static_assert(sizeof(seg_draw_t) == 1092, "draw layout drift");
+_Static_assert(offsetof(seg_draw_t, cc) == 104, "draw layout drift");
+_Static_assert(offsetof(seg_draw_t, st_cfg) == 148, "draw layout drift");
+_Static_assert(offsetof(seg_draw_t, slot0) == 276, "draw layout drift");
+_Static_assert(offsetof(seg_draw_t, stipple) == 964, "draw layout drift");
+/* The packed span fields: x0 and py in 14 bits (a scissor coordinate is
+   14 bits wide, RRG: SC_BOTTOM_RIGHT, p. 3-162 / PDF 180, and the row
+   cap covers the same range), the width less one in 8 bits (a span is
+   at most 256 pixels), the tiled-row flags (GPU_SPAN_CTILED and
+   GPU_SPAN_ZTILED) and the triangle index in 13 bits. */
+_Static_assert(GPU_ROW_CAP <= (1u << 14), "span py overflows its field");
+_Static_assert(GPU_TRI_CAP <= (1u << 18), "span tri overflows its field");
+
+/* A span on a tiled color or depth target covers its whole row: drow or
+   zrow holds the row's base inside its tile row, and the kernel adds the
+   tile column offset per pixel (row_xoff in the seg kernel). */
+#    define GPU_SPAN_CTILED 0x00400000u
+#    define GPU_SPAN_ZTILED 0x00800000u
+
+static inline void
+gpu_span_pack(seg_span_t *s, int32_t x0, int32_t x1, int32_t py, int32_t tri,
+              int edge32, uint32_t tiled)
+{
+    s->xw = ((uint32_t) x0 & 0x3fffu) | (((uint32_t) (x1 - x0) & 0xffu) << 14)
+        | tiled | (edge32 ? 0x80000000u : 0u);
+    s->pt = ((uint32_t) py & 0x3fffu) | ((uint32_t) tri << 14);
+}
+
+/* pixels in the span */
+static inline uint32_t
+gpu_span_len(const seg_span_t *s)
+{
+    return ((s->xw >> 14) & 0xffu) + 1u;
+}
 /* a batch slot packs span index << 8 | pixel offset, and 0xffffffff is
    the idle marker: the span index must fit in 24 bits, and then no
    packed slot can equal the marker (the offset's low bits are 0 or the
@@ -716,7 +764,61 @@ typedef struct seg_run_t {
        cannot alias the vram import), q from every resident mip slot of
        every draw in the run */
     uint32_t c0, c1, z0, z1, q0, q1;
+    /* opened by a run break (a queued 2D op ordered after the runs
+       before it), so it never merges into the run before it
+       (gpu_runs_compact) */
+    uint32_t brk;
 } seg_run_t;
+
+/* The leveler's scratch and its profile counters (gpu_batch_row), over
+   the backend's own arrays. */
+typedef struct gpu_lvctx_t {
+    uint32_t *lvl, *bylv, *lvcnt;
+    uint32_t *lv_c0, *lv_c1, *lv_z0, *lv_z1;
+    uint64_t  pr_sort_level_ns, pr_sort_emit_ns, pr_sort_rows, pr_lvpairs;
+    uint64_t  pr_lvbin_rows[GPU_LVBINS], pr_lvbin_pairs[GPU_LVBINS];
+    uint64_t  pr_lvbin_ns[GPU_LVBINS];
+    uint64_t  pr_lv_rows_cls[3], pr_lv_pairs_cls[3];
+    uint64_t  pr_lvl, pr_slots;
+    uint32_t  pr_row_nlv;
+} gpu_lvctx_t;
+
+/* A span's color and z byte ranges (r128_gpu_t bb_of). */
+typedef struct gpu_bb_t {
+    uint32_t c0, c1, z0, z1;
+} gpu_bb_t;
+
+/* A run whose first span is not yet known: runs open at admission and
+   learn their span start when their first primitive is captured. */
+#    define GPU_SPAN_UNSET 0xffffffffu
+
+/* One run as the capture fills it: its span range (s0 GPU_SPAN_UNSET
+   until a primitive of the run is captured) and the bounds of the spans
+   it holds, folded into the segment's run at the flush
+   (gpu_cap_merge). */
+typedef struct gpu_wrun_t {
+    uint32_t s0, s1;
+    int32_t  pymin, pymax;
+    uint32_t c0, c1, z0, z1;
+    uint32_t rowalias;
+} gpu_wrun_t;
+
+/* The span capture's state. Admission captures each accepted primitive
+   at once, on the submit thread: the walk of rage128_3d_tri or
+   rage128_3d_line with rage128_gpu_capture_span as its row callback
+   appends the primitive's spans at nsp, so the spans of the segment lie
+   in capture order, which is the interpreter's pixel order. */
+typedef struct gpu_capw_t {
+    uint32_t   nsp;      /* spans captured in the open segment */
+    int32_t    cur_tri;  /* triangle record of the primitive being
+                            captured, -1 until its first span */
+    int        spanned;  /* the primitive being captured has a span */
+    uint32_t   cap_run, cap_draw;
+    gpu_wrun_t run[GPU_RUN_CAP];
+    /* a store of the open segment reached past the top of VRAM (the
+       copy-back's guard word), folded into the segment at the flush */
+    int        bk_guard;
+} gpu_capw_t;
 
 /* one recorded dispatch at flush time */
 typedef struct gpu_disp_t {
@@ -828,10 +930,18 @@ typedef struct gpu_fill_t {
     uint32_t addr, pitch, len, rows, color;
     uint32_t src, spitch;
     uint8_t  kind, bar;
-    /* mid: -1 = head-of-segment op. >= 0 = a host-data store into bytes
-       the segment's earlier draws sample: recorded into the mirror
-       between run mid-1 and run mid (stream order, no split) and into
-       the import after the mirror-back. kind 1, mirror on only. */
+    /* pre: with mid >= 0, the op writes the import before the
+       mirror-back instead of after it (see mid). */
+    uint8_t pre;
+    /* mid: -1 = head-of-segment op. >= 0 = an op ordered after the
+       segment's earlier draws, mirror on only: recorded into the mirror
+       between run mid-1 and run mid (stream order, no split). With pre
+       clear it is a host-data store into bytes those draws only sample
+       (kind 1), written into the import after the mirror-back. With pre
+       set it is a solid fill or a broadcast of staged fill bytes (kind 0
+       or 1) into bytes those draws may also store, written into the
+       import after the mirror-down and before the mirror-back, so the
+       mirror-back's copy of every drawn cell carries the final bytes. */
     int32_t mid;
 } gpu_fill_t;
 
@@ -839,7 +949,12 @@ typedef struct gpu_fill_t {
    read (both hi-exclusive; empty = lo > hi). Staging-ring bytes are not
    VRAM and do not appear: the staged reservation protocol (write-once
    before queue, drain-all on wrap) plus the forced bar on a bounce's
-   second hop order them. */
+   second hop order them. Every interval is widened to whole 32-bit
+   words. The two compute kernels work a word at a time: at a row's
+   first and last word they load the word and store it back with the
+   bytes outside the row unchanged, so an op that only shares a word
+   with another one has to be ordered against it like an op that
+   shares bytes. */
 static void
 gpu_fill_vranges(const gpu_fill_t *f, uint64_t *wlo, uint64_t *whi,
                  uint64_t *rlo, uint64_t *rhi)
@@ -854,21 +969,21 @@ gpu_fill_vranges(const gpu_fill_t *f, uint64_t *wlo, uint64_t *whi,
     switch (f->kind) {
         case 0:
         case 1:
-            *wlo = f->addr;
-            *whi = f->addr + wext;
+            *wlo = f->addr & ~3ull;
+            *whi = (f->addr + wext + 3u) & ~3ull;
             break;
         case 2:
-            *wlo = f->addr;
-            *whi = f->addr + wext;
-            *rlo = f->src;
-            *rhi = f->src + rext;
+            *wlo = f->addr & ~3ull;
+            *whi = (f->addr + wext + 3u) & ~3ull;
+            *rlo = f->src & ~3ull;
+            *rhi = (f->src + rext + 3u) & ~3ull;
             break;
         case 3:
-            *rlo = f->src;
-            *rhi = f->src + rext;
+            *rlo = f->src & ~3ull;
+            *rhi = (f->src + rext + 3u) & ~3ull;
             break;
         case 4:
-            /* RMW reads and writes the dst window (rows rounded to words) */
+            /* RMW reads and writes the dst window */
             *wlo = f->addr & ~3ull;
             *whi = (f->addr + wext + 3u) & ~3ull;
             *rlo = *wlo;
@@ -940,6 +1055,11 @@ typedef struct r128_gpu_buf_t {
 
 typedef struct gpu_slot_t {
     VkCommandBuffer cb;
+    /* the slot's copy-queue batch (mirror back, tail fills, audit copy)
+       when the backend has a copy queue; VK_NULL_HANDLE otherwise */
+    VkCommandBuffer xcb;
+    /* signals when the slot's last submitted batch completes; with a copy
+       queue that batch waits for the other, so one fence covers both */
     VkFence         fence;
     /* guards vkWaitForFences/vkResetFences on this fence: retirement
        (submit thread) vs the read-path fence wait (CPU thread) */
@@ -951,7 +1071,20 @@ typedef struct gpu_slot_t {
     atomic_int      fence_seen;
     VkQueryPool     tqpool;
     VkDescriptorSet dset;
-    r128_gpu_buf_t  b_rows, b_order, b_spans, b_tris, b_lad, b_pal;
+    r128_gpu_buf_t  b_rows, b_order, b_spans, b_tris, b_draws, b_pal;
+    /* Device-local copies of the five record buffers, which the kernels
+       read when the backend has them (rec_dev). The CPU builds and reads
+       records in the host buffers above; each submit copies the bytes
+       its segment used across (up_rows_b and up_ord_b: the row pairs and
+       slot words written; spans, triangles and draws are counted in
+       nspans, ntris and ndraws). Every lane of a workgroup reads its
+       slot word, span, triangle and draw fields, so reading them over the
+       bus from host memory would cross it once per lane group instead of
+       once per submit. */
+    r128_gpu_buf_t  d_rows, d_order, d_spans, d_tris, d_draws;
+    uint32_t        up_rows_b, up_ord_b;
+    /* the copy-queue batch that uploads them, ahead of the kernels */
+    VkCommandBuffer ucb;
     uint32_t        c_lo, c_hi, z_lo, z_hi, q_lo, q_hi, r_lo, r_hi,
         f_lo, f_hi;
     /* the exact texture ranges behind q_lo/q_hi (the exact texture range
@@ -968,6 +1101,8 @@ typedef struct gpu_slot_t {
     int      fq_ovf;
     uint64_t seq;
     int      timestamped;
+    /* valid timestamp bits of the queue that wrote stamps 5 and 4 */
+    uint32_t tq_bk_bits;
     /* segment samples staged texels: the arena must not recycle or move
        until this slot retires (submit thread only, like build_slot) */
     int stage_ref;
@@ -1006,21 +1141,81 @@ typedef struct gpu_snap_t {
 } gpu_snap_t;
 
 typedef struct r128_gpu_t {
+    /* The hazard summary, first so that the aperture handlers reach it
+       through dev->gpu alone (the summary struct in vid_ati_rage128.h).
+       sub_st / sub_all: one interval over the hull ranges of every
+       submitted slot, sub_st over the c, z and f hulls, sub_all over
+       those and the q and r hulls. Widened BEFORE a slot's submitted
+       flag rises and rebuilt only AFTER it clears, under sub_mtx, so
+       while a slot is submitted each of its hulls lies inside the
+       interval, and a range that misses the interval misses every slot
+       the scan would find. A slot whose work has finished keeps its
+       ranges until it is retired; with nothing submitting (a DOS program
+       after Windows) that may be never, and this test is what keeps the
+       twelve-slot scan off every guest store there.
+       pnd_st / pnd_all: the same over the pending accumulation's c, z, f
+       and q, r hulls. Every hull widening widens these first, on the same
+       thread (the one submitter: the CCE thread, or the CPU thread once
+       it has quiesced the CCE), and rng_reset empties them after the
+       hulls with a release store. So whenever a hull holds a byte, the
+       summary does too, and a range that misses the summary misses every
+       pending test. */
+    struct rage128_gpu_hull hull;
     int verify, async;
     int fold_en; /* 0 = R128_GPU_FOLD=0, uber-only diagnostic mode */
     /* VRAM mirror: the seg kernels address a device-local copy of VRAM
-       instead of the host-pointer import. Each segment copies its
-       touched color/z/texture byte ranges down before the dispatches
-       and the color/z ranges back after, outside the ladder/shade
-       timestamps, so the import stays the only authoritative copy for
-       every other consumer. The reason is shader speed: measured on an
-       NVIDIA RTX 5070 under Windows, shading from the imported host
-       pointer took 20.7 ns per pixel and from device-local memory
-       1.6 ns. mirror_en clears only when the allocation fails. */
+       instead of the host-pointer import. The reason is shader speed:
+       measured on an NVIDIA RTX 5070 under Windows, shading from the
+       imported host pointer took 20.7 ns per pixel and from
+       device-local memory 1.6 ns. mirror_en clears only when the
+       allocation fails.
+
+       The import stays complete at every fence: once a segment's fence
+       has signaled, every byte its kernels stored is in svga.vram too,
+       so no host-side reader needs to know the mirror exists. Each
+       segment copies into the mirror only the pages of its color, depth
+       and texture ranges that the host-newer map (dev->vram_hnew) marks,
+       and back out only the 256-byte cells its spans can store (bk_*,
+       filled by the span capture). On a discrete card both copies cross
+       the bus, so copying unchanged bytes is what this keeps to a
+       minimum. */
     int            mirror_en;
     VkBuffer       mirror_buf;
     VkDeviceMemory mirror_mem;
     VkDeviceSize   mirror_cap;
+    /* Store cells of the segment being captured: one bit per 256-byte
+       cell, 16 per 4 KB page in bk_cell, and one bit per page that has
+       any in bk_pg, so the walk at dispatch and the reset visit only
+       touched pages. bk_guard: a store reached past the top of VRAM
+       into the 4-byte guard. Submit thread only, like the rest of the
+       accumulation. */
+    uint16_t     *bk_cell;
+    uint64_t     *bk_pg;
+    uint32_t      bk_npages;
+    int           bk_guard;
+    /* Carried cells: the store cells of submits of the open segment that
+       ended at a cadence point without a mirror-back (gpu_flush_body),
+       in the bk_cell / bk_pg layout, with the color and depth hulls they
+       lie in. The mirror holds those bytes newer than the import until
+       the segment's real end merges them back into bk_cell before its
+       mirror-back. bkc_on: some cell is carried. Submit thread only. */
+    uint16_t     *bkc_cell;
+    uint64_t     *bkc_pg;
+    int           bkc_on, bkc_guard;
+    uint32_t      bkc_clo, bkc_chi, bkc_zlo, bkc_zhi;
+    /* region list for one mirror copy, bk_npages * 18 + 2 entries */
+    VkBufferCopy *mir_rc;
+    /* fills[] index up to which gpu_disp_runs recorded the mid fills
+       into the mirror; a mid fill at or past it reaches only the import */
+    uint32_t mid_mirrored;
+    /* R128_GPU_MIRROR_AUDIT: after each submit's fence, copy the whole
+       mirror out and compare it with svga.vram on every page the map
+       calls clean. A diagnostic for the replay rig: a guest store that
+       lands between the fence and the compare would read as a false
+       difference in a running VM. */
+    int            mir_audit;
+    r128_gpu_buf_t audit_buf;
+    uint64_t       st_audit_pages, st_audit_bytes, st_audit_bad;
 
     /* Vulkan objects shared by all in-flight segment slots */
     VkInstance            inst;
@@ -1029,6 +1224,32 @@ typedef struct r128_gpu_t {
     VkQueue               queue;
     uint32_t              qfam;
     VkCommandPool         pool;
+    /* Copy queue. On a discrete card the copies between the mirror and
+       the import cross the bus, and on the kernels' queue they keep the
+       host's 3D engine busy while they do. A family that offers transfer
+       but neither graphics nor compute is a separate copy engine (a DMA
+       engine), so the record uploads, the mirror back, the tail fills
+       and the present snapshots go there. xfam is ~0u when there is no such family or
+       no timeline semaphore support, and then everything stays on queue.
+       fams[] lists the two families for buffers shared between them.
+
+       Order: every batch on either queue waits for the timeline value
+       the batch submitted before it signaled, and signals the next one,
+       so the batches run in submission order, which queue_mtx already
+       serializes. The wait carries the memory dependency between queues
+       that a pipeline barrier cannot. tl_val is the last value signaled;
+       queue_mtx guards it. */
+    VkQueue               xqueue;
+    uint32_t              xfam, xtqbits;
+    uint32_t              fams[2];
+    VkCommandPool         xpool;
+    VkSemaphore           tl_sem;
+    uint64_t              tl_val;
+    /* the kernels read the slots' device-local record copies; 0 when
+       they could not be allocated, and the kernels read the host
+       buffers instead. rec_up_bytes: bytes uploaded, for the close log */
+    int                   rec_dev;
+    uint64_t              rec_up_bytes;
     uint32_t              tqbits, max_wg_x;
     float                 tqperiod;
     VkDescriptorPool      dpool;
@@ -1040,13 +1261,30 @@ typedef struct r128_gpu_t {
        an aliasing draw takes the CPU fallback (counted, correct). */
     VkPipeline pipes_serial[GPU_KERNELS];
     atomic_int serial_ready;
-    VkPipeline lad_pipe; /* z-ladder pre-pass */
     /* generic 2D RMW op: own 2-binding layout + 28-byte push range so
        the shared seg ABI (and its warm Metal cache) is untouched */
     VkPipeline            rmw_pipe;
     VkDescriptorSetLayout rmw_dsl;
     VkPipelineLayout      rmw_plyt;
     VkDescriptorSet       rmw_dset;
+    /* 2D rectangle fill and copy kernel (vid_ati_rage128_gpu_r2d.comp):
+       its own 3-binding layout and 32-byte push range, for the same
+       reason. r2d_en is decided while the backend starts and never
+       changes afterwards: gpu_pipelines_create sets it when the staging
+       ring the kernel binds exists and the layouts and the pipeline
+       were created, and gpu_dsets_create clears it again when the
+       kernel's descriptor set cannot be allocated. The four handles
+       hold either a created object or the null handle. The head block
+       of a submit, where gpu_disp_fills records the dispatches, is
+       always recorded into the slot's command buffer for the queue
+       that runs the shading kernels, so a host whose copy batch sits
+       on a queue family without compute needs no further test. With
+       r2d_en clear every queued op keeps its buffer commands. */
+    VkPipeline            r2d_pipe;
+    VkDescriptorSetLayout r2d_dsl;
+    VkPipelineLayout      r2d_plyt;
+    VkDescriptorSet       r2d_dset;
+    int                   r2d_en;
     /* OV0 overlay compose: its own 2-binding layout, push block and
        command pool (the shared pool records on the CCE thread; this
        command buffer records on the vsync thread), and a fence created
@@ -1072,6 +1310,9 @@ typedef struct r128_gpu_t {
        reach a flush. Nested flushes are normal -- a stage write-back
        quiesces from inside one. */
     pthread_mutex_t flush_mtx;
+    /* Orders the changes of sub_st / sub_all: a dispatch's widening
+       together with its submitted store, and a retirement's rebuild. */
+    pthread_mutex_t sub_mtx;
     VkPipelineCache pcache;   /* persisted across sessions */
     VkShaderModule  seg_sm;   /* kept alive for lazy folded compiles */
     VkBuffer        vram_buf; /* imported svga.vram */
@@ -1101,7 +1342,11 @@ typedef struct r128_gpu_t {
     _Atomic uint64_t flip_seq;
 
     /* segment accumulation (CCE/submit thread) */
-    uint32_t nspans, ntris, seg_px;
+    uint32_t nspans, ntris, ndraws;
+    /* The draw record last appended this segment (valid while ndraws is
+       nonzero). The comparison reads this copy, not the host buffer,
+       which may be write-combined memory that is slow to read back. */
+    seg_draw_t draw_last;
     /* deferred 2D solid fills, always recorded ahead of this segment's
        dispatches (a fill arriving with spans pending splits the segment
        first, so within any one submit every fill precedes every span) */
@@ -1119,6 +1364,43 @@ typedef struct r128_gpu_t {
     int32_t  cur_kernel; /* kernel id of the draw in flight */
     int32_t  cur_tuple;  /* interned combine tuple of the draw in flight */
     int32_t  cur_serial; /* draw in flight is a serialized alias draw */
+    /* The span capture (gpu_capw_t). */
+    gpu_capw_t             cw;
+    /* Palette snapshots counted over the segment's primitives with a
+       span, in capture order: one when a palette draw's tex_pal_gen
+       differs from the last one counted (or none is counted yet). The
+       palette cap counts these. */
+    uint32_t               npal_span, palgen_span;
+    gpu_lvctx_t            lc0;     /* the leveler's context */
+    /* Segment generation: incremented whenever the segment's 3D records
+       are dropped (submit or abandon), so a record derived for one
+       segment is never reused in the next. */
+    uint32_t seg_gen;
+    /* What admission derives from a draw's state once instead of per
+       primitive (gpu_adm_draw). The first half depends on the state
+       alone and lives as long as the draw; the second half (seg_*)
+       names records in the open segment and lives as long as both. */
+    struct {
+        const rage128_raster_state_t *rs;
+        uint32_t                      seq;
+        int                           valid;
+        int                           kern;     /* gpu_state_kernel, -1 = refused */
+        int32_t                       tup;      /* folded-pipeline tuple, when tup_ok */
+        int                           tup_ok;
+        int                           agp[2];   /* stage's hull starts in AGP memory */
+        int                           odd_c, odd_z;
+        int                           q_on[2];  /* stage feeds the texture hull */
+        int                           stg_all[2]; /* every level it reaches is staged */
+        uint32_t                      qlo[2], qhi[2];
+        int                           smip;     /* some sampled slot is staged */
+        r3d_stage_desc_t              sd0, sd1; /* resolved slots */
+        int                           seg_valid;
+        uint32_t                      seg_gen;
+        uint32_t                      draw_idx; /* the draw record in the segment */
+        int                           seg_rec;  /* draw record taken */
+        uint32_t                      texr_run; /* run its texture ranges went to */
+        int                           texr_ok;
+    } adm;
 
     /* combine-tuple interning (CCE/submit thread) */
     gpu_tuple_t *tuples; /* GPU_TUPLE_CAP entries */
@@ -1163,7 +1445,9 @@ typedef struct r128_gpu_t {
     int             lq_nthr;
     seg_run_t       runs[GPU_RUN_CAP];
     uint32_t        nruns;
-    uint16_t        py_of[GPU_SPAN_CAP]; /* host shadow of span py, for the sort */
+    /* The span-indexed host tables below hold GPU_SPAN_CAP entries
+       (gpu_capw_setup allocates them). */
+    uint16_t       *py_of; /* host shadow of span py, for the sort */
     /* host shadow of each span's color/z byte ranges in the address
        space the kernel stores to (capture_span_class; hi exclusive;
        z0==z1 = no z cell). The leveler's O(n^2) pair loop reads these
@@ -1171,9 +1455,7 @@ typedef struct r128_gpu_t {
        are slow for the host to read. A row base is below the VRAM size
        or a bit-31 arena offset, and x is bounded by the scissor, so a
        range end cannot wrap past 32 bits and read as empty. */
-    struct {
-        uint32_t c0, c1, z0, z1;
-    } bb_of[GPU_SPAN_CAP];
+    gpu_bb_t *bb_of;
     /* commutative-stencil class per span: 0 = not in the class, else
        the draw's stencil function and operations with the Z cell
        layout (bit 0 is set when stencil is on, so it is nonzero). Two
@@ -1186,8 +1468,8 @@ typedef struct r128_gpu_t {
        depth read sees the other's stencil write, so they are ordered
        like any other pair. The test here must match s_atomic in the seg
        kernel. */
-    uint32_t sctl_of[GPU_SPAN_CAP];
-    uint32_t srm_of[GPU_SPAN_CAP];
+    uint32_t *sctl_of;
+    uint32_t *srm_of;
     /* sort -> batch handoff: ord = spans row-major in draw order,
        beg = each row's first index into it */
     uint32_t ord[GPU_SPAN_CAP];
@@ -1351,8 +1633,12 @@ typedef struct r128_gpu_t {
     uint32_t v_save_cap;
 
     /* stats */
+    /* st_carry: submits that ended at a cadence point and left the
+       segment open (gpu_flush_body); st_segments counts them too */
     uint64_t st_segments, st_runs, st_spans, st_tris, st_fallback,
-        st_flush[GF_CAUSES];
+        st_flush[GF_CAUSES], st_carry;
+    /* draw records appended (seg_draw_t), against st_tris */
+    uint64_t st_draws;
     uint64_t st_verify_seg, st_verify_bad;
     int      rejects_logged;
     /* Reject-shape tally: one bump per FAILED predicate per rejected
@@ -1371,8 +1657,10 @@ typedef struct r128_gpu_t {
     /* tris writing a staged (AGP) color / Z render target */
     uint64_t st_cov_cstg, st_cov_zstg;
     uint64_t st_cov_affine; /* textured tris with the persp divide off  */
-    /* line/point primitives routed through the tri decomposition; gpu =
-       both half-tris captured, cpu = at least one half fell back */
+    /* line and point submits by outcome, [1] on the GPU lane and [0] on
+       the CPU: a line is one draw record walked by the line rasterizer;
+       a point is the interpreter's two triangles, [1] when both were
+       captured and [0] when at least one fell back */
     uint64_t st_cov_line[2], st_cov_point[2];
     uint64_t st_cov_affine_lod; /* affine tris that also consume per-pixel
                                    LOD (raw screen-space gradients) */
@@ -1410,8 +1698,8 @@ typedef struct r128_gpu_t {
     uint64_t pr_ftl_max_period, pr_ftl_max_fence, pr_ftl_max_idle;
     uint64_t pr_ftl_max_draw;
     /* Capture shape (prof only): rows that survive the early-out, pixels
-       walked at the clip seed (the dependent double-add chain that steps
-       zline from the bounding-box edge to the covered edge) and total
+       walked at the clip seed (the edge-value step from the bounding-box
+       edge to the covered edge) and total
        bounding-box row width. capture_span is called per row, far too
        often to time with a clock, so these counts are kept instead. */
     uint64_t pr_cap_rows, pr_cap_lo, pr_cap_bbox;
@@ -1463,9 +1751,10 @@ typedef struct r128_gpu_t {
     uint64_t pr_2d_tag_ns[GPU_2D_TAGS], pr_int_2d_tag_ns[GPU_2D_TAGS];
     uint64_t pr_int_submits, pr_int_chained;
     uint64_t pr_int_tsc, pr_int_polls, pr_int_cce_ns;
-    /* per-segment cost split at interval start: GPU ladder vs mirror
-       copies, host capture/sort/record -- names which side saturates
-       when submits/s spike */
+    /* per-segment cost split at interval start: GPU timestamps 0 -> 1
+       (an empty interval; the lad= field) vs mirror copies, host
+       capture/sort/record -- names which side saturates when submits/s
+       spike */
     uint64_t pr_int_lad_ns, pr_int_mir_ns, pr_int_mir_bytes;
     uint64_t pr_int_cap_ns, pr_int_sort_ns, pr_int_rec_ns;
     uint32_t pr_int_max_inflight;
@@ -1494,7 +1783,11 @@ typedef struct r128_gpu_t {
     uint64_t pr_lvl, pr_slots, pr_px_k[GPU_KERNELS], pr_px_zless;
     uint64_t pr_dbar, pr_delide, pr_dtex;
     uint64_t pr_gpu_lad_ns, pr_gpu_shade_ns, pr_gpu_seg;
-    uint64_t pr_gpu_mirror_ns, pr_mirror_bytes; /* mirror probe copies */
+    uint64_t pr_gpu_mirror_ns, pr_mirror_bytes; /* mirror copies, both ways */
+    /* bus bytes by stream: mirror down and back (their sum is
+       pr_mirror_bytes), queued 2D ops that store into the import, and
+       present snapshot copies (import to import, so read and written) */
+    uint64_t pr_mir_dn_bytes, pr_mir_bk_bytes, pr_q2d_bytes, pr_snap_bytes;
     uint64_t pr_rows_k[GPU_KERNELS], pr_erows_k[GPU_KERNELS];
     uint64_t pr_bat_k[GPU_KERNELS], pr_ebat_k[GPU_KERNELS];
     uint64_t pr_epx_k[GPU_KERNELS], pr_runs_k[GPU_KERNELS];
@@ -1520,16 +1813,25 @@ typedef struct r128_gpu_t {
     uint64_t dry_spans, dry_px;
     /* per-site split of the two alias rejects feeding st_fallback:
        [0] = color/z cross-alias, [1] = render-to-texture self-sample.
-       ser = draws kept on GPU by the serial path instead. */
+       ser = draws kept on GPU by the serial path instead. stg = draws
+       that sample their own bytes only through staged levels and run
+       parallel. */
     uint64_t st_alias_rej[2], st_alias_ser[2];
+    uint64_t st_alias_stg;
+    /* texture stagings that waited for GPU stores into their source */
+    uint64_t st_stage_rd_wait;
     /* accepted draws on the straddling-cell path (odd dst/z offset) */
     uint64_t st_odd_c, st_odd_z;
     /* runs flagged row-alias: a span reached past the surface pitch
        (capture_run_bounds) */
     uint64_t st_rowalias;
-    /* shape split of st_fallback: line/point submits have no GPU path
-       and always route through the guard; the tri-shaped remainder is
-       kern<0 + toobig + alias rejects */
+    /* shape split of st_fallback: lines the GPU lane refused (a line is
+       one draw record walked by the line rasterizer, and a refused one
+       is drawn by the CPU line walk) and points that reached the guard
+       as points, which none does: a point goes through the triangle
+       path as its two triangles (gpu_submit_prim_tris), so a refused
+       point counts as triangles and st_fb_point stays 0. The tri-shaped
+       remainder is kern<0 + toobig + alias rejects. */
     uint64_t st_fb_line, st_fb_point;
     /* row-span width shape: wide = parent rows wider than the 256px
        workgroup chunk, px = their pixel share of st_px_total */
@@ -1541,9 +1843,10 @@ typedef struct r128_gpu_t {
        bounced to the CPU walk (AGP or wrapped range, or no staging
        space for the resolved bytes), bad = verify2d
        bytes that did not match the broadcast color; tiled = rects of
-       those queued over a tiled dst as tile-layout pieces */
+       those queued over a tiled dst as tile-layout pieces; pre = rects
+       ordered after the pending draws instead of splitting the segment */
     uint64_t st_fill_rects, st_fill_rows, st_fill_px, st_fill_cpu, st_fill_bad,
-        st_fill_tiled;
+        st_fill_tiled, st_fill_pre;
     uint64_t st_fill_cpu_r[2]; /* 0 AGP or wrap, 1 staging is NULL */
     uint64_t st_fill_skip[5];  /* rop, wmask, aux, pattern, cca */
     /* mono-expand queue: runs = leave-alone set-bit run fills, orects =
@@ -1594,6 +1897,10 @@ typedef struct r128_gpu_t {
     uint32_t       stage2d_head;
     int            stage2d_ok;
     uint64_t       st_2ds_bytes, st_2ds_recycles, st_2ds_full;
+    /* What gpu_disp_fills recorded for the queued head ops: buffer fill
+       and copy commands, the regions of those copy commands, and
+       dispatches of the rectangle kernel. Written with flush_mtx held. */
+    uint64_t       st_q2d_cmds, st_q2d_regions, st_q2d_disp;
     uint64_t       st_reaped;
     /* present snapshots */
     gpu_snap_t  snaps[GPU_SNAPS];
@@ -1623,6 +1930,8 @@ typedef struct r128_gpu_t {
        the CPU compositor / verify-mode pixel mismatches */
     uint64_t st_ov0_frames, st_ov0_px, st_ov0_cpu, st_ov0_bad;
 } r128_gpu_t;
+_Static_assert(offsetof(r128_gpu_t, hull) == 0,
+               "the aperture handlers read the summary through dev->gpu");
 
 static inline uint64_t
 prof_now(void)
@@ -1654,12 +1963,14 @@ prof_lv_bin(uint32_t n)
     return b;
 }
 
+/* b - a for two timestamps written on one queue, whose family counts
+   with bits valid bits and wraps there. */
 static uint64_t
-gpu_ts_delta(const r128_gpu_t *g, uint64_t a, uint64_t b)
+gpu_ts_delta(uint32_t bits, uint64_t a, uint64_t b)
 {
-    if (g->tqbits >= 64)
+    if (bits >= 64)
         return b - a;
-    return (b - a) & ((1ull << g->tqbits) - 1ull);
+    return (b - a) & ((1ull << bits) - 1ull);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1833,20 +2144,29 @@ gpu_tuple_intern(r128_gpu_t *g, const uint32_t sel[GPU_TUPLE_SEL])
 
 /* Host-side cache files (driver-specific host state, not VM state):
    the Vulkan pipeline-cache blob and the learned (kernel, tuple) pair
-   list, both in the 86Box global config dir. */
-static void
+   list, both in the 86Box global config dir. An empty directory means
+   there is no place to keep them: the builder returns 0 with an empty
+   path, and the backend runs without the on-disk cache. Joining an
+   empty directory with the file name would put both files at the root
+   of the current drive. */
+static int
 gpu_cache_path(char *buf, size_t len, const char *name)
 {
     char   dir[1024];
     size_t n;
 
     plat_get_global_config_dir(dir, sizeof(dir));
+    n = strlen(dir);
+    if (!n) {
+        if (len)
+            buf[0] = '\0';
+        return 0;
+    }
     /* the platform layer already appends its own separator; adding a
        second one mixes separators on hosts that use a backslash */
-    n = strlen(dir);
     snprintf(buf, len, "%s%s%s", dir,
-             (n && (dir[n - 1] == '/' || dir[n - 1] == '\\')) ? "" : "/",
-             name);
+             (dir[n - 1] == '/' || dir[n - 1] == '\\') ? "" : "/", name);
+    return 1;
 }
 
 /* Shared state for the boot fan-out: one job list, claimed by atomic
@@ -2338,7 +2658,8 @@ gpu_tuples_load(r128_gpu_t *g)
     FILE    *f;
     unsigned kern, s[GPU_TUPLE_SEL];
 
-    gpu_cache_path(path, sizeof(path), "r128gpu.tuples");
+    if (!gpu_cache_path(path, sizeof(path), "r128gpu.tuples"))
+        return;
     f = plat_fopen(path, "r");
     if (!f)
         return;
@@ -2397,6 +2718,8 @@ gpu_persist_save(r128_gpu_t *g)
     FILE  *f;
     size_t sz = 0;
 
+    if (!gpu_cache_path(path, sizeof(path), "r128gpu.tuples"))
+        return;
     if (vkGetPipelineCacheData(g->dev, g->pcache, &sz, NULL) == VK_SUCCESS
         && sz > 0) {
         void *data = malloc(sz);
@@ -2660,6 +2983,44 @@ rng_ext(atomic_uint *plo, atomic_uint *phi, uint32_t lo, uint32_t hi)
         atomic_store_explicit(phi, hi, memory_order_relaxed);
 }
 
+/* Widen a packed pending summary (pnd_st / pnd_all of r128_gpu_t) by
+   [lo, hi), in the form sub_st / sub_all use: hi << 32 | lo, 0 = empty.
+   The submitter is the only writer, so a load and a store suffice, as
+   in rng_ext; the store is a release so a reader that sees the wider
+   summary also sees what was published before it. */
+static void
+pnd_ext(_Atomic uint64_t *p, uint32_t lo, uint32_t hi)
+{
+    uint64_t u = atomic_load_explicit(p, memory_order_relaxed);
+    uint32_t ulo, uhi;
+
+    if (hi <= lo)
+        return;
+    ulo = u ? (uint32_t) u : 0xffffffffu;
+    uhi = u ? (uint32_t) (u >> 32) : 0;
+    if (ulo <= lo && uhi >= hi)
+        return;
+    if (lo < ulo)
+        ulo = lo;
+    if (hi > uhi)
+        uhi = hi;
+    atomic_store_explicit(p, ((uint64_t) uhi << 32) | ulo,
+                          memory_order_release);
+}
+
+/* Publish [lo, hi) into one pending hull: the summaries widen first
+   (both for a store hull, the c, z and f ones; only pnd_all for a read
+   hull, q and r), then the hull itself. */
+static inline void
+rng_pub(r128_gpu_t *g, atomic_uint *plo, atomic_uint *phi, uint32_t lo,
+        uint32_t hi, int store)
+{
+    if (store)
+        pnd_ext(&g->hull.pnd_st, lo, hi);
+    pnd_ext(&g->hull.pnd_all, lo, hi);
+    rng_ext(plo, phi, lo, hi);
+}
+
 /* Open and close one change of the pending f hull and its exact list
    (fq_gen of r128_gpu_t): the generation goes odd, the release fence
    orders the increment ahead of the hull and list stores, and the
@@ -2707,6 +3068,11 @@ rng_reset(r128_gpu_t *g)
     g->nfq    = 0;
     g->fq_ovf = 0;
     gpu_f_end(g);
+    /* Emptied last, by release stores: a reader that loads an empty
+       summary with acquire then sees every hull empty, and sees the
+       submitted-slot interval the dispatch widened before this reset. */
+    atomic_store_explicit(&g->hull.pnd_st, 0, memory_order_release);
+    atomic_store_explicit(&g->hull.pnd_all, 0, memory_order_release);
 }
 
 static int
@@ -2901,6 +3267,23 @@ gpu_pending_draw_hit(r128_gpu_t *g, uint32_t lo, uint32_t hi,
             || (texture && gpu_pending_texq_hit(g, lo, hi)));
 }
 
+/* Does the open segment hold draws a queued 2D op must be ordered
+   against? Spans captured since the last submit, or cells a cadence
+   submit carried: their stores sit in the mirror and reach the import
+   only at the segment's real end, so an op at the head of the next
+   submit would read the import's older bytes there, or write bytes the
+   real end's mirror-back then overwrites. Submit thread only, like the
+   span count. */
+static void     gpu_runs_compact(r128_gpu_t *g);
+static void     gpu_cap_merge(r128_gpu_t *g);
+static uint32_t gpu_run_nspans(const r128_gpu_t *g, uint32_t r);
+
+static int
+gpu_seg_has_draws(const r128_gpu_t *g)
+{
+    return g->nspans || g->bkc_on;
+}
+
 /* bar flag for a new op vs everything already queued: any RAW, WAR or
    WAW byte conflict with an earlier op's VRAM ranges. */
 static int
@@ -2936,25 +3319,75 @@ gpu_mid_range_hit(const r128_gpu_t *g, uint32_t lo, uint32_t hi)
 
         if (g->fills[i].mid < 0)
             continue;
-        olo = g->fills[i].addr;
-        ohi = (uint64_t) g->fills[i].addr
-            + (uint64_t) (g->fills[i].rows - 1) * g->fills[i].pitch
-            + g->fills[i].len;
-        if (lo < ohi && hi > olo)
+        /* whole words on both sides, as in gpu_fill_vranges */
+        olo = g->fills[i].addr & ~3ull;
+        ohi = ((uint64_t) g->fills[i].addr
+               + (uint64_t) (g->fills[i].rows - 1) * g->fills[i].pitch
+               + g->fills[i].len + 3u) & ~3ull;
+        if ((lo & ~3ull) < ohi && (((uint64_t) hi + 3u) & ~3ull) > olo)
             return 1;
     }
     return 0;
 }
 
+/* Does [lo,hi) touch a queued mid op that writes the import after the
+   mirror-back? A later draw storing there, or a later fill ordered
+   before the mirror-back, would have its bytes overwritten by that
+   late write, so either one splits the segment. A mid op written before
+   the mirror-back does not count: the mirror-back copies the final
+   bytes of every drawn cell over it. */
+static int
+gpu_mid_tail_hit(const r128_gpu_t *g, uint32_t lo, uint32_t hi)
+{
+    if (!g->nmid || lo >= hi)
+        return 0;
+    for (uint32_t i = 0; i < g->nfills; i++) {
+        uint64_t olo, ohi;
+
+        if (g->fills[i].mid < 0 || g->fills[i].pre)
+            continue;
+        /* whole words on both sides, as in gpu_fill_vranges */
+        olo = g->fills[i].addr & ~3ull;
+        ohi = ((uint64_t) g->fills[i].addr
+               + (uint64_t) (g->fills[i].rows - 1) * g->fills[i].pitch
+               + g->fills[i].len + 3u) & ~3ull;
+        if ((lo & ~3ull) < ohi && (((uint64_t) hi + 3u) & ~3ull) > olo)
+            return 1;
+    }
+    return 0;
+}
+
+/* Is any mid op queued that writes the import after the mirror-back? */
+static int
+gpu_tail_mid_queued(const r128_gpu_t *g)
+{
+    for (uint32_t i = 0; g->nmid && i < g->nfills; i++)
+        if (g->fills[i].mid >= 0 && !g->fills[i].pre)
+            return 1;
+    return 0;
+}
+
 /* CPU-thread barriers (aperture stores, scanout, present reads): pending
    accumulation plus every submitted slot, hull ranges only, since they
-   may run while the executor is still capturing. */
+   may run while the executor is still capturing. The pending tests run
+   only when the range meets the summary over the pending hulls
+   (pnd_st / pnd_all of r128_gpu_t), and the slots are scanned only when
+   it meets the interval over all submitted hulls (sub_st / sub_all).
+   The pending summary is read first: an empty one read here means the
+   reset that emptied it came after the dispatch that widened the
+   submitted interval, which the second acquire then sees. */
 static int
 gpu_range_hit(r128_gpu_t *g, uint32_t lo, uint32_t hi, int texture)
 {
-    if (gpu_pending_hit(g, lo, hi, texture))
+    uint64_t u = atomic_load_explicit(texture ? &g->hull.pnd_all : &g->hull.pnd_st,
+                                      memory_order_acquire);
+
+    if (rng_hit((uint32_t) u, (uint32_t) (u >> 32), lo, hi)
+        && gpu_pending_hit(g, lo, hi, texture))
         return 1;
-    if (!atomic_load_explicit(&g->inflight, memory_order_acquire))
+    u = atomic_load_explicit(texture ? &g->hull.sub_all : &g->hull.sub_st,
+                             memory_order_acquire);
+    if (!rng_hit((uint32_t) u, (uint32_t) (u >> 32), lo, hi))
         return 0;
     for (unsigned i = 0; i < GPU_RING_SLOTS; i++) {
         const gpu_slot_t *sl = &g->slot[i];
@@ -3139,23 +3572,28 @@ prim_ranges(const rage128_raster_state_t *rs, uint32_t vram_mask,
 }
 
 /* Worst-case capture cost of one triangle: rows x 256 px chunks (spans)
-   and rows x width (ladder rungs), from the vertex extents with the
+   and rows x width (pixels), from the vertex extents with the
    same subpixel slack prim_ranges uses. It can only overestimate: the
    raster walk clips to the bounding box and the scissor, so the real
    capture never exceeds it. Out-of-range float coordinates price as the
-   full 14-bit extent.
+   full 14-bit extent. A tiled row is one capture call too
+   (rage128_gpu_capture_span), so it prices the same as a linear one.
+   Pricing this too low gives a wrong image, not a slow one: the accept
+   bound is what reserves the span arena, and a capture that runs past
+   it drops the pixels it could not record.
 
-   On a tiled surface the row walk splits at every tile-column edge it
-   crosses, so its rows cost pieces, not 256 px chunks: one piece plus
-   one per crossing, per tiled surface. A column is 64 bytes, at most 32
-   pixels, so the 256 px chunk never binds there. Pricing this too low
-   gives a wrong image, not a slow one: the accept bound is what
-   reserves the span arena, and a capture that runs past it drops the
-   pixels it could not record. */
+   trip_spans, when asked for, is the count that decides whether the draw
+   is re-priced exactly (gpu_submit_prim). On a linear target it is the
+   estimate itself. On a tiled target it also charges one span per
+   64-byte tile column the box crosses, per tiled surface, so a tiled
+   draw is re-priced in exactly the cases where that per-column count
+   passes the span cap. The re-price is what gives the self-alias test
+   the draw's exact pixel count, so this keeps which tiled draws reach
+   the serial run independent of how the capture cuts a tiled row. */
 static void
 gpu_tri_need(const rage128_raster_state_t *rs, const r3d_vtx_t *a,
              const r3d_vtx_t *b, const r3d_vtx_t *c,
-             uint64_t *need_spans, uint64_t *need_px)
+             uint64_t *need_spans, uint64_t *need_px, uint64_t *trip_spans)
 {
     const r3d_vtx_t *v[3] = { a, b, c };
     int              ymin = INT32_MAX, ymax = INT32_MIN;
@@ -3220,21 +3658,26 @@ gpu_tri_need(const rage128_raster_state_t *rs, const r3d_vtx_t *a,
     if (ymax < ymin || xmax < xmin) {
         *need_spans = 0;
         *need_px    = 0;
+        if (trip_spans)
+            *trip_spans = 0;
         return;
     }
-    rows  = (uint64_t) (ymax - ymin + 1);
-    width = (uint64_t) (xmax - xmin + 1);
-    if (rs->d.c_tiled || rs->d.z_tiled) {
-        uint64_t per_row = 1;
+    rows        = (uint64_t) (ymax - ymin + 1);
+    width       = (uint64_t) (xmax - xmin + 1);
+    *need_spans = rows * ((width + 255u) / 256u);
+    *need_px    = rows * width;
+    if (trip_spans) {
+        *trip_spans = *need_spans;
+        if (rs->d.c_tiled || rs->d.z_tiled) {
+            uint64_t per_row = 1;
 
-        if (rs->d.c_tiled)
-            per_row += (width * (uint64_t) rs->d.bpp + 63u) / 64u;
-        if (rs->d.z_tiled)
-            per_row += (width * (uint64_t) rs->d.zbpp + 63u) / 64u;
-        *need_spans = rows * per_row;
-    } else
-        *need_spans = rows * ((width + 255u) / 256u);
-    *need_px = rows * width;
+            if (rs->d.c_tiled)
+                per_row += (width * (uint64_t) rs->d.bpp + 63u) / 64u;
+            if (rs->d.z_tiled)
+                per_row += (width * (uint64_t) rs->d.zbpp + 63u) / 64u;
+            *trip_spans = rows * per_row;
+        }
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -3266,9 +3709,10 @@ gpu_stage_why(const r128_gpu_t *g, const rage128_raster_state_t *rs, int st)
     const r3d_stage_hdr_t *h  = &rs->d.sh[st];
     const uint32_t        *so = st ? rs->sec_stage_off : rs->prim_stage_off;
 
-    /* every datatype the interpreter decodes. 10 (CI16) and 13 stay on
-       the CPU path, where the interpreter has no decoder for them either
-       and samples them as opaque white */
+    /* every datatype the interpreter decodes except 13 (alpha and
+       intensity 8:8), which the GPU kernels do not decode and which
+       stays on the CPU path. 10 (CI16) stays there too: the interpreter
+       has no decoder for it either and samples it as opaque white */
     if (!(h->dt == 4 || h->dt == 15 || h->dt == 6
           || h->dt == 1 || h->dt == 2 || h->dt == 3
           || h->dt == 5 || h->dt == 7 || h->dt == 8 || h->dt == 9
@@ -3393,13 +3837,12 @@ gpu_state_kernel(rage128_t *dev, const rage128_raster_state_t *rs)
        express; it stays as the explicit tie to those arrays */
     int row_ok = d->sy0 >= 0 && d->sy1 < (int) GPU_ROW_CAP;
     int czs_ok = gpu_czstage_ok(g, dev, rs);
-    /* A tiled color/Z surface needs no kernel transform: the capture
-       walks each row in tile-column pieces and
-       rebases the row address per piece, so the kernel's own (row base
-       + x * bpp) lands on the tiled byte with nothing changed in the
-       kernel. A tiled texture level has no per-row base to rebase,
-       since each access would need the tile transform, so an unstaged
-       one refuses. */
+    /* A tiled color/Z surface is addressed in place: the capture hands
+       the kernel each row's base inside its tile row and flags the span
+       tiled, and the kernel adds the tile column offset of each pixel
+       (row_xoff in the seg kernel). A tiled texture level has no such
+       path, since the sampler reads it with no per-row base, so an
+       unstaged one refuses. */
     int common = d->draw_ok && dst_ok && row_ok && czs_ok
         && !d->tex_tiled;
     /* The z axis means the z cell is live: depth test, stencil, or both
@@ -3701,8 +4144,8 @@ gpu_gate_census(rage128_t *dev)
     }
 
     /* 5. 64-byte x 16-row tiling. Color and Z are addressed in place
-       (the capture splits each row at the tile-column edges and rebases
-       each piece), so the gate must accept them. The Windows 98
+       (the kernel applies the tile column offset per pixel of a tiled
+       span), so the gate must accept them. The Windows 98
        Direct3D driver was seen setting Z_TILE on nearly every draw, so
        a gap here would send almost all of its draws back to the
        interpreter. A tiled texture level must still refuse: the sampler
@@ -3773,30 +4216,35 @@ gpu_spans_alias(const r128_gpu_t *g, uint32_t a, uint32_t b)
     return 0;
 }
 
-/* Split run r's spans [s0, s1) into the groups the kernel gives one
-   workgroup each, and return the group count. Group k is
-   g->ord[g->beg[k] .. count[k]), in capture order. A plain run takes a
-   counting sort by row, one group per row from pymin to pymax (a row
-   with no span is an empty group). A row-alias run, whose rows share
-   bytes (capture_run_bounds), is one group holding every span: capture
-   order is the interpreter's pixel order, so the leveler's byte ranges,
-   which are whole kernel addresses (capture_span_class), order each
-   overlap across rows as the interpreter writes it. count needs room
-   for pymax - pymin + 1
-   entries. */
+/* Split run r's spans into the groups the kernel gives one workgroup
+   each, and return the group count. Group k is g->ord[g->beg[k] ..
+   count[k]), in capture order. The run's spans lie in one range,
+   [s0, s1) of gpu_wrun_t. A plain run takes a counting sort by row, one
+   group per row from pymin to pymax (a row with no span is an empty
+   group), and the sort is stable, so each row keeps capture order. A
+   row-alias run, whose rows share bytes (capture_run_bounds), is one
+   group holding every span in capture order: capture order is the
+   interpreter's pixel order, so the leveler's byte ranges, which are
+   whole kernel addresses (capture_span_class), order each overlap
+   across rows as the interpreter writes it. count needs room for
+   pymax - pymin + 1 entries. */
 static int
-gpu_run_groups(r128_gpu_t *g, uint32_t r, uint32_t s0, uint32_t s1,
-               uint32_t *count)
+gpu_run_groups(r128_gpu_t *g, uint32_t r, uint32_t *count)
 {
-    int      pymin = g->runs[r].pymin;
-    int      span  = g->runs[r].pymax - pymin + 1;
-    uint32_t off   = s0;
+    const gpu_wrun_t *wr    = &g->cw.run[r];
+    uint32_t          s0    = wr->s0 == GPU_SPAN_UNSET ? 0 : wr->s0;
+    uint32_t          s1    = wr->s0 == GPU_SPAN_UNSET ? 0 : wr->s1;
+    int               pymin = g->runs[r].pymin;
+    int               span  = g->runs[r].pymax - pymin + 1;
+    uint32_t          off   = 0;
 
     if (g->runs[r].rowalias) {
+        uint32_t n = 0;
+
         for (uint32_t i = s0; i < s1; i++)
-            g->ord[i] = i;
-        g->beg[0] = s0;
-        count[0]  = s1;
+            g->ord[n++] = i;
+        g->beg[0] = 0;
+        count[0]  = n;
         return 1;
     }
     memset(count, 0, (size_t) span * sizeof(uint32_t));
@@ -3830,7 +4278,7 @@ gpu_run_groups(r128_gpu_t *g, uint32_t r, uint32_t s0, uint32_t s1,
    number of batches written, the first at slots + nbat *
    GPU_BATCH_SLOTS. */
 static uint32_t
-gpu_batch_row(r128_gpu_t *g, uint32_t *slots, uint32_t nbat,
+gpu_batch_row(r128_gpu_t *g, gpu_lvctx_t *lc, uint32_t *slots, uint32_t nbat,
               const uint32_t *ord, uint32_t c)
 {
     const gpu_slot_t *sl   = &g->slot[g->build_slot];
@@ -3853,9 +4301,9 @@ gpu_batch_row(r128_gpu_t *g, uint32_t *slots, uint32_t nbat,
             while (j < c && g->sctl_of[ord[j]] == s0 && g->srm_of[ord[j]] == r0)
                 j++;
             if (j == c) {
-                memset(g->lvl, 0, (size_t) c * sizeof(uint32_t));
+                memset(lc->lvl, 0, (size_t) c * sizeof(uint32_t));
                 if (g->prof)
-                    g->pr_lv_rows_cls[0]++;
+                    lc->pr_lv_rows_cls[0]++;
                 goto leveled;
             }
         }
@@ -3868,8 +4316,8 @@ gpu_batch_row(r128_gpu_t *g, uint32_t *slots, uint32_t nbat,
         if (g->prof) {
             unsigned cls = any ? 2u : 1u;
 
-            g->pr_lv_rows_cls[cls]++;
-            g->pr_lv_pairs_cls[cls] += (uint64_t) c * (c - 1u) / 2u;
+            lc->pr_lv_rows_cls[cls]++;
+            lc->pr_lv_pairs_cls[cls] += (uint64_t) c * (c - 1u) / 2u;
         }
         /* No commutative-stencil span in the row: the exemption cannot
            apply, so aliasing is plain interval overlap. Gather the
@@ -3879,8 +4327,8 @@ gpu_batch_row(r128_gpu_t *g, uint32_t *slots, uint32_t nbat,
            lv takes lvl[t]+1 only when that is larger, which is the max
            the general loop computes; a t that does not alias gives 0. */
         if (!any && c <= GPU_BATCH_LEVEL_MAX) {
-            uint32_t *rc0 = g->lv_c0, *rc1 = g->lv_c1;
-            uint32_t *rz0 = g->lv_z0, *rz1 = g->lv_z1;
+            uint32_t *rc0 = lc->lv_c0, *rc1 = lc->lv_c1;
+            uint32_t *rz0 = lc->lv_z0, *rz1 = lc->lv_z1;
 
             for (uint32_t j = 0; j < c; j++) {
                 uint32_t si = ord[j];
@@ -3898,15 +4346,15 @@ gpu_batch_row(r128_gpu_t *g, uint32_t *slots, uint32_t nbat,
                 for (uint32_t t = 0; t < j; t++) {
                     uint32_t ov = ((jc0 < rc1[t]) & (rc0[t] < jc1))
                         | ((jz0 < rz1[t]) & (rz0[t] < jz1));
-                    uint32_t cand = (0u - ov) & (g->lvl[t] + 1u);
+                    uint32_t cand = (0u - ov) & (lc->lvl[t] + 1u);
 
                     if (cand > lv)
                         lv = cand;
                 }
-                g->lvl[j] = lv;
+                lc->lvl[j] = lv;
             }
             if (g->prof)
-                g->pr_lvpairs += (uint64_t) c * (c - 1u) / 2u;
+                lc->pr_lvpairs += (uint64_t) c * (c - 1u) / 2u;
             goto leveled;
         }
     }
@@ -3923,51 +4371,51 @@ gpu_batch_row(r128_gpu_t *g, uint32_t *slots, uint32_t nbat,
         /* leveling is O(n^2); a row past GPU_BATCH_LEVEL_MAX falls back
            to one span per level, which is correct, just unpacked */
         if (c > GPU_BATCH_LEVEL_MAX) {
-            g->lvl[j] = j;
+            lc->lvl[j] = j;
             continue;
         }
         for (uint32_t t = 0; t < j; t++)
-            if (gpu_spans_alias(g, ord[j], ord[t]) && g->lvl[t] >= lv)
-                lv = g->lvl[t] + 1;
-        g->lvl[j] = lv;
+            if (gpu_spans_alias(g, ord[j], ord[t]) && lc->lvl[t] >= lv)
+                lv = lc->lvl[t] + 1;
+        lc->lvl[j] = lv;
         if (g->prof)
-            g->pr_lvpairs += j;
+            lc->pr_lvpairs += j;
     }
 leveled:
     if (g->prof) {
         unsigned b = prof_lv_bin(c);
 
         pt1 = prof_now();
-        g->pr_sort_level_ns += pt1 - pt0;
-        g->pr_sort_rows++;
-        g->pr_lvbin_rows[b]++;
-        g->pr_lvbin_pairs[b] += (uint64_t) c * (c - 1u) / 2u;
-        g->pr_lvbin_ns[b] += pt1 - pt0;
+        lc->pr_sort_level_ns += pt1 - pt0;
+        lc->pr_sort_rows++;
+        lc->pr_lvbin_rows[b]++;
+        lc->pr_lvbin_pairs[b] += (uint64_t) c * (c - 1u) / 2u;
+        lc->pr_lvbin_ns[b] += pt1 - pt0;
     }
     for (uint32_t j = 0; j < c; j++)
-        if (g->lvl[j] + 1u > nlv)
-            nlv = g->lvl[j] + 1u;
+        if (lc->lvl[j] + 1u > nlv)
+            nlv = lc->lvl[j] + 1u;
     if (g->prof) {
-        g->pr_lvl += nlv;
-        g->pr_row_nlv = nlv;
+        lc->pr_lvl += nlv;
+        lc->pr_row_nlv = nlv;
     }
 
-    memset(g->lvcnt, 0, (size_t) (nlv + 1) * sizeof(uint32_t));
+    memset(lc->lvcnt, 0, (size_t) (nlv + 1) * sizeof(uint32_t));
     for (uint32_t j = 0; j < c; j++)
-        g->lvcnt[g->lvl[j] + 1u]++;
+        lc->lvcnt[lc->lvl[j] + 1u]++;
     for (uint32_t L = 0; L < nlv; L++)
-        g->lvcnt[L + 1u] += g->lvcnt[L];
+        lc->lvcnt[L + 1u] += lc->lvcnt[L];
     for (uint32_t j = 0; j < c; j++)
-        g->bylv[g->lvcnt[g->lvl[j]]++] = j;
+        lc->bylv[lc->lvcnt[lc->lvl[j]]++] = j;
 
     for (uint32_t k = 0; k < c; k++) {
-        uint32_t j    = g->bylv[k];
+        uint32_t j    = lc->bylv[k];
         uint32_t si   = ord[j];
-        uint32_t need = ((uint32_t) (sp[si].x1 - sp[si].x0) + GPU_SLOT_W)
+        uint32_t need = (gpu_span_len(&sp[si]) - 1u + GPU_SLOT_W)
             >> GPU_SLOT_SHIFT;
         uint32_t open = 0;
 
-        if (used > 0 && (g->lvl[j] != curlv || used + need > GPU_BATCH_SLOTS)) {
+        if (used > 0 && (lc->lvl[j] != curlv || used + need > GPU_BATCH_SLOTS)) {
             nbat++;
             used = 0;
         }
@@ -3980,19 +4428,19 @@ leveled:
                curlv's initial 0xffffffff marks the row's first batch.
                Pixel offsets are multiples of GPU_SLOT_W, so bit 0 is
                free; the kernel decodes the offset with GPU_SLOT_MASK. */
-            open = (g->lvl[j] != curlv);
+            open = (lc->lvl[j] != curlv);
         }
         for (uint32_t q = 0; q < need; q++)
             slots[nbat * GPU_BATCH_SLOTS + used + q] = (si << 8)
                 | (q * GPU_SLOT_W);
         slots[nbat * GPU_BATCH_SLOTS] |= open;
         if (g->prof)
-            g->pr_slots += need;
+            lc->pr_slots += need;
         used += need;
-        curlv = g->lvl[j];
+        curlv = lc->lvl[j];
     }
     if (g->prof)
-        g->pr_sort_emit_ns += prof_now() - pt1;
+        lc->pr_sort_emit_ns += prof_now() - pt1;
     return (used > 0 ? nbat + 1 : nbat) - base;
 }
 
@@ -4007,6 +4455,86 @@ gpu_inflight_count(const r128_gpu_t *g)
     for (unsigned i = 0; i < GPU_RING_SLOTS; i++)
         n += atomic_load_explicit(&g->slot[i].submitted, memory_order_acquire) != 0;
     return n;
+}
+
+/* sub_st / sub_all of r128_gpu_t: an interval as [lo, hi), widened by
+   a non-empty range, and packed with an empty interval as 0. */
+static void
+gpu_sub_ext(uint32_t *ulo, uint32_t *uhi, uint32_t lo, uint32_t hi)
+{
+    if (hi <= lo)
+        return;
+    if (lo < *ulo)
+        *ulo = lo;
+    if (hi > *uhi)
+        *uhi = hi;
+}
+
+static uint64_t
+gpu_sub_pack(uint32_t lo, uint32_t hi)
+{
+    return (hi > lo) ? ((uint64_t) hi << 32) | lo : 0;
+}
+
+static void
+gpu_sub_unpack(uint64_t u, uint32_t *lo, uint32_t *hi)
+{
+    *lo = u ? (uint32_t) u : 0xffffffffu;
+    *hi = u ? (uint32_t) (u >> 32) : 0;
+}
+
+static void
+gpu_sub_store(r128_gpu_t *g, uint32_t slo, uint32_t shi, uint32_t alo,
+              uint32_t ahi)
+{
+    atomic_store_explicit(&g->hull.sub_st, gpu_sub_pack(slo, shi),
+                          memory_order_release);
+    atomic_store_explicit(&g->hull.sub_all, gpu_sub_pack(alo, ahi),
+                          memory_order_release);
+}
+
+/* Widen sub_st / sub_all by the hulls of sl, which is about to be
+   submitted. Caller holds sub_mtx and stores submitted after this. */
+static void
+gpu_sub_add(r128_gpu_t *g, const gpu_slot_t *sl)
+{
+    uint32_t slo, shi, alo, ahi;
+
+    gpu_sub_unpack(atomic_load_explicit(&g->hull.sub_st, memory_order_relaxed),
+                   &slo, &shi);
+    gpu_sub_unpack(atomic_load_explicit(&g->hull.sub_all, memory_order_relaxed),
+                   &alo, &ahi);
+    gpu_sub_ext(&slo, &shi, sl->c_lo, sl->c_hi);
+    gpu_sub_ext(&slo, &shi, sl->z_lo, sl->z_hi);
+    gpu_sub_ext(&slo, &shi, sl->f_lo, sl->f_hi);
+    gpu_sub_ext(&alo, &ahi, slo, shi);
+    gpu_sub_ext(&alo, &ahi, sl->q_lo, sl->q_hi);
+    gpu_sub_ext(&alo, &ahi, sl->r_lo, sl->r_hi);
+    gpu_sub_store(g, slo, shi, alo, ahi);
+}
+
+/* Rebuild sub_st / sub_all from the slots still submitted, after a
+   slot's submitted flag has cleared. */
+static void
+gpu_sub_rebuild(r128_gpu_t *g)
+{
+    uint32_t slo = 0xffffffffu, shi = 0, alo = 0xffffffffu, ahi = 0;
+
+    pthread_mutex_lock(&g->sub_mtx);
+    for (unsigned i = 0; i < GPU_RING_SLOTS; i++) {
+        const gpu_slot_t *sl = &g->slot[i];
+
+        if (!atomic_load_explicit(&sl->submitted, memory_order_acquire))
+            continue;
+        gpu_sub_ext(&slo, &shi, sl->c_lo, sl->c_hi);
+        gpu_sub_ext(&slo, &shi, sl->z_lo, sl->z_hi);
+        gpu_sub_ext(&slo, &shi, sl->f_lo, sl->f_hi);
+        gpu_sub_ext(&alo, &ahi, sl->q_lo, sl->q_hi);
+        gpu_sub_ext(&alo, &ahi, sl->r_lo, sl->r_hi);
+    }
+    gpu_sub_ext(&alo, &ahi, slo, shi);
+    gpu_sub_store(g, slo, shi, alo, ahi);
+    pthread_mutex_unlock(&g->sub_mtx);
 }
 
 /* Executor busy time up to now: the closed busy periods plus the one
@@ -4188,8 +4716,9 @@ gpu_prof_interval(r128_gpu_t *g, int force)
         }
         memcpy(g->pr_int_reads, g->owner->tel_reads, sizeof(g->pr_int_reads));
 
-        /* lad/mir split the GPU side (ladder+shade vs mirror copies,
-           mir bytes in MB); cap/sort/rec split the host side per second */
+        /* lad/mir split the GPU side (the empty stamp 0 -> 1 interval,
+           kept so the line's fields stay in place, vs mirror copies, mir
+           bytes in MB); cap/sort/rec split the host side per second */
         gpu_log("RAGE128 GPU: interval: t=%llums dt=%llums emu=%u%% gpu=%llums "
                 "reuse=%llums present=%llums 2d=%llums op=%03x/%s opwait=%llums "
                 "submits=%llu chained=%llu max=%u in=%u cap=%u "
@@ -4329,19 +4858,20 @@ gpu_slot_retire(r128_gpu_t *g, gpu_slot_t *sl, int cause)
     }
 
     if (sl->timestamped) {
-        uint64_t tq[5];
+        uint64_t tq[6];
 
-        if (vkGetQueryPoolResults(g->dev, sl->tqpool, 0, 5, sizeof(tq), tq,
+        if (vkGetQueryPoolResults(g->dev, sl->tqpool, 0, 6, sizeof(tq), tq,
                                   sizeof(tq[0]), VK_QUERY_RESULT_64_BIT)
             == VK_SUCCESS) {
-            uint64_t lad_ns   = (uint64_t) ((double) gpu_ts_delta(g, tq[0], tq[1])
+            uint64_t lad_ns   = (uint64_t) ((double) gpu_ts_delta(g->tqbits, tq[0], tq[1])
                                           * g->tqperiod);
-            uint64_t shade_ns = (uint64_t) ((double) gpu_ts_delta(g, tq[1], tq[2])
+            uint64_t shade_ns = (uint64_t) ((double) gpu_ts_delta(g->tqbits, tq[1], tq[2])
                                             * g->tqperiod);
-            /* mirror copies: 3 -> 0 down, 2 -> 4 back (both ~0 when the
-               mirror is unavailable) */
-            uint64_t mir_ns = (uint64_t) ((double) (gpu_ts_delta(g, tq[3], tq[0])
-                                                    + gpu_ts_delta(g, tq[2], tq[4]))
+            /* mirror copies: 3 -> 0 down, 5 -> 4 back (both ~0 when the
+               mirror is unavailable); each pair is written on one queue,
+               and 5 -> 4 wraps at the width of the queue that wrote it */
+            uint64_t mir_ns = (uint64_t) ((double) (gpu_ts_delta(g->tqbits, tq[3], tq[0])
+                                                    + gpu_ts_delta(sl->tq_bk_bits, tq[5], tq[4]))
                                           * g->tqperiod);
 
             g->pr_gpu_lad_ns += lad_ns;
@@ -4371,6 +4901,7 @@ gpu_slot_retire(r128_gpu_t *g, gpu_slot_t *sl, int cause)
     atomic_store_explicit(&sl->submitted, 0, memory_order_release);
     atomic_fetch_sub_explicit(&g->inflight, 1, memory_order_acq_rel);
     pthread_mutex_unlock(&sl->fence_mtx);
+    gpu_sub_rebuild(g);
     gpu_prof_interval(g, 0);
 }
 
@@ -4424,11 +4955,12 @@ gpu_reap(r128_gpu_t *g)
    the masked address, while a texture interval carries unmasked card
    addresses: a [lo, hi) that crosses or sits above vram_size maps onto
    the wrapped low bytes, not onto bytes past the top (color/z arrive
-   already folded by rng_fold). A piece that reaches the top also
-   copies the 4-byte guard word, both ways: the kernel's straddling top
-   cell writes into it, and nothing else can write it between a
-   segment's copy-down and copy-back (present copies are separate
-   submits, ordered after the segment). The caller passes resident
+   already folded by rng_fold). The 4-byte guard word past the top is
+   copied down whenever a piece reaches the top, and back whenever a
+   store reaches it: the kernel's straddling top cell writes into it,
+   and nothing else can write it between a segment's copy-down and
+   copy-back (present copies are separate submits, ordered after the
+   segment). The caller passes resident
    intervals only: a staged (AGP) target's interval names an arena the
    kernels address directly, and its local alias copied back would
    land on bytes the fence never covered. */
@@ -4474,7 +5006,7 @@ gpu_mirror_pieces(uint32_t vram_mask, uint32_t lo, uint32_t hi,
    on the same bytes are a write-after-write hazard even when the data
    is identical, and such overlaps are common: a color/z pair packed
    back to back, or a texture union that spans the render target. */
-#    define GPU_MIRROR_NIN 3
+#    define GPU_MIRROR_NIN 4
 
 static unsigned
 gpu_mirror_plan(uint32_t vram_mask, const gpu_rng_t *in, unsigned nin,
@@ -4486,7 +5018,7 @@ gpu_mirror_plan(uint32_t vram_mask, const gpu_rng_t *in, unsigned nin,
         nin = GPU_MIRROR_NIN;
     for (unsigned i = 0; i < nin; i++)
         n += gpu_mirror_pieces(vram_mask, in[i].lo, in[i].hi, out + n);
-    /* insertion sort by lo (n <= 6) */
+    /* insertion sort by lo (n <= 2 * GPU_MIRROR_NIN) */
     for (unsigned i = 1; i < n; i++) {
         gpu_rng_t t = out[i];
         unsigned  j = i;
@@ -4508,25 +5040,254 @@ gpu_mirror_plan(uint32_t vram_mask, const gpu_rng_t *in, unsigned nin,
     return m;
 }
 
-/* Copy raw VRAM intervals between the import and the device-local
-   mirror as one disjoint region list. */
-static void
-gpu_mirror_copy(r128_gpu_t *g, gpu_slot_t *sl, VkBuffer src, VkBuffer dst,
-                uint32_t vram_mask, const gpu_rng_t *in, unsigned nin)
-{
-    gpu_rng_t    p[GPU_MIRROR_NIN * 2];
-    VkBufferCopy rc[GPU_MIRROR_NIN * 2];
-    unsigned     n = gpu_mirror_plan(vram_mask, in, nin, p);
+static void     gpu_bci_share(const r128_gpu_t *g, VkBufferCreateInfo *bci);
+static VkResult gpu_submit(r128_gpu_t *g, VkQueue q, VkCommandBuffer cb,
+                           VkFence f);
+static void     gpu_cmd_barrier(VkCommandBuffer cb, int xq,
+                                VkPipelineStageFlags ss, VkPipelineStageFlags ds,
+                                VkAccessFlags sa, VkAccessFlags da);
 
-    if (!n)
-        return;
-    for (unsigned i = 0; i < n; i++) {
-        rc[i].srcOffset = p[i].lo;
-        rc[i].dstOffset = p[i].lo;
-        rc[i].size      = p[i].hi - p[i].lo;
-        g->pr_mirror_bytes += rc[i].size;
+/* Append [lo, hi) to a mirror copy's region list, extending the last
+   region when the two touch. Callers append in ascending address order,
+   so the list stays sorted and disjoint: separate regions of one copy
+   are unordered against each other, and two that overlapped would be a
+   write-after-write hazard even with identical data. */
+static unsigned
+gpu_rc_add(VkBufferCopy *rc, unsigned n, uint32_t lo, uint32_t hi)
+{
+    if (n && rc[n - 1].srcOffset + rc[n - 1].size == lo) {
+        rc[n - 1].size += hi - lo;
+        return n;
     }
-    vkCmdCopyBuffer(sl->cb, src, dst, n, rc);
+    rc[n].srcOffset = lo;
+    rc[n].dstOffset = lo;
+    rc[n].size      = hi - lo;
+    return n + 1;
+}
+
+/* gpu_rc_add for [lo, hi) minus the ranges [alo, ahi) and [blo, bhi),
+   in ascending order. Either cut may be empty, and they may overlap. */
+static unsigned
+gpu_rc_add_minus(VkBufferCopy *rc, unsigned n, uint32_t lo, uint32_t hi,
+                 uint32_t alo, uint32_t ahi, uint32_t blo, uint32_t bhi)
+{
+    uint32_t cut[2][2] = { { alo, ahi }, { blo, bhi } };
+    uint32_t cur       = lo;
+
+    if (blo < alo) {
+        cut[0][0] = blo;
+        cut[0][1] = bhi;
+        cut[1][0] = alo;
+        cut[1][1] = ahi;
+    }
+    for (int i = 0; i < 2 && cur < hi; i++) {
+        if (cut[i][1] <= cut[i][0] || cut[i][1] <= cur)
+            continue;
+        if (cut[i][0] > cur)
+            n = gpu_rc_add(rc, n, cur, cut[i][0] < hi ? cut[i][0] : hi);
+        cur = cut[i][1];
+    }
+    if (cur < hi)
+        n = gpu_rc_add(rc, n, cur, hi);
+    return n;
+}
+
+/* gpu_rc_add for the parts of [lo, hi) inside the sorted, disjoint
+   pieces pc[0..np). */
+static unsigned
+gpu_rc_add_clip(VkBufferCopy *rc, unsigned n, uint32_t lo, uint32_t hi,
+                const gpu_rng_t *pc, unsigned np)
+{
+    for (unsigned k = 0; k < np; k++) {
+        uint32_t a = lo > pc[k].lo ? lo : pc[k].lo;
+        uint32_t b = hi < pc[k].hi ? hi : pc[k].hi;
+
+        if (a < b)
+            n = gpu_rc_add(rc, n, a, b);
+    }
+    return n;
+}
+
+/* Record a region list as copy commands, 512 regions per command, and
+   count its bytes into the total and into one direction's counter. */
+static void
+gpu_rc_record(r128_gpu_t *g, VkCommandBuffer cb, VkBuffer src, VkBuffer dst,
+              unsigned n, uint64_t *dir_bytes)
+{
+    for (unsigned i = 0; i < n; i++) {
+        g->pr_mirror_bytes += g->mir_rc[i].size;
+        *dir_bytes += g->mir_rc[i].size;
+    }
+    for (unsigned d = 0; d < n; d += 512u)
+        vkCmdCopyBuffer(cb, src, dst, n - d < 512u ? n - d : 512u,
+                        g->mir_rc + d);
+}
+
+static int
+gpu_ctz64(uint64_t v)
+{
+    int n = 0;
+
+    while (!(v & 1u)) {
+        v >>= 1;
+        n++;
+    }
+    return n;
+}
+
+/* Mark store cells [lo, hi) of the segment being captured in the cell
+   map; hi <= the top of VRAM. */
+static void
+gpu_bk_cells(r128_gpu_t *g, uint32_t lo, uint32_t hi)
+{
+    for (uint32_t c = lo >> 8; c <= (hi - 1u) >> 8; c++) {
+        uint32_t pg = c >> 4;
+
+        if (!g->bk_cell[pg])
+            g->bk_pg[pg >> 6] |= (uint64_t) 1 << (pg & 63u);
+        g->bk_cell[pg] |= (uint16_t) (1u << (c & 15u));
+    }
+}
+
+/* A span may store len contiguous bytes from local address a on: one
+   linear row, or one tile column's run of a tiled row (gpu_bk_mark_row
+   passes each run separately). The kernel masks every address it forms,
+   so a run that passes the top of VRAM continues at the bottom, and the
+   pixel that straddles the top stores into the guard word. Both are
+   marked. */
+static void
+gpu_bk_mark(r128_gpu_t *g, uint32_t a, uint32_t len, uint32_t vram_mask)
+{
+    uint32_t size = vram_mask + 1u;
+    uint32_t end;
+
+    if (!len)
+        return;
+    a &= vram_mask;
+    end = a + len;
+    if (end > size) {
+        g->cw.bk_guard = 1;
+        gpu_bk_cells(g, 0, end - size);
+        end = size;
+    }
+    gpu_bk_cells(g, a, end);
+}
+
+/* Start the capture on an empty segment: no span, and no run seen. */
+static void
+gpu_capw_reset(r128_gpu_t *g)
+{
+    g->cw.nsp = 0;
+    for (uint32_t k = 0; k < GPU_RUN_CAP; k++)
+        g->cw.run[k].s0 = GPU_SPAN_UNSET;
+    g->cw.bk_guard = 0;
+}
+
+/* The span-indexed host tables and the leveler's context over the
+   backend's own arrays. */
+static void
+gpu_capw_setup(r128_gpu_t *g)
+{
+    g->py_of   = (uint16_t *) calloc(GPU_SPAN_CAP, sizeof(uint16_t));
+    g->bb_of   = (gpu_bb_t *) calloc(GPU_SPAN_CAP, sizeof(gpu_bb_t));
+    g->sctl_of = (uint32_t *) calloc(GPU_SPAN_CAP, sizeof(uint32_t));
+    g->srm_of  = (uint32_t *) calloc(GPU_SPAN_CAP, sizeof(uint32_t));
+    if (!g->py_of || !g->bb_of || !g->sctl_of || !g->srm_of)
+        fatal("RAGE128 GPU: out of memory for the span tables\n");
+    g->lc0.lvl   = g->lvl;
+    g->lc0.bylv  = g->bylv;
+    g->lc0.lvcnt = g->lvcnt;
+    g->lc0.lv_c0 = g->lv_c0;
+    g->lc0.lv_c1 = g->lv_c1;
+    g->lc0.lv_z0 = g->lv_z0;
+    g->lc0.lv_z1 = g->lv_z1;
+    gpu_capw_reset(g);
+}
+
+static void
+gpu_capw_free(r128_gpu_t *g)
+{
+    free(g->py_of);
+    free(g->bb_of);
+    free(g->sctl_of);
+    free(g->srm_of);
+    g->py_of   = NULL;
+    g->bb_of   = NULL;
+    g->sctl_of = NULL;
+    g->srm_of  = NULL;
+}
+
+/* Drop the segment's store cells, visiting only the pages that hold
+   some. */
+static void
+gpu_bk_reset(r128_gpu_t *g)
+{
+    if (!g->bk_cell)
+        return;
+    for (uint32_t w = 0; w < (g->bk_npages + 63u) / 64u; w++) {
+        uint64_t bits = g->bk_pg[w];
+
+        while (bits) {
+            g->bk_cell[w * 64u + (uint32_t) gpu_ctz64(bits)] = 0;
+            bits &= bits - 1u;
+        }
+        g->bk_pg[w] = 0;
+    }
+    g->bk_guard = 0;
+}
+
+/* Move the store cells of a submit that ends at a cadence point into
+   the carried map, with the hulls they lie in, and clear the segment's
+   own map for the next submit. The hulls only grow while the segment
+   stays open, so the latest ones cover every carried cell. */
+static void
+gpu_bkc_take(r128_gpu_t *g, uint32_t clo, uint32_t chi, uint32_t zlo,
+             uint32_t zhi)
+{
+    for (uint32_t w = 0; w < (g->bk_npages + 63u) / 64u; w++) {
+        uint64_t bits = g->bk_pg[w];
+
+        while (bits) {
+            uint32_t pg = w * 64u + (uint32_t) gpu_ctz64(bits);
+
+            bits &= bits - 1u;
+            g->bkc_cell[pg] |= g->bk_cell[pg];
+            g->bk_cell[pg] = 0;
+        }
+        g->bkc_pg[w] |= g->bk_pg[w];
+        g->bk_pg[w] = 0;
+    }
+    g->bkc_guard |= g->bk_guard;
+    g->bk_guard = 0;
+    g->bkc_clo  = clo;
+    g->bkc_chi  = chi;
+    g->bkc_zlo  = zlo;
+    g->bkc_zhi  = zhi;
+    g->bkc_on   = 1;
+}
+
+/* The open segment's real end: merge the carried cells into the
+   segment's own map, so its mirror-back copies them, and clear the
+   carried map. */
+static void
+gpu_bkc_give(r128_gpu_t *g)
+{
+    for (uint32_t w = 0; g->bkc_on && w < (g->bk_npages + 63u) / 64u; w++) {
+        uint64_t bits = g->bkc_pg[w];
+
+        while (bits) {
+            uint32_t pg = w * 64u + (uint32_t) gpu_ctz64(bits);
+
+            bits &= bits - 1u;
+            g->bk_cell[pg] |= g->bkc_cell[pg];
+            g->bkc_cell[pg] = 0;
+        }
+        g->bk_pg[w] |= g->bkc_pg[w];
+        g->bkc_pg[w] = 0;
+    }
+    g->bk_guard |= g->bkc_guard;
+    g->bkc_guard = 0;
+    g->bkc_on    = 0;
 }
 
 /* Record a queued copy's regions: rows x len from src (spitch stride,
@@ -4560,27 +5321,170 @@ gpu_fill_copy_cmd(VkCommandBuffer cb, VkBuffer sb, VkBuffer db,
     }
 }
 
-/* Order a mid fill's copy against everything recorded before it (the
-   runs that sample the old bytes, earlier copies on the same bytes)
-   and make its bytes visible to what follows. */
+/* Record a solid fill (kind 0) into one buffer, the import or the
+   mirror: rows of len bytes, pitch apart, as one command when the rows
+   are contiguous. */
 static void
-gpu_mid_copy_cmd(VkCommandBuffer cb, VkBuffer sb, VkBuffer db,
+gpu_fill_cmd(VkCommandBuffer cb, VkBuffer b, const gpu_fill_t *f)
+{
+    if (f->rows == 1 || f->pitch == f->len)
+        vkCmdFillBuffer(cb, b, f->addr,
+                        (VkDeviceSize) (f->rows - 1) * f->pitch + f->len,
+                        f->color);
+    else
+        for (uint32_t r = 0; r < f->rows; r++)
+            vkCmdFillBuffer(cb, b,
+                            (VkDeviceSize) f->addr
+                                + (VkDeviceSize) r * f->pitch,
+                            f->len, f->color);
+}
+
+/* Record a solid fill (kind 0) of three or more separate rows as one
+   fill of the first row and buffer copies of that row into the others,
+   64 rows per copy command. A fill command covers one contiguous range,
+   so a rectangle narrower than its pitch otherwise costs one command per
+   row, and a host copy engine pays a fixed setup cost for every command:
+   a full-screen fill of a few hundred rows then costs far more in
+   commands than in bytes. A copy command takes many regions, so the
+   same rows cost a few commands. The first row is the source of every
+   copy; the rows sit a pitch apart and pitch exceeds the row length, so
+   the source and destination regions are disjoint, as a copy within one
+   buffer requires. The barrier between the fill and the copies makes
+   the first row's bytes visible to the copies' reads. xq: cb is a
+   copy-queue batch, whose barriers carry no compute stages. */
+static void
+gpu_fill_rows_cmd(VkCommandBuffer cb, int xq, VkBuffer b, const gpu_fill_t *f)
+{
+    VkBufferCopy rc[64];
+
+    vkCmdFillBuffer(cb, b, f->addr, f->len, f->color);
+    gpu_cmd_barrier(cb, xq, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    for (uint32_t done = 1; done < f->rows;) {
+        uint32_t n = f->rows - done > 64 ? 64 : f->rows - done;
+
+        for (uint32_t r = 0; r < n; r++) {
+            rc[r].srcOffset = f->addr;
+            rc[r].dstOffset = (VkDeviceSize) f->addr
+                + (VkDeviceSize) (done + r) * f->pitch;
+            rc[r].size = f->len;
+        }
+        vkCmdCopyBuffer(cb, b, b, n, rc);
+        done += n;
+    }
+}
+
+/* A queued 2D op that stores into the import only: mark its destination
+   pages host-newer, from the first destination word to the last row's
+   end (the RMW kernel works on whole words). Recorded before the mirror
+   down of the same submit, which copies the marked pages it reads after
+   the op has run. */
+static void
+gpu_q2d_mark(r128_gpu_t *g, const gpu_fill_t *f)
+{
+    uint32_t lo = f->addr & ~3u;
+    uint64_t hi = (uint64_t) f->addr + (uint64_t) (f->rows - 1) * f->pitch
+        + f->len + 3u;
+
+    r128_vram_hnew(g->owner, lo, (uint32_t) (hi - lo));
+}
+
+/* Order a mid op against everything recorded before it (the runs that
+   sample or store the old bytes, earlier ops on the same bytes) and make
+   its bytes visible to what follows. A solid fill is a buffer fill; a
+   staged op copies from the staging ring. xq: cb is a copy-queue batch
+   (gpu_cmd_barrier). */
+static void
+gpu_mid_copy_cmd(VkCommandBuffer cb, int xq, VkBuffer sb, VkBuffer db,
                  const gpu_fill_t *f, VkAccessFlags dst_access,
                  VkPipelineStageFlags dst_stage)
 {
-    VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+    gpu_cmd_barrier(cb, xq,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT
+                        | VK_ACCESS_TRANSFER_READ_BIT
+                        | VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_ACCESS_TRANSFER_WRITE_BIT);
+    if (f->kind == 0 && f->rows > 2 && f->pitch > f->len)
+        gpu_fill_rows_cmd(cb, xq, db, f);
+    else if (f->kind == 0)
+        gpu_fill_cmd(cb, db, f);
+    else
+        gpu_fill_copy_cmd(cb, sb, db, f);
+    gpu_cmd_barrier(cb, xq, VK_PIPELINE_STAGE_TRANSFER_BIT, dst_stage,
+                    VK_ACCESS_TRANSFER_WRITE_BIT, dst_access);
+}
 
-    mb.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT
-        | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL,
-                         0, NULL);
-    gpu_fill_copy_cmd(cb, sb, db, f);
-    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    mb.dstAccessMask = dst_access;
-    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, dst_stage, 0, 1,
-                         &mb, 0, NULL, 0, NULL);
+/* From this many rows on, a queued rectangle whose rows are separate
+   byte ranges is recorded as one dispatch of the rectangle kernel
+   instead of one buffer command or copy region per row. The value is
+   modeled, a host-cost choice with no hardware behind it: measured on
+   an Apple GPU through MoltenVK with 255 ops a submit, a 100-pixel
+   rectangle of 2 rows costs the same either way, and from 4 rows the
+   dispatch is the cheaper one by more than the spread of the
+   measurement (4 rows: about 20 us against 25 to 30 us), while the
+   per-row cost keeps growing with every row and the dispatch does
+   not. Both forms store the same bytes. */
+#    define GPU_R2D_ROWS 4u
+/* Can this queued head op be recorded as one dispatch of the rectangle
+   kernel (vid_ati_rage128_gpu_r2d.comp)? The kernel runs one thread per
+   destination word of one row, so two rows must not share a word: the
+   pitch has to be a multiple of 4 and at least the row's span in whole
+   words, the rule rage128_gpu_2d_rmw applies for its kernel. A fill
+   stores whole words, so its address and length must be word-aligned
+   as well; the queue side only queues such fills as kind 0. An op
+   whose rows form one contiguous run stays a single buffer command,
+   which is cheaper still. The last test keeps the group count inside
+   the 65535 every Vulkan implementation accepts in one dimension. */
+static int
+gpu_r2d_ok(const r128_gpu_t *g, const gpu_fill_t *f)
+{
+    uint32_t span = ((f->addr & 3u) + f->len + 3u) & ~3u;
+
+    if (!g->r2d_en || f->mid >= 0 || f->kind > 3 || f->rows < GPU_R2D_ROWS)
+        return 0;
+    if (f->pitch == f->len && (f->kind == 0 || f->spitch == f->len))
+        return 0;
+    if ((f->pitch & 3u) || f->pitch < span)
+        return 0;
+    if (f->kind == 0 && ((f->addr | f->len) & 3u))
+        return 0;
+    return (uint64_t) (span >> 2) * f->rows <= 65535ull * 256u;
+}
+
+/* Record one dispatch of the rectangle kernel for a queued op that
+   gpu_r2d_ok accepted. mirror: a fill also stores into the mirror, as
+   the buffer commands do for it. *bound says whether the kernel's
+   pipeline and descriptor set are still the ones bound. The caller
+   clears it when it binds another kernel, and also after every buffer
+   fill or copy command: a dispatch that followed a buffer fill without
+   a fresh bind has been observed to store nothing on an Apple GPU
+   through MoltenVK, which runs its buffer fill as a compute pass of its
+   own. Consecutive dispatches bind once. */
+static void
+gpu_r2d_cmd(r128_gpu_t *g, VkCommandBuffer cb, const gpu_fill_t *f, int mirror,
+            int *bound)
+{
+    /* mode: bit 0 copy, bit 1 fill the mirror too, bit 2 the source is
+       the staging ring, bit 3 the destination is the staging ring */
+    static const uint32_t kmode[4] = { 0u, 1u | 4u, 1u, 1u | 8u };
+    uint32_t pcv[8] = { kmode[f->kind] | ((f->kind == 0 && mirror) ? 2u : 0u),
+                        f->addr, f->pitch, f->len, f->rows, f->src, f->spitch,
+                        f->color };
+    uint32_t words  = ((f->addr & 3u) + f->len + 3u) >> 2;
+    uint64_t n      = (uint64_t) words * f->rows;
+
+    if (!*bound) {
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g->r2d_pipe);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g->r2d_plyt,
+                                0, 1, &g->r2d_dset, 0, NULL);
+        *bound = 1;
+    }
+    vkCmdPushConstants(cb, g->r2d_plyt, VK_SHADER_STAGE_COMPUTE_BIT, 0, 32, pcv);
+    vkCmdDispatch(cb, (uint32_t) ((n + 255u) / 256u), 1, 1);
+    g->st_q2d_disp++;
 }
 
 /* Head barrier against an in-flight slot. The source scope must include
@@ -4611,10 +5515,17 @@ gpu_disp_head_barrier(r128_gpu_t *g, gpu_slot_t *sl)
 static void
 gpu_disp_fills(r128_gpu_t *g, gpu_slot_t *sl, uint32_t nd)
 {
-    int have_rmw = 0;
+    int have_rmw  = 0; /* a compute dispatch was recorded in this block */
+    int r2d_bound = 0;
 
     for (uint32_t i = 0; i < g->nfills; i++) {
         const gpu_fill_t *f = &g->fills[i];
+        /* rows that are separate byte ranges cost one command or one
+           region each */
+        uint32_t nrow = (f->rows == 1
+                         || (f->pitch == f->len
+                             && (f->kind == 0 || f->spitch == f->len)))
+            ? 1u : f->rows;
 
         if (f->mid >= 0)
             continue; /* recorded between the runs and at the tail */
@@ -4653,7 +5564,22 @@ gpu_disp_fills(r128_gpu_t *g, gpu_slot_t *sl, uint32_t nd)
             vkCmdPushConstants(sl->cb, g->rmw_plyt,
                                VK_SHADER_STAGE_COMPUTE_BIT, 0, 28, pcv);
             vkCmdDispatch(sl->cb, (uint32_t) ((n + 255u) / 256u), 1, 1);
+            have_rmw  = 1;
+            r2d_bound = 0;
+        } else if (gpu_r2d_ok(g, f)) {
+            /* One dispatch for the whole rectangle. A fill reaches the
+               mirror in the same dispatch under the condition the
+               buffer commands below use; a fill that cannot, and every
+               copy, marks its pages for the mirror down instead. */
+            int mir = f->kind == 0 && g->mirror_en
+                && (uint64_t) f->addr + (uint64_t) (f->rows - 1) * f->pitch
+                        + f->len
+                    <= (uint64_t) g->owner->vram_size;
+
+            gpu_r2d_cmd(g, sl->cb, f, mir, &r2d_bound);
             have_rmw = 1;
+            if (f->kind == 0 && !mir)
+                gpu_q2d_mark(g, f);
         } else if (f->kind) {
             /* the copy kinds share one region layout; only the buffer
                pair differs. kind 1: staging -> VRAM (spitch 0 =
@@ -4666,16 +5592,29 @@ gpu_disp_fills(r128_gpu_t *g, gpu_slot_t *sl, uint32_t nd)
             VkBuffer db = f->kind == 3 ? g->stage2d.b : g->vram_buf;
 
             gpu_fill_copy_cmd(sl->cb, sb, db, f);
-        } else if (f->rows == 1 || f->pitch == f->len)
-            vkCmdFillBuffer(sl->cb, g->vram_buf, f->addr,
-                            (VkDeviceSize) (f->rows - 1) * f->pitch + f->len,
-                            f->color);
-        else
-            for (uint32_t r = 0; r < f->rows; r++)
-                vkCmdFillBuffer(sl->cb, g->vram_buf,
-                                (VkDeviceSize) f->addr
-                                    + (VkDeviceSize) r * f->pitch,
-                                f->len, f->color);
+            g->st_q2d_cmds += (nrow + 63u) / 64u;
+            g->st_q2d_regions += nrow;
+            r2d_bound = 0;
+        } else {
+            gpu_fill_cmd(sl->cb, g->vram_buf, f);
+            g->st_q2d_cmds += nrow;
+            r2d_bound = 0;
+            /* A solid fill has no input, so it is recorded into the
+               mirror as well, where it crosses no bus, and its pages
+               need no copy down afterwards. */
+            if (g->mirror_en
+                && (uint64_t) f->addr + (uint64_t) (f->rows - 1) * f->pitch
+                        + f->len
+                    <= (uint64_t) g->owner->vram_size) {
+                gpu_fill_cmd(sl->cb, g->mirror_buf, f);
+                g->st_q2d_cmds += nrow;
+            } else
+                gpu_q2d_mark(g, f);
+        }
+        if (f->kind == 1 || f->kind == 2 || f->kind == 4)
+            gpu_q2d_mark(g, f);
+        if (f->kind != 3)
+            g->pr_q2d_bytes += (uint64_t) f->rows * f->len;
     }
     if (nd) {
         VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
@@ -4690,16 +5629,29 @@ gpu_disp_fills(r128_gpu_t *g, gpu_slot_t *sl, uint32_t nd)
     }
 }
 
-/* Mirror down: gpu_disp_fills and any prior submit's copy-back wrote
-   the import; the kernels read color/z (blend, z-test) and sample the
-   texture interval from the mirror. +4 on the texture end keeps the
-   last texel's linear overrun covered. */
+/* Mirror down. The kernels read color and depth (blend, the depth
+   test) and sample textures from the mirror, so the pages of those
+   ranges must be current there. A page is copied only when the
+   host-newer map marks it (the mark covers every store into svga.vram
+   that the mirror did not also receive: host stores, the CPU 2D walk
+   and refused primitives, and the queued 2D ops that write only the
+   import, marked by gpu_disp_fills just before this). Clearing a mark
+   copies its whole page, so the bytes of the page outside the ranges
+   are current too. Pages outside the ranges keep their marks until a
+   segment reads them. The texture range is the q hull, +4 for the last
+   texel's linear overrun; the guard word is copied whenever a range
+   reaches the top, since present copies rewrite it in the import.
+   Submit thread only: it is the only thread that clears marks. */
 static void
 gpu_disp_mirror_down(r128_gpu_t *g, gpu_slot_t *sl, uint32_t vram_mask,
                      uint32_t clo, uint32_t chi, uint32_t zlo, uint32_t zhi,
                      uint32_t qlo, uint32_t qhi)
 {
-    VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+    VkMemoryBarrier mb   = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+    rage128_t      *dev  = g->owner;
+    atomic_uchar   *h    = dev->vram_hnew;
+    uint32_t        size = vram_mask + 1u;
+    unsigned        n    = 0;
 
     mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT
         | VK_ACCESS_SHADER_WRITE_BIT;
@@ -4708,48 +5660,86 @@ gpu_disp_mirror_down(r128_gpu_t *g, gpu_slot_t *sl, uint32_t vram_mask,
     vkCmdPipelineBarrier(sl->cb, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
                          1, &mb, 0, NULL, 0, NULL);
+    /* the every-page mark becomes a mark on each page; the acquire pairs
+       with the writer's release, as on a single page */
+    if (atomic_load_explicit(&dev->vram_hnew_all, memory_order_relaxed)
+        && atomic_exchange_explicit(&dev->vram_hnew_all, 0,
+                                    memory_order_acquire))
+        for (uint32_t p = 0; p < g->bk_npages; p++)
+            atomic_store_explicit(&h[p], 1, memory_order_relaxed);
     {
         gpu_rng_t in[3] = {
             { clo, chi                        },
             { zlo, zhi                        },
             { qlo, qhi > qlo ? qhi + 4u : qhi }
         };
+        gpu_rng_t pc[GPU_MIRROR_NIN * 2];
+        unsigned  np;
 
         if (sl->mir_stg & 1u)
             in[0].hi = 0;
         if (sl->mir_stg & 2u)
             in[1].hi = 0;
-        gpu_mirror_copy(g, sl, g->vram_buf, g->mirror_buf, vram_mask,
-                        in, 3);
+        np = gpu_mirror_plan(vram_mask, in, 3, pc);
+        for (unsigned i = 0; i < np; i++) {
+            uint32_t top = pc[i].hi > size ? size : pc[i].hi;
+
+            for (uint32_t pg = pc[i].lo >> 12; top && pg <= (top - 1u) >> 12; pg++) {
+                /* Two pieces can share a page. One already in the list is
+                   left alone, even if a host store has marked it again
+                   since: a second region over the same bytes would overlap
+                   the first, which a copy command does not allow, and the
+                   store stays marked for the next segment that reads it. */
+                if (n && (pg << 12) < g->mir_rc[n - 1].srcOffset + g->mir_rc[n - 1].size)
+                    continue;
+                /* a relaxed load first: most pages are clean, and the
+                   exchange is a read-modify-write */
+                if (atomic_load_explicit(&h[pg], memory_order_relaxed)
+                    && atomic_exchange_explicit(&h[pg], 0,
+                                                memory_order_acquire)) {
+                    uint32_t plo = pg << 12;
+                    uint32_t phi = (pg + 1u) << 12 > size ? size
+                                                          : (pg + 1u) << 12;
+                    uint32_t m   = g->bkc_on ? g->bkc_cell[pg] : 0;
+
+                    /* Carried cells hold bytes the mirror has newer
+                       than the import (an earlier submit of the open
+                       segment stored them and copied nothing back), so
+                       the copy skips them inside the carried hulls. No
+                       host store lands there while the segment is open:
+                       it tests the pending hulls and flushes first. The
+                       rest of each such cell, and every other cell,
+                       comes down as usual. */
+                    if (!m) {
+                        n = gpu_rc_add(g->mir_rc, n, plo, phi);
+                    } else {
+                        for (uint32_t k = 0; k < 16u; k++) {
+                            uint32_t cs = plo + (k << 8);
+                            uint32_t ce = cs + 256u > phi ? phi : cs + 256u;
+
+                            if (cs >= phi)
+                                break;
+                            if ((m >> k) & 1u)
+                                n = gpu_rc_add_minus(g->mir_rc, n, cs, ce,
+                                                     g->bkc_clo, g->bkc_chi,
+                                                     g->bkc_zlo, g->bkc_zhi);
+                            else
+                                n = gpu_rc_add(g->mir_rc, n, cs, ce);
+                        }
+                    }
+                }
+            }
+            if (pc[i].hi > size)
+                n = gpu_rc_add(g->mir_rc, n, size, size + GPU_MIRROR_GUARD);
+        }
     }
+    gpu_rc_record(g, sl->cb, g->vram_buf, g->mirror_buf, n, &g->pr_mir_dn_bytes);
     mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT
         | VK_ACCESS_SHADER_WRITE_BIT;
     vkCmdPipelineBarrier(sl->cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
                          1, &mb, 0, NULL, 0, NULL);
-}
-
-/* The ladder dispatch over every span, its results fenced for the runs. */
-static void
-gpu_disp_ladder(r128_gpu_t *g, gpu_slot_t *sl, int use_tq)
-{
-    uint32_t        pcv[2] = { g->nspans, 0 };
-    VkMemoryBarrier mb     = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
-
-    vkCmdBindPipeline(sl->cb, VK_PIPELINE_BIND_POINT_COMPUTE, g->lad_pipe);
-    vkCmdPushConstants(sl->cb, g->plyt, VK_SHADER_STAGE_COMPUTE_BIT, 0, 8,
-                       pcv);
-    /* 32 lanes per span (closed-form ladder), 8 spans per workgroup */
-    vkCmdDispatch(sl->cb, (g->nspans + 7u) / 8u, 1, 1);
-    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    vkCmdPipelineBarrier(sl->cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
-                         1, &mb, 0, NULL, 0, NULL);
-    if (use_tq)
-        vkCmdWriteTimestamp(sl->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                            sl->tqpool, 1);
 }
 
 /* One dispatch per run, mid fills ordered in before the run they
@@ -4782,7 +5772,7 @@ gpu_disp_runs(r128_gpu_t *g, gpu_slot_t *sl, uint32_t vram_mask,
                 continue;
             if ((uint32_t) f->mid > dp[i].run)
                 break;
-            gpu_mid_copy_cmd(sl->cb, g->stage2d.b, g->mirror_buf, f,
+            gpu_mid_copy_cmd(sl->cb, 0, g->stage2d.b, g->mirror_buf, f,
                              VK_ACCESS_SHADER_READ_BIT
                                  | VK_ACCESS_SHADER_WRITE_BIT,
                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
@@ -4882,68 +5872,271 @@ gpu_disp_runs(r128_gpu_t *g, gpu_slot_t *sl, uint32_t vram_mask,
                            pcv);
         vkCmdDispatch(sl->cb, dp[i].nrows, 1, 1);
     }
+    g->mid_mirrored = mid_next;
 }
 
-/* Mirror back: the kernels' color/z stores return to the import, which
-   stays the authoritative copy for the CPU thread, scanout, 2D, the
-   present snapshot and the next segment's mirror-down. The destination
-   scope covers every later consumer. */
-static void
-gpu_disp_mirror_back(r128_gpu_t *g, gpu_slot_t *sl, uint32_t vram_mask,
-                     uint32_t clo, uint32_t chi, uint32_t zlo, uint32_t zhi)
+/* Mirror back: the kernels' color and depth stores return to the
+   import, which every other consumer reads (the CPU thread, scanout, 2D,
+   the present snapshot). Only the 256-byte cells the segment's spans can
+   store are copied (gpu_bk_mark, from the span capture), in address
+   order, so after the fence the import holds every stored byte and the
+   rest of each range was never changed in the mirror. The destination
+   scope covers every later consumer. carried: the cell map also holds
+   cells carried from earlier submits of the segment (gpu_bkc_give),
+   which lie in the carried hulls. Recorded into cb, the slot's command
+   buffer or, with xq set, its copy-queue batch. Returns the number of
+   regions copied. */
+static unsigned
+gpu_disp_mirror_back(r128_gpu_t *g, gpu_slot_t *sl, VkCommandBuffer cb, int xq,
+                     uint32_t vram_mask, uint32_t clo, uint32_t chi,
+                     uint32_t zlo, uint32_t zhi, int carried)
 {
-    VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+    uint32_t        size = vram_mask + 1u;
+    unsigned        n    = 0;
+    gpu_rng_t       in[4] = {
+        { clo, chi },
+        { zlo, zhi },
+        { g->bkc_clo, g->bkc_chi },
+        { g->bkc_zlo, g->bkc_zhi }
+    };
+    gpu_rng_t pc[GPU_MIRROR_NIN * 2];
+    unsigned  np;
 
-    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-    vkCmdPipelineBarrier(sl->cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
-                         1, &mb, 0, NULL, 0, NULL);
-    {
-        gpu_rng_t in[2] = {
-            { clo, chi },
-            { zlo, zhi }
-        };
+    /* Cells are clipped to the color and depth hulls. Every kernel store
+       lies inside them, and they are the ranges a host store is tested
+       against before it lands (the slot's c and z ranges): a host store
+       to a cell byte outside them would not wait, and the copy would
+       then write the mirror's older byte over it. A staged target's
+       stores do not reach the mirror, so its hull is left out. Carried
+       cells keep the hulls of the submits that stored them, so a staged
+       target later in the segment does not drop them. */
+    if (sl->mir_stg & 1u)
+        in[0].hi = 0;
+    if (sl->mir_stg & 2u)
+        in[1].hi = 0;
+    np = gpu_mirror_plan(vram_mask, in, carried ? 4 : 2, pc);
 
-        if (sl->mir_stg & 1u)
-            in[0].hi = 0;
-        if (sl->mir_stg & 2u)
-            in[1].hi = 0;
-        gpu_mirror_copy(g, sl, g->mirror_buf, g->vram_buf, vram_mask,
-                        in, 2);
+    gpu_cmd_barrier(cb, xq, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    for (uint32_t w = 0; w < (g->bk_npages + 63u) / 64u; w++) {
+        uint64_t bits = g->bk_pg[w];
+
+        while (bits) {
+            uint32_t pg   = w * 64u + (uint32_t) gpu_ctz64(bits);
+            uint32_t m    = g->bk_cell[pg];
+            uint32_t base = pg << 12;
+
+            bits &= bits - 1u;
+            /* each run of set cells is one region */
+            while (m) {
+                uint32_t c = (uint32_t) gpu_ctz64(m), e = c;
+
+                while (e < 16u && (m >> e) & 1u)
+                    e++;
+                n = gpu_rc_add_clip(g->mir_rc, n, base + (c << 8),
+                                    base + (e << 8), pc, np);
+                m &= ~(((1u << e) - 1u) & ~((1u << c) - 1u));
+            }
+        }
     }
-    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT
-        | VK_ACCESS_TRANSFER_WRITE_BIT
-        | VK_ACCESS_SHADER_READ_BIT
-        | VK_ACCESS_SHADER_WRITE_BIT
-        | VK_ACCESS_HOST_READ_BIT;
-    vkCmdPipelineBarrier(sl->cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+    if (g->bk_guard)
+        n = gpu_rc_add_clip(g->mir_rc, n, size, size + GPU_MIRROR_GUARD, pc, np);
+    gpu_rc_record(g, cb, g->mirror_buf, g->vram_buf, n, &g->pr_mir_bk_bytes);
+    gpu_cmd_barrier(cb, xq, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT
+                        | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                        | VK_PIPELINE_STAGE_HOST_BIT,
+                    VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_ACCESS_TRANSFER_READ_BIT
+                        | VK_ACCESS_TRANSFER_WRITE_BIT
+                        | VK_ACCESS_SHADER_READ_BIT
+                        | VK_ACCESS_SHADER_WRITE_BIT
+                        | VK_ACCESS_HOST_READ_BIT);
+    return n;
+}
+
+/* Mid ops that write the import before the mirror-back, in stream
+   order. back is set when the mirror-back follows (mirror on and runs
+   recorded). An op ordered after the last run was not recorded into the
+   mirror between the runs, so it goes into the mirror here first: the
+   mirror-back copies whole drawn cells from the mirror, and a drawn cell
+   holding the op's bytes must carry them. Without a mirror-back the op
+   goes into the import only and its pages are marked host-newer, so the
+   next segment that reads them copies them down. Recorded into cb with
+   the mirror back (the copy queue's batch when xq is set); returns the
+   number recorded. */
+static unsigned
+gpu_disp_pre_fills(r128_gpu_t *g, VkCommandBuffer cb, int xq, int back)
+{
+    unsigned n = 0;
+
+    for (uint32_t i = 0; g->nmid && i < g->nfills; i++) {
+        const gpu_fill_t *f = &g->fills[i];
+
+        if (f->mid < 0 || !f->pre)
+            continue;
+        if (back && i >= g->mid_mirrored)
+            gpu_mid_copy_cmd(cb, xq, g->stage2d.b, g->mirror_buf, f,
+                             VK_ACCESS_TRANSFER_READ_BIT
+                                 | VK_ACCESS_TRANSFER_WRITE_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT);
+        if (!back)
+            gpu_q2d_mark(g, f);
+        g->pr_q2d_bytes += (uint64_t) f->rows * f->len;
+        n++;
+        gpu_mid_copy_cmd(cb, xq, g->stage2d.b, g->vram_buf, f,
+                         VK_ACCESS_TRANSFER_READ_BIT
+                             | VK_ACCESS_TRANSFER_WRITE_BIT
+                             | VK_ACCESS_SHADER_READ_BIT
+                             | VK_ACCESS_SHADER_WRITE_BIT
+                             | VK_ACCESS_HOST_READ_BIT,
                          VK_PIPELINE_STAGE_TRANSFER_BIT
                              | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
-                             | VK_PIPELINE_STAGE_HOST_BIT,
-                         0, 1, &mb, 0, NULL, 0, NULL);
+                             | VK_PIPELINE_STAGE_HOST_BIT);
+    }
+    return n;
 }
 
 /* Mid fills into the import, recorded after the mirror-back so the fill
    lands last; no draw in the segment stores to those bytes, since such
    a draw splits the segment (gpu_mid_range_hit). Same visibility scope
    as the mirror-back: the host reads these bytes after the fence, and
-   the next segment mirrors them down. */
-static void
-gpu_disp_tail_fills(r128_gpu_t *g, gpu_slot_t *sl)
+   the next segment mirrors them down. Recorded into cb as for the
+   mirror back; returns the number recorded. */
+static unsigned
+gpu_disp_tail_fills(r128_gpu_t *g, VkCommandBuffer cb, int xq)
 {
-    for (uint32_t i = 0; g->nmid && i < g->nfills; i++)
-        if (g->fills[i].mid >= 0)
-            gpu_mid_copy_cmd(sl->cb, g->stage2d.b, g->vram_buf, &g->fills[i],
-                             VK_ACCESS_TRANSFER_READ_BIT
-                                 | VK_ACCESS_TRANSFER_WRITE_BIT
-                                 | VK_ACCESS_SHADER_READ_BIT
-                                 | VK_ACCESS_SHADER_WRITE_BIT
-                                 | VK_ACCESS_HOST_READ_BIT,
-                             VK_PIPELINE_STAGE_TRANSFER_BIT
-                                 | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
-                                 | VK_PIPELINE_STAGE_HOST_BIT);
+    unsigned n = 0;
+
+    for (uint32_t i = 0; g->nmid && i < g->nfills; i++) {
+        if (g->fills[i].mid < 0 || g->fills[i].pre)
+            continue;
+        /* a mid fill ordered after the segment's last run, or one whose
+           runs were dropped, was never recorded into the mirror: mark it */
+        if (i >= g->mid_mirrored)
+            gpu_q2d_mark(g, &g->fills[i]);
+        g->pr_q2d_bytes += (uint64_t) g->fills[i].rows * g->fills[i].len;
+        gpu_mid_copy_cmd(cb, xq, g->stage2d.b, g->vram_buf, &g->fills[i],
+                         VK_ACCESS_TRANSFER_READ_BIT
+                             | VK_ACCESS_TRANSFER_WRITE_BIT
+                             | VK_ACCESS_SHADER_READ_BIT
+                             | VK_ACCESS_SHADER_WRITE_BIT
+                             | VK_ACCESS_HOST_READ_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT
+                             | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                             | VK_PIPELINE_STAGE_HOST_BIT);
+        n++;
+    }
+    return n;
+}
+
+/* Mirror audit, recording half: after everything else in the slot,
+   copy the whole guest range of the mirror into the host-visible audit
+   buffer. Recorded into cb as for the mirror back. */
+static void
+gpu_audit_record(r128_gpu_t *g, VkCommandBuffer cb, int xq, uint32_t vram_mask)
+{
+    VkBufferCopy rc = { 0, 0, (VkDeviceSize) vram_mask + 1u };
+
+    gpu_cmd_barrier(cb, xq,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                    VK_ACCESS_TRANSFER_READ_BIT);
+    vkCmdCopyBuffer(cb, g->mirror_buf, g->audit_buf.b, 1, &rc);
+    gpu_cmd_barrier(cb, xq, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_ACCESS_HOST_READ_BIT);
+}
+
+/* Mirror audit, checking half: wait for the slot, then compare the
+   mirror's copy with svga.vram on every page the host-newer map calls
+   clean. A clean page that differs is a store the map missed (a writer
+   without a mark) or a kernel store the copy back missed. A page whose
+   mark appears while it is compared was stored to by the host meanwhile
+   and is not counted. */
+static void
+gpu_audit_check(r128_gpu_t *g, gpu_slot_t *sl)
+{
+    rage128_t     *dev = g->owner;
+    const uint8_t *m   = (const uint8_t *) g->audit_buf.map;
+    const uint8_t *v   = dev->svga.vram;
+
+    vkWaitForFences(g->dev, 1, &sl->fence, VK_TRUE, UINT64_MAX);
+    if (atomic_load_explicit(&dev->vram_hnew_all, memory_order_acquire))
+        return;
+    for (uint32_t p = 0; p < g->bk_npages; p++) {
+        uint32_t off = p << 12;
+
+        if (atomic_load_explicit(&dev->vram_hnew[p], memory_order_acquire))
+            continue;
+        g->st_audit_pages++;
+        g->st_audit_bytes += 4096u;
+        if (!memcmp(m + off, v + off, 4096u)
+            || atomic_load_explicit(&dev->vram_hnew[p], memory_order_acquire))
+            continue;
+        g->st_audit_bad++;
+        if (g->st_audit_bad <= 16) {
+            uint32_t i = 0;
+
+            while (m[off + i] == v[off + i])
+                i++;
+            gpu_err("RAGE128 GPU: MIRROR AUDIT: segment %llu page %05x byte "
+                    "%08x mirror=%02x vram=%02x\n",
+                    (unsigned long long) g->st_segments, p, off + i,
+                    m[off + i], v[off + i]);
+        }
+    }
+}
+
+/* Record upload: copy the bytes this segment's records use from the host
+   buffers into the slot's device-local copies, which the kernels read.
+   The submit makes the host's writes visible to the copy. With a copy
+   queue the copies are their own batch, submitted here, before the
+   kernels' batch, which then waits for it on the timeline; without one
+   they open the kernels' command buffer, followed by a barrier. The
+   slot's previous kernels finished reading the copies before its fence
+   signaled, and the slot is reused only after that. queue_mtx held. */
+static void
+gpu_disp_rec_upload(r128_gpu_t *g, gpu_slot_t *sl, int xq,
+                    const VkCommandBufferBeginInfo *bi)
+{
+    const VkDeviceSize    sz[5] = { sl->up_rows_b, sl->up_ord_b,
+                                    (VkDeviceSize) g->nspans * sizeof(seg_span_t),
+                                    (VkDeviceSize) g->ntris * sizeof(seg_tri_t),
+                                    (VkDeviceSize) g->ndraws * sizeof(seg_draw_t) };
+    const r128_gpu_buf_t *hs[5] = { &sl->b_rows, &sl->b_order, &sl->b_spans,
+                                    &sl->b_tris, &sl->b_draws };
+    const r128_gpu_buf_t *ds[5] = { &sl->d_rows, &sl->d_order, &sl->d_spans,
+                                    &sl->d_tris, &sl->d_draws };
+    VkCommandBuffer       cb    = xq ? sl->ucb : sl->cb;
+    int                   any   = 0;
+
+    for (int i = 0; i < 5; i++) {
+        VkBufferCopy c;
+
+        if (!sz[i])
+            continue;
+        c.srcOffset = 0;
+        c.dstOffset = 0;
+        c.size      = sz[i];
+        if (!any && xq)
+            vkBeginCommandBuffer(cb, bi);
+        vkCmdCopyBuffer(cb, hs[i]->b, ds[i]->b, 1, &c);
+        g->rec_up_bytes += sz[i];
+        any = 1;
+    }
+    if (!any)
+        return;
+    if (xq) {
+        vkEndCommandBuffer(cb);
+        if (gpu_submit(g, g->xqueue, cb, VK_NULL_HANDLE) != VK_SUCCESS)
+            fatal("RAGE128 GPU: record upload submit failed\n");
+    } else
+        gpu_cmd_barrier(cb, 0, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
 }
 
 /* Record and submit one slot. A head barrier orders shared VRAM against
@@ -4953,13 +6146,18 @@ gpu_dispatch(r128_gpu_t *g, gpu_slot_t *sl, uint32_t vram_mask,
              const gpu_disp_t *dp, uint32_t nd,
              uint32_t clo, uint32_t chi, uint32_t zlo, uint32_t zhi,
              uint32_t qlo, uint32_t qhi, uint32_t rlo, uint32_t rhi,
-             uint32_t flo, uint32_t fhi)
+             uint32_t flo, uint32_t fhi, int carry)
 {
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-    VkSubmitInfo             si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     uint64_t                 t0;
-    int                      use_tq = g->prof && g->tqbits
+    /* xq: the mirror back, the tail fills and the audit copy go into
+       the slot's copy-queue batch, submitted after the kernels' batch */
+    int      xq     = g->tl_sem != VK_NULL_HANDLE;
+    int      use_tq = g->prof && g->tqbits && (!xq || g->xtqbits)
         && sl->tqpool != VK_NULL_HANDLE;
+    VkCommandBuffer tcb  = xq ? sl->xcb : sl->cb;
+    unsigned        tail = 0;
+    int             carried = 0;
     unsigned prior = gpu_inflight_count(g);
 
     gpu_prof_interval(g, 0);
@@ -4972,7 +6170,9 @@ gpu_dispatch(r128_gpu_t *g, gpu_slot_t *sl, uint32_t vram_mask,
     pthread_mutex_lock(&g->queue_mtx);
     vkBeginCommandBuffer(sl->cb, &bi);
     if (use_tq)
-        vkCmdResetQueryPool(sl->cb, sl->tqpool, 0, 5);
+        vkCmdResetQueryPool(sl->cb, sl->tqpool, 0, 6);
+    if (g->rec_dev)
+        gpu_disp_rec_upload(g, sl, xq, &bi);
     if (prior)
         gpu_disp_head_barrier(g, sl);
     if (g->nfills > g->nmid)
@@ -4980,7 +6180,9 @@ gpu_dispatch(r128_gpu_t *g, gpu_slot_t *sl, uint32_t vram_mask,
     /* Stamps 3 and 0 bracket the mirror-down at the bottom-of-pipe
        stage: a top-of-pipe stamp is taken when the command is reached,
        not when the copies (or the fills before them) have finished, and
-       would charge their tail to the ladder interval 0 -> 1. */
+       would charge their tail to the shading interval. Stamp 1 follows
+       stamp 0 directly: the interval 0 -> 1 has no work of its own, and
+       1 -> 2 is the shading. */
     if (use_tq)
         vkCmdWriteTimestamp(sl->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                             sl->tqpool, 3);
@@ -4991,25 +6193,98 @@ gpu_dispatch(r128_gpu_t *g, gpu_slot_t *sl, uint32_t vram_mask,
                             sl->tqpool, 0);
     vkCmdBindDescriptorSets(sl->cb, VK_PIPELINE_BIND_POINT_COMPUTE, g->plyt,
                             0, 1, &sl->dset, 0, NULL);
-    gpu_disp_ladder(g, sl, use_tq);
+    if (use_tq)
+        vkCmdWriteTimestamp(sl->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                            sl->tqpool, 1);
+    g->mid_mirrored = 0;
     gpu_disp_runs(g, sl, vram_mask, dp, nd);
     if (use_tq)
         vkCmdWriteTimestamp(sl->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                             sl->tqpool, 2);
-    if (g->mirror_en && nd)
-        gpu_disp_mirror_back(g, sl, vram_mask, clo, chi, zlo, zhi);
-    gpu_disp_tail_fills(g, sl);
+    /* Stamps 5 and 4 bracket the pre-back fills, mirror back and tail
+       fills, all on the queue that runs them: timestamps from two queues
+       are not compared. */
+    if (xq)
+        vkBeginCommandBuffer(tcb, &bi);
+    if (use_tq)
+        vkCmdWriteTimestamp(tcb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                            sl->tqpool, 5);
+    /* A real end with cells carried records a mirror-back even with no
+       new runs, so its pre-back fills go into the mirror as well: the
+       mirror-back would otherwise copy the carried cells' older bytes
+       over the fill. */
+    if (!carry)
+        carried = g->bkc_on;
+    tail += gpu_disp_pre_fills(g, tcb, xq, g->mirror_en && (nd || carried));
+    /* A carry submit ends at a cadence point and leaves the segment
+       open: no mirror-back (its cells are carried to the real end) and
+       no tail ops (the flush does not carry while any is queued). The
+       mirror audit compares the two buffers at a fence, where a carry
+       submit leaves the import behind on purpose, so it is not recorded
+       there. */
+    if (!carry) {
+        gpu_bkc_give(g);
+        /* With no runs (SOFT_RESET_GUI dropped the draws since the last
+           carry) the cell map holds only carried cells, and the segment's
+           hulls may still include the dropped draws' extent. That extent
+           was never mirrored down, so a host store there since the carry
+           sits in the import only: the copy is clipped to the carried
+           hulls alone, or it would lay the mirror's older bytes over that
+           store. */
+        if (g->mirror_en && (nd || carried))
+            tail += gpu_disp_mirror_back(g, sl, tcb, xq, vram_mask,
+                                         nd ? clo : 0, nd ? chi : 0,
+                                         nd ? zlo : 0, nd ? zhi : 0, carried);
+        tail += gpu_disp_tail_fills(g, tcb, xq);
+        if (g->mir_audit) {
+            gpu_audit_record(g, tcb, xq, vram_mask);
+            tail++;
+        }
+    }
     g->nfills = 0;
     g->nmid   = 0;
     if (use_tq)
-        vkCmdWriteTimestamp(sl->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+        vkCmdWriteTimestamp(tcb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                             sl->tqpool, 4);
+    if (xq && !tail) {
+        /* Nothing to copy back, so the copy batch is not submitted. Its
+           closing barrier, the one the single queue records after an
+           empty mirror back, goes into the kernels' batch instead, and
+           so do its stamps, as an empty interval. */
+        if (!carry && g->mirror_en && (nd || carried))
+            gpu_cmd_barrier(sl->cb, 0,
+                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                                | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT
+                                | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                                | VK_PIPELINE_STAGE_HOST_BIT,
+                            VK_ACCESS_SHADER_WRITE_BIT
+                                | VK_ACCESS_TRANSFER_WRITE_BIT,
+                            VK_ACCESS_TRANSFER_READ_BIT
+                                | VK_ACCESS_TRANSFER_WRITE_BIT
+                                | VK_ACCESS_SHADER_READ_BIT
+                                | VK_ACCESS_SHADER_WRITE_BIT
+                                | VK_ACCESS_HOST_READ_BIT);
+        if (use_tq) {
+            vkCmdWriteTimestamp(sl->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                sl->tqpool, 5);
+            vkCmdWriteTimestamp(sl->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                sl->tqpool, 4);
+        }
+    }
     vkEndCommandBuffer(sl->cb);
-    si.commandBufferCount = 1;
-    si.pCommandBuffers    = &sl->cb;
-    if (vkQueueSubmit(g->queue, 1, &si, sl->fence) != VK_SUCCESS)
+    if (xq)
+        vkEndCommandBuffer(tcb);
+    /* the fence goes on the last batch submitted; the copy batch waits
+       for the kernels' batch, so its fence covers both */
+    if (gpu_submit(g, g->queue, sl->cb, xq && tail ? VK_NULL_HANDLE : sl->fence)
+            != VK_SUCCESS
+        || (xq && tail
+            && gpu_submit(g, g->xqueue, tcb, sl->fence) != VK_SUCCESS))
         fatal("RAGE128 GPU: queue submit failed\n");
     pthread_mutex_unlock(&g->queue_mtx);
+    if (g->mir_audit && !carry)
+        gpu_audit_check(g, sl);
     if (g->prof)
         g->pr_record_ns += prof_now() - t0;
 
@@ -5045,9 +6320,13 @@ gpu_dispatch(r128_gpu_t *g, gpu_slot_t *sl, uint32_t vram_mask,
         sl->pb_kmask |= 1u << dp[k].kernel;
     }
     sl->timestamped = use_tq;
+    sl->tq_bk_bits  = xq && tail ? g->xtqbits : g->tqbits;
     atomic_store_explicit(&sl->fence_seen, 0, memory_order_relaxed);
+    pthread_mutex_lock(&g->sub_mtx);
+    gpu_sub_add(g, sl);
     atomic_fetch_add_explicit(&g->inflight, 1, memory_order_acq_rel);
     atomic_store_explicit(&sl->submitted, 1, memory_order_release);
+    pthread_mutex_unlock(&g->sub_mtx);
     g->st_submits++;
     g->st_chained += prior != 0;
     {
@@ -5068,7 +6347,7 @@ gpu_accum_drop_3d(r128_gpu_t *g)
 {
     g->nspans          = 0;
     g->ntris           = 0;
-    g->seg_px          = 0;
+    g->ndraws          = 0;
     g->nruns           = 0;
     g->ntexq           = 0;
     g->texq_ovf        = 0;
@@ -5082,6 +6361,11 @@ gpu_accum_drop_3d(r128_gpu_t *g)
     g->seg_czstaged    = 0;
     g->npal            = 0;
     g->pal_up_gen      = 0;
+    g->seg_gen++;
+    g->npal_span   = 0;
+    g->palgen_span = 0;
+    gpu_bk_reset(g);
+    gpu_capw_reset(g);
     /* kept mid fills now precede every run the segment will gain */
     for (uint32_t i = 0; g->nmid && i < g->nfills; i++)
         if (g->fills[i].mid > 0)
@@ -5112,8 +6396,10 @@ rage128_gpu_abandon(rage128_t *dev)
 
     if (!g || !atomic_load_explicit(&g->pending, memory_order_acquire))
         return;
+    /* Carried cells belong to draws already submitted: the segment stays
+       open so its real end still copies them back. */
     pthread_mutex_lock(&g->flush_mtx);
-    if (g->nfills)
+    if (g->nfills || g->bkc_on)
         gpu_accum_drop_3d(g);
     else
         gpu_accum_reset(g);
@@ -5137,12 +6423,17 @@ gpu_flush_body(rage128_t *dev, int cause)
     gpu_disp_t  disp[GPU_RUN_CAP];
     uint32_t    ndisp = 0, rows_used = 0, nbat = 0;
     uint64_t    prof_t = 0;
-    int         drain;
+    int         drain, carry;
 
     if (!g)
         return;
+    gpu_cap_merge(g);
+    gpu_runs_compact(g);
     drain = gpu_cause_drains(g, cause);
-    if (!g->nspans && !g->nfills) {
+    /* An open segment with carried cells always submits at its real end,
+       even with nothing new queued: the submit's mirror-back is what
+       brings those cells back to the import. */
+    if (!g->nspans && !g->nfills && !g->bkc_on) {
         if (drain)
             gpu_drain_all(g, cause);
         if (atomic_load_explicit(&g->pending, memory_order_acquire))
@@ -5167,8 +6458,8 @@ gpu_flush_body(rage128_t *dev, int cause)
     if (g->prof) {
         const seg_span_t *sp = (const seg_span_t *) sl->b_spans.map;
 
-        for (uint32_t i = 0; i < g->nspans; i++)
-            g->pr_px += (uint64_t) (sp[i].x1 - sp[i].x0 + 1);
+        for (uint32_t i = 0; i < g->cw.nsp; i++)
+            g->pr_px += gpu_span_len(&sp[i]);
         prof_t = prof_now();
     }
 
@@ -5179,14 +6470,15 @@ gpu_flush_body(rage128_t *dev, int cause)
     rows  = (uint32_t *) sl->b_rows.map;
     order = (uint32_t *) sl->b_order.map;
     for (uint32_t r = 0; r < g->nruns; r++) {
-        uint32_t s0    = g->runs[r].span0;
-        uint32_t s1    = (r + 1 < g->nruns) ? g->runs[r + 1].span0 : g->nspans;
+        uint32_t nr    = gpu_run_nspans(g, r);
+        uint32_t s0    = g->cw.run[r].s0;
+        uint32_t s1    = s0 + nr; /* a serial run's span range */
         int      span;
         uint32_t kn    = g->runs[r].kernel;
         uint32_t nrows = 0, maxb = 0, maxlv = 0, proj_wg = 0;
         uint64_t run_px = 0;
 
-        if (s1 <= s0)
+        if (!nr)
             continue; /* tri record opened a run but capped out of spans */
         if (g->runs[r].serial) {
             /* serial run: no sort, no batching -- the kernel walks the
@@ -5218,18 +6510,18 @@ gpu_flush_body(rage128_t *dev, int cause)
                 g->pr_runs_k[kn]++;
                 g->pr_wg_k[kn]++;
                 for (uint32_t i = s0; i < s1; i++)
-                    g->pr_px_k[kn] += (uint64_t) (sp[i].x1 - sp[i].x0 + 1);
+                    g->pr_px_k[kn] += gpu_span_len(&sp[i]);
             }
             continue;
         }
-        span = gpu_run_groups(g, r, s0, s1, count);
+        span = gpu_run_groups(g, r, count);
         for (int row = 0; row < span; row++) {
             uint32_t c = count[row] - g->beg[row];
             uint32_t nb;
 
             if (!c)
                 continue;
-            nb                                  = gpu_batch_row(g, order, nbat, &g->ord[g->beg[row]], c);
+            nb                                  = gpu_batch_row(g, &g->lc0, order, nbat, &g->ord[g->beg[row]], c);
             rows[(rows_used + nrows) * 2u]      = nbat;
             rows[(rows_used + nrows) * 2u + 1u] = nb;
             nbat += nb;
@@ -5244,7 +6536,7 @@ gpu_flush_body(rage128_t *dev, int cause)
                 for (uint32_t j = g->beg[row]; j < count[row]; j++) {
                     uint32_t si = g->ord[j];
 
-                    row_px += (uint64_t) (sp[si].x1 - sp[si].x0 + 1);
+                    row_px += gpu_span_len(&sp[si]);
                     if (!g->sctl_of[si])
                         eligible = 0;
                     else if (!ctl) {
@@ -5258,8 +6550,8 @@ gpu_flush_body(rage128_t *dev, int cause)
                 g->pr_rows_k[kn]++;
                 g->pr_bat_k[kn] += nb;
                 run_px += row_px;
-                if (g->pr_row_nlv > maxlv)
-                    maxlv = g->pr_row_nlv;
+                if (g->lc0.pr_row_nlv > maxlv)
+                    maxlv = g->lc0.pr_row_nlv;
                 if (eligible) {
                     g->pr_erows_k[kn]++;
                     g->pr_ebat_k[kn] += nb;
@@ -5286,7 +6578,7 @@ gpu_flush_body(rage128_t *dev, int cause)
             g->pr_wgh_cur[kn][prof_wgh_bin(nrows)] += run_px;
             g->pr_wgh_proj[kn][prof_wgh_bin(proj_wg)] += run_px;
             for (uint32_t i = s0; i < s1; i++) {
-                uint64_t w = (uint64_t) (sp[i].x1 - sp[i].x0 + 1);
+                uint64_t w = gpu_span_len(&sp[i]);
 
                 g->pr_px_k[kn] += w;
                 if (!r128_gpu_variants[kn].z)
@@ -5319,18 +6611,40 @@ gpu_flush_body(rage128_t *dev, int cause)
     sl->cz_ref    = g->seg_czstaged;
     sl->mir_stg   = (atomic_load(&g->c_stg) ? 1u : 0u)
         | (atomic_load(&g->z_stg) ? 2u : 0u);
+    /* the row pairs and slot words written above, for the record upload */
+    sl->up_rows_b = rows_used * 2u * (uint32_t) sizeof(uint32_t);
+    sl->up_ord_b  = nbat * GPU_BATCH_SLOTS * (uint32_t) sizeof(uint32_t);
+    /* A cadence point only hands the GPU work early; nothing waits on
+       it. It therefore submits as a carry: the runs go out, but the
+       segment stays open. Its pending ranges and pending flag stay set,
+       so every host reader and writer still flushes the segment and
+       waits for its real end, and its store cells are carried to that
+       end, whose mirror-back copies the union once (gpu_dispatch). A
+       queued tail op writes the import after a mirror-back, which a
+       carry submit does not have, so it makes the point a real end, as
+       do the modes that check every segment. */
+    carry = cause == GF_CADENCE && ndisp && g->async && g->mirror_en
+        && g->bkc_cell && !g->verify && !g->verify2d && !dev->synctel
+        && !sl->mir_stg && !gpu_tail_mid_queued(g);
     if (g->verify)
         gpu_verify_segment(dev, g, disp, ndisp, clo, chi, zlo, zhi,
                            qlo, qhi, cause);
     else
         gpu_dispatch(g, sl, dev->vram_mask, disp, ndisp,
-                     clo, chi, zlo, zhi, qlo, qhi, rlo, rhi, flo, fhi);
+                     clo, chi, zlo, zhi, qlo, qhi, rlo, rhi, flo, fhi,
+                     carry);
 
     g->st_segments++;
     g->st_runs += ndisp;
     g->st_nruns += g->nruns; /* runs, not dispatches: like-for-like vs GPU_RUN_CAP */
     g->st_flush[cause]++;
-    gpu_accum_reset(g);
+    if (carry) {
+        gpu_bkc_take(g, clo, chi, zlo, zhi);
+        gpu_accum_drop_3d(g);
+        g->nmid = 0;
+        g->st_carry++;
+    } else
+        gpu_accum_reset(g);
 
     if (!g->verify) {
         uint32_t next = (g->build_slot + 1u) % GPU_RING_SLOTS;
@@ -5471,7 +6785,7 @@ gpu_verify_segment(rage128_t *dev, r128_gpu_t *g,
        queued-2D-write intervals are always empty here */
     gpu_dispatch(g, sl, dev->vram_mask, dp, nd,
                  clo, chi, zlo, zhi, qlo, qhi, 0xffffffffu, 0,
-                 0xffffffffu, 0);
+                 0xffffffffu, 0, 0);
     gpu_slot_retire(g, sl, cause);
 
     memcpy(snap, dev->svga.vram + clo, clen);
@@ -5494,6 +6808,10 @@ gpu_verify_segment(rage128_t *dev, r128_gpu_t *g,
                            &g->v_tris[i].v[0], &g->v_tris[i].v[1],
                            &g->v_tris[i].v[2], NULL);
     }
+    /* the import now holds the interpreter's bytes, the mirror the
+       kernels': mark the ranges so the next reader copies them down */
+    r128_vram_hnew(dev, clo, clen);
+    r128_vram_hnew(dev, zlo, zlen);
 
     g->st_verify_seg++;
     {
@@ -5595,52 +6913,64 @@ gpu_edge32_span(int64_t e, int64_t dx, int32_t n)
         && last >= INT32_MIN && last <= INT32_MAX;
 }
 
-/* First span of a triangle: write its seg_tri_t record into the build
-   slot from the JIT tri record, the draw state and the texture context. */
-static seg_tri_t *
-capture_tri_record(r128_gpu_t *g, rage128_t *dev, const r3d_texctx_t *tc,
-                   const r128_jit_tri_t *tri)
+/* Append dr to the build slot's draw records unless it equals the last
+   one appended this segment, and return its index. A segment never
+   holds more draws than triangles, so the triangle cap bounds the
+   count. */
+static uint32_t
+gpu_draw_append(r128_gpu_t *g, const seg_draw_t *dr)
 {
-    const rage128_draw_state_t *d = &tc->rs->d;
-    seg_tri_t                  *tt;
+    if (g->ndraws && !memcmp(dr, &g->draw_last, sizeof(*dr)))
+        return g->ndraws - 1;
+    memcpy(&((seg_draw_t *) g->slot[g->build_slot].b_draws.map)[g->ndraws], dr,
+           sizeof(*dr));
+    g->draw_last = *dr;
+    g->st_draws++;
+    return g->ndraws++;
+}
 
-    tt = &((seg_tri_t *) g->slot[g->build_slot].b_tris.map)[g->ntris];
-    memset(tt, 0, sizeof(*tt));
-    tt->e0dxi = tri->e0dxi;
-    tt->e1dxi = tri->e1dxi;
-    tt->e2dxi = tri->e2dxi;
-    memcpy(&tt->dZdx, &tri->dZdx, 8);
-    tt->invs     = tri->invs;
-    tt->lod_bias = d->lod_bias;
-    tt->texw0    = d->texw0;
-    tt->texh0    = d->texh0;
-    tt->texw1    = d->texw1;
-    tt->texh1    = d->texh1;
+/* Build a draw's seg_draw_t from its state and resolved sampler slots
+   and append it to the segment (shared with the previous draw when the
+   two match). Returns its index. Admission calls this once per draw and
+   segment, before any of the draw's triangles is captured. The memset
+   zeroes every field a branch below skips, so two draws with the same
+   state compare equal. */
+static uint32_t
+gpu_draw_record(r128_gpu_t *g, rage128_t *dev, const rage128_raster_state_t *rs,
+                const r3d_stage_desc_t *sd0, const r3d_stage_desc_t *sd1)
+{
+    const rage128_draw_state_t *d = &rs->d;
+    seg_draw_t                  dr_rec;
+    seg_draw_t                 *dr = &dr_rec;
+
+    memset(dr, 0, sizeof(*dr));
+    dr->lod_bias = d->lod_bias;
+    dr->texw0    = d->texw0;
+    dr->texh0    = d->texh0;
+    dr->texw1    = d->texw1;
+    dr->texh1    = d->texh1;
     /* With z off (a stencil-only draw, for one) the cell is still
        visited, so the depth compare is set to always pass (7) and the
        depth field is not written. */
-    tt->zfn    = d->z_en ? d->zfn : 7;
-    tt->z_wr   = (d->z_en && d->z_wr) ? 1 : 0;
-    tt->zbpp   = (uint32_t) d->zbpp;
-    tt->zshift = (uint32_t) d->zshift;
+    dr->zfn    = d->z_en ? d->zfn : 7;
+    dr->z_wr   = (d->z_en && d->z_wr) ? 1 : 0;
+    dr->zbpp   = (uint32_t) d->zbpp;
+    dr->zshift = (uint32_t) d->zshift;
     if (d->sten_on) {
-        tt->sten_ctl = 1u | (d->sfn << 4) | (d->sfail_op << 8)
+        dr->sten_ctl = 1u | (d->sfn << 4) | (d->sfail_op << 8)
             | (d->zpass_op << 12) | (d->zfail_op << 16);
-        tt->sten_rm = d->sref | (d->svmask << 8) | (d->swmask << 16);
+        dr->sten_rm = d->sref | (d->svmask << 8) | (d->swmask << 16);
     }
-    tt->dst_dt  = d->dst_dt;
-    tt->wmask   = d->wmask;
-    tt->dither  = d->dither ? 1 : 0;
-    tt->persp   = (d->do_persp ? 1u : 0u)
+    dr->dst_dt  = d->dst_dt;
+    dr->wmask   = d->wmask;
+    dr->dither  = d->dither ? 1 : 0;
+    dr->persp   = (d->do_persp ? 1u : 0u)
         | ((d->sec_en && !d->tex_en) ? 2u : 0u);
-    tt->spec_en = d->spec_en ? 1 : 0;
-    memcpy(tt->spa, tri->spa, sizeof(tt->spa));
-    memcpy(tt->spb, tri->spb, sizeof(tt->spb));
-    memcpy(tt->spc, tri->spc, sizeof(tt->spc));
-    tt->fog_en  = d->fog_en ? 1 : 0;
-    tt->ftab_en = (d->fog_en && d->fog_table_en) ? 1 : 0;
-    if (tt->ftab_en)
-        memcpy(tt->fog_table, tc->rs->t3d.fog_table, 256);
+    dr->spec_en = d->spec_en ? 1 : 0;
+    dr->fog_en  = d->fog_en ? 1 : 0;
+    dr->ftab_en = (d->fog_en && d->fog_table_en) ? 1 : 0;
+    if (dr->ftab_en)
+        memcpy(dr->fog_table, rs->t3d.fog_table, 256);
     /* CI4/CI8: copy the draw's palette into the slot's palette arena,
        from the rs copy so a verify replay reads the same entries; reuse
        the last copy while tex_pal_gen is unchanged. gpu_submit_prim
@@ -5649,134 +6979,173 @@ capture_tri_record(r128_gpu_t *g, rage128_t *dev, const r3d_texctx_t *tc,
         if (g->npal == 0 || g->pal_up_gen != dev->tex_pal_gen) {
             memcpy((uint32_t *) g->slot[g->build_slot].b_pal.map
                        + (size_t) g->npal * 256,
-                   tc->rs->t3d.tex_palette, 256 * sizeof(uint32_t));
+                   rs->t3d.tex_palette, 256 * sizeof(uint32_t));
             g->pal_up_gen = dev->tex_pal_gen;
             g->npal++;
         }
-        tt->pal_base = (g->npal - 1) * 256;
+        dr->pal_base = (g->npal - 1) * 256;
     }
-    tt->fga  = tri->fog[0];
-    tt->fgb  = tri->fog[1];
-    tt->fgc  = tri->fog[2];
-    tt->fogr = d->fogr;
-    tt->fogg = d->fogg;
-    tt->fogb = d->fogb;
+    dr->fogr = d->fogr;
+    dr->fogg = d->fogg;
+    dr->fogb = d->fogb;
     /* the color key values and masks are set up only for a textured
        draw; for any other draw the memset above left ck_ctl 0 (keying
        off) */
     if (d->tex_en && d->need_ck) {
-        tt->ck_ctl = (d->ck3d_on ? 1u : 0u) | (d->ckc_on ? 2u : 0u)
+        dr->ck_ctl = (d->ck3d_on ? 1u : 0u) | (d->ckc_on ? 2u : 0u)
             | (d->ckfn == 3 ? 4u : 0u);
-        tt->ck3d_clr = d->ck3d_clr;
-        tt->ck3d_msk = d->ck3d_msk;
-        tt->ckc_clr  = d->ckc_clr;
-        tt->ckc_msk  = d->ckc_msk;
+        dr->ck3d_clr = d->ck3d_clr;
+        dr->ck3d_msk = d->ck3d_msk;
+        dr->ckc_clr  = d->ckc_clr;
+        dr->ckc_msk  = d->ckc_msk;
     }
-    tt->atest_en  = d->atest_en ? 1 : 0;
-    tt->atest_fn  = d->atest_fn;
-    tt->atest_ref = d->atest_ref;
-    tt->bsrc      = d->bsrc;
-    tt->bdst      = d->bdst;
-    tt->bfcn      = d->bfcn;
-    tt->stip_en   = d->stip_en ? 1 : 0;
-    if (tt->stip_en)
-        memcpy(tt->stipple, tc->rs->stipple, sizeof(tt->stipple));
-    tt->aux_cntl  = d->aux_on ? d->aux_cntl : 0;
-    memcpy(tt->aux_x0, d->aux_x0, sizeof(tt->aux_x0));
-    memcpy(tt->aux_x1, d->aux_x1, sizeof(tt->aux_x1));
-    memcpy(tt->aux_y0, d->aux_y0, sizeof(tt->aux_y0));
-    memcpy(tt->aux_y1, d->aux_y1, sizeof(tt->aux_y1));
-    memcpy(tt->cc, d->cc, sizeof(tt->cc));
-    memcpy(tt->vca, tri->vca, sizeof(tt->vca));
-    memcpy(tt->vcb, tri->vcb, sizeof(tt->vcb));
-    memcpy(tt->vcc, tri->vcc, sizeof(tt->vcc));
-    tt->sta       = tc->sta;
-    tt->stb       = tc->stb;
-    tt->stc       = tc->stc;
-    tt->tta       = tc->tta;
-    tt->ttb       = tc->ttb;
-    tt->ttc       = tc->ttc;
-    tt->s2a       = tc->s2a;
-    tt->s2b       = tc->s2b;
-    tt->s2c       = tc->s2c;
-    tt->t2a       = tc->t2a;
-    tt->t2b       = tc->t2b;
-    tt->t2c       = tc->t2c;
-    tt->arhw      = tc->arhw;
-    tt->brhw      = tc->brhw;
-    tt->crhw      = tc->crhw;
-    tt->dSdx      = tc->dSdx;
-    tt->dSdy      = tc->dSdy;
-    tt->dTdx      = tc->dTdx;
-    tt->dTdy      = tc->dTdy;
-    tt->dWdx      = tc->dWdx;
-    tt->dWdy      = tc->dWdy;
-    tt->dS2dx     = tc->dS2dx;
-    tt->dS2dy     = tc->dS2dy;
-    tt->dT2dx     = tc->dT2dx;
-    tt->dT2dy     = tc->dT2dy;
-    tt->a2rhw     = tc->a2rhw;
-    tt->b2rhw     = tc->b2rhw;
-    tt->c2rhw     = tc->c2rhw;
-    tt->dW2dx     = tc->dW2dx;
-    tt->dW2dy     = tc->dW2dy;
-    tt->persp2    = (d->do_persp ^ d->sec_persp_diff) ? 1 : 0;
-    tt->sel_w     = d->sel_w ? 1 : 0;
-    tt->sec_sel   = d->sec_sel ? 1 : 0;
-    tt->need_lod2 = d->need_lod2 ? 1 : 0;
-    tt->top0      = d->sh[0].top;
-    tt->top1      = d->sh[1].top;
+    dr->atest_en  = d->atest_en ? 1 : 0;
+    dr->atest_fn  = d->atest_fn;
+    dr->atest_ref = d->atest_ref;
+    dr->bsrc      = d->bsrc;
+    dr->bdst      = d->bdst;
+    dr->bfcn      = d->bfcn;
+    dr->stip_en   = d->stip_en ? 1 : 0;
+    if (dr->stip_en)
+        memcpy(dr->stipple, rs->stipple, sizeof(dr->stipple));
+    dr->aux_cntl  = d->aux_on ? d->aux_cntl : 0;
+    memcpy(dr->aux_x0, d->aux_x0, sizeof(dr->aux_x0));
+    memcpy(dr->aux_x1, d->aux_x1, sizeof(dr->aux_x1));
+    memcpy(dr->aux_y0, d->aux_y0, sizeof(dr->aux_y0));
+    memcpy(dr->aux_y1, d->aux_y1, sizeof(dr->aux_y1));
+    memcpy(dr->cc, d->cc, sizeof(dr->cc));
+    dr->persp2    = (d->do_persp ^ d->sec_persp_diff) ? 1 : 0;
+    dr->sel_w     = d->sel_w ? 1 : 0;
+    dr->sec_sel   = d->sec_sel ? 1 : 0;
+    dr->need_lod2 = d->need_lod2 ? 1 : 0;
+    dr->top0      = d->sh[0].top;
+    dr->top1      = d->sh[1].top;
     for (int st = 0; st < 2; st++) {
         const r3d_stage_hdr_t *h = &d->sh[st];
 
-        tt->st_cfg[st * 8 + 0]   = h->dt | (h->aone ? 0x10u : 0u); /* 0x16 = opaque 8888 */
-        tt->st_cfg[st * 8 + 1]   = h->s3tc;
-        tt->st_cfg[st * 8 + 2]   = h->clamp_s;
-        tt->st_cfg[st * 8 + 3]   = h->clamp_t;
-        tt->st_cfg[st * 8 + 4]   = h->border;
-        tt->st_cfg[st * 8 + 5]   = h->minb;
-        tt->st_cfg[st * 8 + 6]   = h->mag;
-        tt->st_cfg[st * 8 + 7]   = h->mipdis ? 1 : 0;
-        tt->comb_cfg[st * 8 + 0] = d->comb[st].comb;
-        tt->comb_cfg[st * 8 + 1] = d->comb[st].fmsb;
-        tt->comb_cfg[st * 8 + 2] = d->comb[st].cfac;
-        tt->comb_cfg[st * 8 + 3] = d->comb[st].ifac;
-        tt->comb_cfg[st * 8 + 4] = d->comb[st].comba;
-        tt->comb_cfg[st * 8 + 5] = d->comb[st].afac;
-        tt->comb_cfg[st * 8 + 6] = d->comb[st].ifaca;
+        dr->st_cfg[st * 8 + 0]   = h->dt | (h->aone ? 0x10u : 0u); /* 0x16 = opaque 8888 */
+        dr->st_cfg[st * 8 + 1]   = h->s3tc;
+        dr->st_cfg[st * 8 + 2]   = h->clamp_s;
+        dr->st_cfg[st * 8 + 3]   = h->clamp_t;
+        dr->st_cfg[st * 8 + 4]   = h->border;
+        dr->st_cfg[st * 8 + 5]   = h->minb;
+        dr->st_cfg[st * 8 + 6]   = h->mag;
+        dr->st_cfg[st * 8 + 7]   = h->mipdis ? 1 : 0;
+        dr->comb_cfg[st * 8 + 0] = d->comb[st].comb;
+        dr->comb_cfg[st * 8 + 1] = d->comb[st].fmsb;
+        dr->comb_cfg[st * 8 + 2] = d->comb[st].cfac;
+        dr->comb_cfg[st * 8 + 3] = d->comb[st].ifac;
+        dr->comb_cfg[st * 8 + 4] = d->comb[st].comba;
+        dr->comb_cfg[st * 8 + 5] = d->comb[st].afac;
+        dr->comb_cfg[st * 8 + 6] = d->comb[st].ifaca;
     }
     /* texture-lighting word in stage 0's spare slot: the unfolded
-       pipelines read it per tri, the folded ones pin it (C_LIGHT) */
-    tt->comb_cfg[7] = d->light_on
+       pipelines read it per draw, the folded ones pin it (C_LIGHT) */
+    dr->comb_cfg[7] = d->light_on
         ? (d->lcomb.comb | (d->lcomb.fmsb << 4) | (d->lcomb.comba << 5))
         : 0u;
     if (d->tex_en)
         for (int sl = 0; sl <= d->sh[0].top; sl++) {
-            tt->slot0[sl * 4 + 0] = tc->sd0.slot[sl].lw;
-            tt->slot0[sl * 4 + 1] = tc->sd0.slot[sl].lh;
-            tt->slot0[sl * 4 + 2] = gpu_slot_base_pack(g, dev, &tc->sd0.slot[sl]);
-            tt->slot0[sl * 4 + 3] = tc->sd0.slot[sl].mask;
+            dr->slot0[sl * 4 + 0] = sd0->slot[sl].lw;
+            dr->slot0[sl * 4 + 1] = sd0->slot[sl].lh;
+            dr->slot0[sl * 4 + 2] = gpu_slot_base_pack(g, dev, &sd0->slot[sl]);
+            dr->slot0[sl * 4 + 3] = sd0->slot[sl].mask;
         }
     if (d->sec_en)
         for (int sl = 0; sl <= d->sh[1].top; sl++) {
-            tt->slot1[sl * 4 + 0] = tc->sd1.slot[sl].lw;
-            tt->slot1[sl * 4 + 1] = tc->sd1.slot[sl].lh;
-            tt->slot1[sl * 4 + 2] = gpu_slot_base_pack(g, dev, &tc->sd1.slot[sl]);
-            tt->slot1[sl * 4 + 3] = tc->sd1.slot[sl].mask;
+            dr->slot1[sl * 4 + 0] = sd1->slot[sl].lw;
+            dr->slot1[sl * 4 + 1] = sd1->slot[sl].lh;
+            dr->slot1[sl * 4 + 2] = gpu_slot_base_pack(g, dev, &sd1->slot[sl]);
+            dr->slot1[sl * 4 + 3] = sd1->slot[sl].mask;
         }
-    return tt;
+    return gpu_draw_append(g, dr);
 }
 
-/* Per-triangle coverage counters (the close-time stats printer). */
+/* First span of a triangle: write its seg_tri_t record into the build
+   slot from the JIT tri record and the texture context. Its draw state
+   is the draw record admission appended for the draw
+   (gpu_draw_record). */
 static void
-capture_tri_coverage(r128_gpu_t *g, const r3d_texctx_t *tc,
-                     const rage128_draw_state_t *d, const seg_tri_t *tt)
+capture_tri_record(r128_gpu_t *g, const gpu_capw_t *pw, const r3d_texctx_t *tc,
+                   const r128_jit_tri_t *tri)
 {
-    uint32_t full = (d->dst_dt == 6) ? 0xffffffffu : 0xffffu;
+    seg_tri_t *tt;
+
+    tt = &((seg_tri_t *) g->slot[g->build_slot].b_tris.map)[pw->cur_tri];
+    tt->e0dxi = tri->e0dxi;
+    tt->e1dxi = tri->e1dxi;
+    tt->e2dxi = tri->e2dxi;
+    memcpy(&tt->dZdx, &tri->dzx, 8);
+    /* The edge seeds take the fill-rule bias back out (wrapping, as the
+       kernel's sums wrap): the kernel uses the edge values only for the
+       barycentric weights, and every CPU lane adds the bias back before
+       its convert. A constant attribute then lands unscaled on small
+       triangles. The clip in the span capture uses the biased values, so
+       coverage keeps the fill rule. */
+    tt->e0o   = (int64_t) ((uint64_t) tri->e0o + (uint64_t) tri->e0b);
+    tt->e1o   = (int64_t) ((uint64_t) tri->e1o + (uint64_t) tri->e1b);
+    tt->e2o   = (int64_t) ((uint64_t) tri->e2o + (uint64_t) tri->e2b);
+    tt->e0dyi = tri->e0dyi;
+    tt->e1dyi = tri->e1dyi;
+    tt->e2dyi = tri->e2dyi;
+    tt->zo    = tri->zo;
+    tt->dzy   = tri->dzy;
+    tt->invs  = tri->invs;
+    memcpy(tt->vca, tri->vca, sizeof(tt->vca));
+    memcpy(tt->vcb, tri->vcb, sizeof(tt->vcb));
+    memcpy(tt->vcc, tri->vcc, sizeof(tt->vcc));
+    tt->sta   = tc->sta;
+    tt->stb   = tc->stb;
+    tt->stc   = tc->stc;
+    tt->tta   = tc->tta;
+    tt->ttb   = tc->ttb;
+    tt->ttc   = tc->ttc;
+    tt->s2a   = tc->s2a;
+    tt->s2b   = tc->s2b;
+    tt->s2c   = tc->s2c;
+    tt->t2a   = tc->t2a;
+    tt->t2b   = tc->t2b;
+    tt->t2c   = tc->t2c;
+    tt->arhw  = tc->arhw;
+    tt->brhw  = tc->brhw;
+    tt->crhw  = tc->crhw;
+    tt->dSdx  = tc->dSdx;
+    tt->dSdy  = tc->dSdy;
+    tt->dTdx  = tc->dTdx;
+    tt->dTdy  = tc->dTdy;
+    tt->dWdx  = tc->dWdx;
+    tt->dWdy  = tc->dWdy;
+    tt->dS2dx = tc->dS2dx;
+    tt->dS2dy = tc->dS2dy;
+    tt->dT2dx = tc->dT2dx;
+    tt->dT2dy = tc->dT2dy;
+    tt->a2rhw = tc->a2rhw;
+    tt->b2rhw = tc->b2rhw;
+    tt->c2rhw = tc->c2rhw;
+    tt->dW2dx = tc->dW2dx;
+    tt->dW2dy = tc->dW2dy;
+    memcpy(tt->spa, tri->spa, sizeof(tt->spa));
+    memcpy(tt->spb, tri->spb, sizeof(tt->spb));
+    memcpy(tt->spc, tri->spc, sizeof(tt->spc));
+    tt->fga   = tri->fog[0];
+    tt->fgb   = tri->fog[1];
+    tt->fgc   = tri->fog[2];
+
+    tt->draw = pw->cap_draw;
+}
+
+/* Per-primitive coverage counters (the close-time stats printer),
+   counted at admission for every primitive the backend accepts. */
+static void
+capture_tri_coverage(r128_gpu_t *g, const rage128_raster_state_t *rs, int kern,
+                     int smip)
+{
+    const rage128_draw_state_t *d    = &rs->d;
+    uint32_t                    full = (d->dst_dt == 6) ? 0xffffffffu : 0xffffu;
 
     g->st_cov_dt[d->dst_dt & 15]++;
-    if (g->cur_kernel >= 0 && g->cur_kernel < GPU_KERNELS)
-        g->st_cov_k[g->cur_kernel]++;
+    if (kern >= 0 && kern < GPU_KERNELS)
+        g->st_cov_k[kern]++;
     g->st_cov_dith[d->dither ? 1 : 0]++;
     if ((d->wmask & full) != full)
         g->st_cov_wmask_partial++;
@@ -5800,19 +7169,10 @@ capture_tri_coverage(r128_gpu_t *g, const r3d_texctx_t *tc,
             if ((d->sh[st].dt & 15) == 0)
                 g->st_cov_texs3[d->sh[st].s3tc & 3]++;
         }
-    {
-        int smip = 0;
-
-        for (int sl = 0; sl <= d->sh[0].top && d->tex_en; sl++)
-            smip |= (tt->slot0[sl * 4 + 2] & 0x80000000u) != 0;
-        for (int sl = 0; sl <= d->sh[1].top && d->sec_en; sl++)
-            smip |= (tt->slot1[sl * 4 + 2] & 0x80000000u) != 0;
-        g->st_cov_smip += smip;
-    }
-    if (tc->rs->c_staged || tc->rs->z_staged) {
-        g->seg_czstaged = 1;
-        g->st_cov_cstg += tc->rs->c_staged != 0;
-        g->st_cov_zstg += tc->rs->z_staged != 0;
+    g->st_cov_smip += (uint64_t) smip;
+    if (rs->c_staged || rs->z_staged) {
+        g->st_cov_cstg += rs->c_staged != 0;
+        g->st_cov_zstg += rs->z_staged != 0;
     }
     if (d->sten_on) {
         g->st_cov_sten[d->zshift ? 0 : 1]++;
@@ -5824,7 +7184,10 @@ capture_tri_coverage(r128_gpu_t *g, const r3d_texctx_t *tc,
 /* Open a new run when the kernel, the combine tuple (which selects the
    folded pipeline) or the serial flag changes, or a break was requested.
    A split caused by the tuple alone is counted in st_tsplit: it is the
-   extra dispatches that pipeline folding costs. */
+   extra dispatches that pipeline folding costs. Admission opens runs, in
+   program order, so the run index a queued 2D op records and the run cap
+   are current; the run's first span is set when its first primitive is
+   captured (gpu_cap_prim). */
 static void
 capture_run_open(r128_gpu_t *g)
 {
@@ -5837,9 +7200,10 @@ capture_run_open(r128_gpu_t *g)
         if (g->nruns > 0 && !g->run_break
             && g->runs[g->nruns - 1].kernel == (uint32_t) g->cur_kernel)
             g->st_tsplit++;
-        g->run_break = 0;
         ru           = &g->runs[g->nruns++];
-        ru->span0    = g->nspans;
+        ru->brk      = (uint32_t) g->run_break;
+        g->run_break = 0;
+        ru->span0    = GPU_SPAN_UNSET;
         ru->kernel   = (uint32_t) g->cur_kernel;
         ru->tuple    = g->cur_tuple;
         ru->serial   = (uint32_t) g->cur_serial;
@@ -5907,8 +7271,15 @@ gpu_fq_add(r128_gpu_t *g, uint32_t lo, uint32_t hi)
 static void
 gpu_f_add(r128_gpu_t *g, uint32_t lo, uint32_t hi)
 {
+    /* Published in whole 32-bit words. The rectangle and
+       read-modify-write kernels load and store the word at each end of
+       a row, so a CPU store to a byte that only shares such a word
+       must wait for the op like a store into its bytes: every CPU,
+       scanout and 2D barrier tests these ranges. */
+    lo &= ~3u;
+    hi = hi > 0xfffffffcu ? 0xffffffffu : (hi + 3u) & ~3u;
     gpu_f_begin(g);
-    rng_ext(&g->f_lo, &g->f_hi, lo, hi);
+    rng_pub(g, &g->f_lo, &g->f_hi, lo, hi, 1);
     gpu_fq_add(g, lo, hi);
     gpu_f_end(g);
 }
@@ -5923,7 +7294,8 @@ gpu_f_add(r128_gpu_t *g, uint32_t lo, uint32_t hi)
    skipped. */
 static void
 capture_run_texrange(r128_gpu_t *g, const rage128_t *dev,
-                     const r3d_texctx_t *tc, const rage128_draw_state_t *d)
+                     const r3d_stage_desc_t *sd0, const r3d_stage_desc_t *sd1,
+                     const rage128_draw_state_t *d)
 {
     seg_run_t *ru = &g->runs[g->nruns - 1];
     /* this triangle's resident ranges, empty for a slot that is off,
@@ -5932,7 +7304,7 @@ capture_run_texrange(r128_gpu_t *g, const rage128_t *dev,
     int      top[2], same = g->texq_memo_valid;
 
     for (int st = 0; st < 2; st++) {
-        const r3d_stage_desc_t *sd = st ? &tc->sd1 : &tc->sd0;
+        const r3d_stage_desc_t *sd = st ? sd1 : sd0;
 
         top[st] = (st == 0 ? d->tex_en : d->sec_en) ? d->sh[st].top : -1;
         if (same && top[st] != g->texq_memo_top[st])
@@ -5983,12 +7355,59 @@ capture_run_texrange(r128_gpu_t *g, const rage128_t *dev,
     g->texq_memo_valid = 1;
 }
 
+/* The byte range [*lo, *hi) of pixels [x0, x0 + n) at b bytes each,
+   relative to the row base the span record carries. On a tiled row the
+   tile transform is applied to the first and last byte; it keeps a row's
+   bytes in x order (each 64-byte tile column of the row lies 1 KB past
+   the one before), so the range holds every byte of those pixels, and
+   of this row it holds no other byte. The bytes of the tile row's other
+   rows that fall between are never this row's: two spans of one row
+   overlap in such ranges exactly when their pixels share a byte, which
+   is what the leveler needs. */
+static inline void
+gpu_row_bytes(int tiled, uint32_t x0, uint32_t n, uint32_t b, uint32_t *lo,
+              uint32_t *hi)
+{
+    if (!tiled || !n || !b) {
+        *lo = x0 * b;
+        *hi = (x0 + n) * b;
+        return;
+    }
+    *lo = r128_tile_x(x0 * b);
+    *hi = r128_tile_x((x0 + n) * b - 1u) + 1u;
+}
+
+/* Mark the copy-back cells of pixels [x0, x0 + n) at b bytes each, on a
+   row whose kernel base is kbase. A tiled row's bytes are one run per
+   64-byte tile column, so each column's run is marked on its own: the
+   bytes between belong to other rows, and marking them would copy back
+   bytes this segment does not store. */
+static void
+gpu_bk_mark_row(r128_gpu_t *g, int tiled, uint32_t kbase, uint32_t x0,
+                uint32_t n, uint32_t b, uint32_t vram_mask)
+{
+    uint32_t xb = x0 * b, xe = (x0 + n) * b;
+
+    if (!tiled) {
+        gpu_bk_mark(g, kbase + xb, xe - xb, vram_mask);
+        return;
+    }
+    while (xb < xe) {
+        uint32_t ce = (xb | 63u) + 1u;
+
+        if (ce > xe)
+            ce = xe;
+        gpu_bk_mark(g, kbase + r128_tile_x(xb), ce - xb, vram_mask);
+        xb = ce;
+    }
+}
+
 /* Fill the host side tables for span si, pixels [cx, cx+cw). bb_of gets
    the span's color and z byte ranges for the leveler's alias test, in
    the address space the kernel stores to: kdrow and kzrow are the row
    bases the span record carries (a resident row masked into VRAM, a
-   staged one tagged with bit 31 and relative to its arena; both already
-   rebased to the tile column on a tiled surface). Color is sized by the
+   staged one tagged with bit 31 and relative to its arena), and a tiled
+   row's range comes from gpu_row_bytes. Color is sized by the
    destination bpp, z by zbpp even when z is off, which can only
    over-report an overlap. Comparing whole addresses rather than offsets
    within a row lets the leveler order spans of different rows, which a
@@ -6014,11 +7433,15 @@ capture_span_class(r128_gpu_t *g, uint32_t si, const rage128_draw_state_t *ds,
 {
     uint32_t cb   = (ds->dst_dt == 6) ? 4u : 2u;
     uint32_t size = vram_mask + 1u;
+    uint32_t lo, hi;
 
-    g->bb_of[si].c0 = kdrow + (uint32_t) cx * cb;
-    g->bb_of[si].c1 = kdrow + (uint32_t) (cx + cw) * cb;
-    g->bb_of[si].z0 = kzrow + (uint32_t) cx * (uint32_t) ds->zbpp;
-    g->bb_of[si].z1 = kzrow + (uint32_t) (cx + cw) * (uint32_t) ds->zbpp;
+    gpu_row_bytes(ds->c_tiled, (uint32_t) cx, (uint32_t) cw, cb, &lo, &hi);
+    g->bb_of[si].c0 = kdrow + lo;
+    g->bb_of[si].c1 = kdrow + hi;
+    gpu_row_bytes(ds->z_tiled, (uint32_t) cx, (uint32_t) cw, (uint32_t) ds->zbpp,
+                  &lo, &hi);
+    g->bb_of[si].z0 = kzrow + lo;
+    g->bb_of[si].z1 = kzrow + hi;
     /* a staged row base carries bit 31 and is never masked, so only a
        resident range (bit 31 clear, base below the size) can cross the
        top */
@@ -6084,31 +7507,34 @@ static void
 capture_run_bounds(r128_gpu_t *g, const r3d_texctx_t *tc, int32_t py,
                    int32_t cx, int32_t cw, uint32_t drow, uint32_t zrow)
 {
-    seg_run_t                    *ru   = &g->runs[g->nruns - 1];
+    gpu_wrun_t                   *ru   = &g->cw.run[g->cw.cap_run];
     const rage128_raster_state_t *rs   = tc->rs;
     uint32_t                      cb   = (rs->d.dst_dt == 6) ? 4u : 2u;
     uint32_t                      zb   = (uint32_t) rs->d.zbpp;
     uint32_t                      size = tc->dev->vram_mask + 1u;
     int                           zlive = (rs->d.z_en || rs->d.sten_on) && rs->d.zrowpx;
     int                           wrap  = 0;
+    uint32_t                      lo, hi;
 
     if (py < ru->pymin)
         ru->pymin = py;
     if (py > ru->pymax)
         ru->pymax = py;
     if (!rs->c_staged) {
-        if (drow + (uint32_t) cx * cb < ru->c0)
-            ru->c0 = drow + (uint32_t) cx * cb;
-        if (drow + (uint32_t) (cx + cw) * cb > ru->c1)
-            ru->c1 = drow + (uint32_t) (cx + cw) * cb;
-        wrap |= drow + (uint32_t) (cx + cw) * cb > size;
+        gpu_row_bytes(rs->d.c_tiled, (uint32_t) cx, (uint32_t) cw, cb, &lo, &hi);
+        if (drow + lo < ru->c0)
+            ru->c0 = drow + lo;
+        if (drow + hi > ru->c1)
+            ru->c1 = drow + hi;
+        wrap |= drow + hi > size;
     }
     if (!rs->z_staged) {
-        if (zrow + (uint32_t) cx * zb < ru->z0)
-            ru->z0 = zrow + (uint32_t) cx * zb;
-        if (zrow + (uint32_t) (cx + cw) * zb > ru->z1)
-            ru->z1 = zrow + (uint32_t) (cx + cw) * zb;
-        wrap |= zlive && zrow + (uint32_t) (cx + cw) * zb > size;
+        gpu_row_bytes(rs->d.z_tiled, (uint32_t) cx, (uint32_t) cw, zb, &lo, &hi);
+        if (zrow + lo < ru->z0)
+            ru->z0 = zrow + lo;
+        if (zrow + hi > ru->z1)
+            ru->z1 = zrow + hi;
+        wrap |= zlive && zrow + hi > size;
     }
     if (!ru->rowalias
         && ((uint32_t) (cx + cw - 1) >= rs->dst_pitch
@@ -6119,42 +7545,25 @@ capture_run_bounds(r128_gpu_t *g, const r3d_texctx_t *tc, int32_t py,
     }
 }
 
-/* The covered columns of a whole row, before the tiled walk splits it
-   into tile-column pieces: the same accept test and the same edge clip
-   rage128_gpu_capture_span applies to each piece, run once on the full
-   row. The clip is exact per pixel (each edge keeps the columns where its
-   integer edge value is >= 0), so the row's range is exactly the union of
-   what the pieces would capture, and a piece outside it would capture
-   nothing. Returns 0 when the row has no covered column. */
-int
-rage128_gpu_capture_row_cover(const r128_jit_tri_t *tri, int64_t e0,
-                              int64_t e1, int64_t e2, int32_t py,
-                              int32_t *cx0, int32_t *cx1)
-{
-    int32_t lo = 0, hi;
-
-    if (py < 0 || py >= (int32_t) GPU_ROW_CAP || tri->x1 < tri->x0)
-        return 0;
-    hi = tri->x1 - tri->x0;
-    if (!gpu_clip_edge(e0, tri->e0dxi, &lo, &hi)
-        || !gpu_clip_edge(e1, tri->e1dxi, &lo, &hi)
-        || !gpu_clip_edge(e2, tri->e2dxi, &lo, &hi))
-        return 0;
-    *cx0 = tri->x0 + lo;
-    *cx1 = tri->x0 + hi;
-    return 1;
-}
-
+/* Capture one row of a triangle: drow and zrow are the row bases the
+   walk computed, linear or, on a tiled target, the row's base inside its
+   tile row, and the row's whole bounding-box range [tri->x0, tri->x1] is
+   passed in one call on either layout. The kernel applies the tile
+   transform per pixel, so a tiled row is not split at its 64-byte tile
+   columns here; only the copy-back marks are made per tile column
+   (gpu_bk_mark_row). */
 uint64_t
 rage128_gpu_capture_span(const r128_jit_tri_t *tri, int64_t e0, int64_t e1,
-                         int64_t e2, double zline, uint32_t drow, uint32_t zrow,
+                         int64_t e2, int64_t zline, uint32_t drow, uint32_t zrow,
                          int32_t py)
 {
     const r3d_texctx_t *tc  = (const r3d_texctx_t *) tri->texctx;
     rage128_t          *dev = tc->dev;
     r128_gpu_t         *g   = (r128_gpu_t *) dev->gpu;
+    gpu_capw_t         *pw  = &g->cw;
     int32_t             x0 = tri->x0, x1 = tri->x1;
     int32_t             lo = 0, hi;
+    uint32_t            tiled;
 
     if (py < 0 || py >= (int32_t) GPU_ROW_CAP || x1 < x0)
         return 0xffffffffu; /* nothing to capture (rare: the walk clamps) */
@@ -6177,27 +7586,33 @@ rage128_gpu_capture_span(const r128_jit_tri_t *tri, int64_t e0, int64_t e1,
     e0 += (int64_t) lo * tri->e0dxi;
     e1 += (int64_t) lo * tri->e1dxi;
     e2 += (int64_t) lo * tri->e2dxi;
-    for (int32_t q = 0; q < lo; q++)
-        zline += tri->dZdx;
+    /* The kernel computes depth from the plane seed, so the walked depth
+       only feeds the register harness's hook below. x0, x1, py and the
+       256-pixel chunks below fit the packed span fields: the draw clips
+       x to the scissor, a signed 14-bit field clamped at 0, and py was
+       checked above. */
+    (void) zline;
 
-    if (g->cur_tri < 0) {
-        const rage128_draw_state_t *d  = &tc->rs->d;
-        const seg_tri_t            *tt = capture_tri_record(g, dev, tc, tri);
-
-        g->cur_tri = (int32_t) g->ntris++;
-        g->st_tris++;
-        capture_tri_coverage(g, tc, d, tt);
-        capture_run_open(g);
-        capture_run_texrange(g, dev, tc, d);
+    if (!pw->spanned) {
+        /* The primitive's first span: the triangle and draw records, and
+           the draw's palette snapshot, are taken here, in capture order,
+           as only a triangle with a span needs them. */
+        pw->spanned = 1;
+        if (!g->adm.seg_rec || g->adm.seg_gen != g->seg_gen) {
+            g->adm.draw_idx = gpu_draw_record(g, dev, tc->rs, &g->adm.sd0,
+                                              &g->adm.sd1);
+            g->adm.seg_rec  = 1;
+        }
+        pw->cap_draw = g->adm.draw_idx;
+        pw->cur_tri  = (int32_t) g->ntris++;
+        capture_tri_record(g, pw, tc, tri);
     }
 
     /* Split the row into chunks of at most 256 pixels, one per kernel
-       workgroup of 256 threads. Each chunk's z seed is reached by
-       adding dZdx once per pixel, in double precision, so it rounds the
-       same way as the interpreter's per-pixel walk and the ladder
-       kernel's. */
+       workgroup of 256 threads. */
+    tiled = (tc->rs->d.c_tiled ? GPU_SPAN_CTILED : 0u)
+        | (tc->rs->d.z_tiled ? GPU_SPAN_ZTILED : 0u);
     {
-        double  zc = zline;
         int32_t cx = x0;
 
         g->st_px_total += (uint64_t) (x1 - x0 + 1);
@@ -6206,43 +7621,35 @@ rage128_gpu_capture_span(const r128_jit_tri_t *tri, int64_t e0, int64_t e1,
             g->st_wide_px += (uint64_t) (x1 - x0 + 1);
         }
 
-        while (cx <= x1 && g->nspans < GPU_SPAN_CAP) {
+        while (cx <= x1 && pw->nsp < GPU_SPAN_CAP) {
             int32_t     cw = x1 - cx + 1;
             seg_span_t *sp;
             uint32_t    kdrow, kzrow; /* row bases as the kernel addresses them */
 
             if (cw > 256)
                 cw = 256;
-            /* b_lad holds exactly GPU_PX_CAP words and the ladder kernel
-               writes [px_base, px_base+cw*pxw) with no bound test, so
-               seg_px must never pass the cap. The span is cut to fit;
-               whatever does not fit is counted as dropped after the
-               loop. A table-fog span stores two ladder words per pixel
-               (the z rung and the fog fraction), so it counts at twice
-               its width. */
-            uint32_t pxw = (tc->rs->d.fog_en && tc->rs->d.fog_table_en) ? 2u : 1u;
+            sp = &((seg_span_t *) g->slot[g->build_slot].b_spans.map)[pw->nsp];
+            /* The span records no edge or depth values: the kernel
+               computes them at each pixel from the triangle's plane
+               seeds, which give the unbiased edge values (e0 + e0b and
+               so on here, at cx) and the walked depth. The 32-bit flag
+               is tested on those unbiased values, which are what the
+               kernel computes; the clip above used the biased ones, so
+               coverage keeps the fill rule. */
+            {
+                int edge32 = gpu_edge32_span(e0 + tri->e0b, tri->e0dxi, cw)
+                    && gpu_edge32_span(e1 + tri->e1b, tri->e1dxi, cw)
+                    && gpu_edge32_span(e2 + tri->e2b, tri->e2dxi, cw);
 
-            if (g->seg_px + (uint32_t) cw * pxw > GPU_PX_CAP) {
-                cw = (int32_t) ((GPU_PX_CAP - g->seg_px) / pxw);
-                if (cw <= 0)
-                    break;
+                gpu_span_pack(sp, cx, cx + cw - 1, py, pw->cur_tri, edge32,
+                              tiled);
+#    ifdef R128_GPU_SPAN_TAP
+                /* the register harness's hook: the walked values the
+                   plane seeds must reproduce */
+                R128_GPU_SPAN_TAP(pw->nsp, e0 + tri->e0b, e1 + tri->e1b, e2 + tri->e2b,
+                                  zline + (int64_t) (cx - tri->x0) * tri->dzx);
+#    endif
             }
-            sp = &((seg_span_t *) g->slot[g->build_slot].b_spans.map)[g->nspans];
-            /* The clip above used the biased edge values, so coverage
-               keeps the fill rule. The shader reads the recorded edges
-               only for the barycentric weights, so the record takes the
-               unbiased values: the bias flags from the triangle record
-               added back, as every CPU lane does before its convert. A
-               constant attribute then lands unscaled on small
-               triangles. */
-            sp->e0 = e0 + tri->e0b;
-            sp->e1 = e1 + tri->e1b;
-            sp->e2 = e2 + tri->e2b;
-            memcpy(&sp->zline, &zc, 8);
-            sp->x0  = cx;
-            sp->x1  = cx + cw - 1;
-            sp->py  = py;
-            sp->tri = g->cur_tri;
             /* A color or z target staged from AGP memory gets bit 31 and
                the row base relative to the stage arena (row address
                minus surface base, the interpreter's staged index); the
@@ -6259,28 +7666,34 @@ rage128_gpu_capture_span(const r128_jit_tri_t *tri, int64_t e0, int64_t e1,
                      : (zrow & dev->vram_mask);
             sp->drow    = kdrow;
             sp->zrow    = kzrow;
-            sp->px_base = g->seg_px;
-            /* the 32-bit range test runs on the recorded values, which
-               are what the shader steps */
-            sp->pad1 = gpu_edge32_span(sp->e0, tri->e0dxi, cw)
-                && gpu_edge32_span(sp->e1, tri->e1dxi, cw)
-                && gpu_edge32_span(sp->e2, tri->e2dxi, cw);
-            g->seg_px += (uint32_t) cw * pxw;
-            g->py_of[g->nspans] = (uint16_t) py;
-            capture_span_class(g, g->nspans, &tc->rs->d, cx, cw, kdrow, kzrow,
+            /* The bytes this span can store, for the mirror's copy back:
+               color on a resident target, and depth where the kernel
+               writes the cell (depth write with the depth test on, or
+               stencil, which updates its byte whatever the tests say).
+               A staged target is an arena the kernels address directly
+               and is never copied. */
+            if (g->bk_cell) {
+                const rage128_draw_state_t *dd = &tc->rs->d;
+
+                if (!(kdrow & 0x80000000u))
+                    gpu_bk_mark_row(g, dd->c_tiled, kdrow, (uint32_t) cx,
+                                    (uint32_t) cw, (uint32_t) dd->bpp,
+                                    dev->vram_mask);
+                if (((dd->z_en && dd->z_wr) || dd->sten_on)
+                    && !(kzrow & 0x80000000u))
+                    gpu_bk_mark_row(g, dd->z_tiled, kzrow, (uint32_t) cx,
+                                    (uint32_t) cw, (uint32_t) dd->zbpp,
+                                    dev->vram_mask);
+            }
+            g->py_of[pw->nsp] = (uint16_t) py;
+            capture_span_class(g, pw->nsp, &tc->rs->d, cx, cw, kdrow, kzrow,
                                dev->vram_mask);
-            g->nspans++;
+            pw->nsp++;
             g->st_spans++;
             capture_run_bounds(g, tc, py, cx, cw, drow, zrow);
 
-            /* Seed the next chunk only when one follows. The z walk is a
-               dependent double-add per pixel and nothing reads its result
-               past the last chunk; spans wider than one chunk (st_wide_spans)
-               are the only ones that need it, and there the sequential add
-               stays, matching the interpreter's and the ladder's rounding. */
+            /* Seed the next chunk only when one follows. */
             if (cx + cw <= x1) {
-                for (int q = 0; q < cw; q++)
-                    zc += tri->dZdx;
                 e0 += (int64_t) cw * tri->e0dxi;
                 e1 += (int64_t) cw * tri->e1dxi;
                 e2 += (int64_t) cw * tri->e2dxi;
@@ -6313,7 +7726,7 @@ rage128_gpu_capture_span(const r128_jit_tri_t *tri, int64_t e0, int64_t e1,
    functions must agree: a count that is too low drops pixels. */
 uint64_t
 rage128_gpu_count_span(const r128_jit_tri_t *tri, int64_t e0, int64_t e1,
-                       int64_t e2, double zline, uint32_t drow, uint32_t zrow,
+                       int64_t e2, int64_t zline, uint32_t drow, uint32_t zrow,
                        int32_t py)
 {
     const r3d_texctx_t *tc = (const r3d_texctx_t *) tri->texctx;
@@ -6379,6 +7792,27 @@ rage128_gpu_fallback_guard(rage128_t *dev, const rage128_raster_state_t *rs,
             }
 }
 
+/* The rows prim_ranges names cover every color and depth byte the CPU
+   path can store for the primitive (they are the fallback guard's
+   hazard ranges), so marking them keeps the mirror's map whole. The
+   mark may precede the stores: this is the submit thread, and no
+   recording can run between them. */
+void
+rage128_gpu_cpu_prim(rage128_t *dev, const rage128_raster_state_t *rs,
+                     const r3d_vtx_t *a, const r3d_vtx_t *b,
+                     const r3d_vtx_t *c)
+{
+    uint32_t clo, chi, zlo, zhi;
+
+    if (!dev->vram_hnew)
+        return;
+    prim_ranges(rs, dev->vram_mask, a, b, c, &clo, &chi, &zlo, &zhi);
+    if (chi > clo)
+        r128_vram_hnew(dev, clo, chi - clo);
+    if (zhi > zlo)
+        r128_vram_hnew(dev, zlo, zhi - zlo);
+}
+
 /* A point is split into the interpreter's own two triangles
    (r3d_point_tris) and each goes through the triangle path, so the GPU
    draws the same triangles the CPU lane would and matches it bit for
@@ -6395,10 +7829,284 @@ gpu_submit_prim_tris(rage128_t *dev, const rage128_raster_state_t *rs,
         if (!rage128_gpu_submit_tri(dev, rs, &v[t * 3], &v[t * 3 + 1],
                                     &v[t * 3 + 2])) {
             gpu = 0;
+            rage128_gpu_cpu_prim(dev, rs, &v[t * 3], &v[t * 3 + 1],
+                                 &v[t * 3 + 2]);
             rage128_3d_tri(dev, rs, 0, 0, &v[t * 3], &v[t * 3 + 1],
                            &v[t * 3 + 2], rage128_jit_get_block(dev, &rs->d));
         }
     return gpu;
+}
+
+/* Capture one admitted primitive at once, on the submit thread, under
+   the caller's own state: the walk of rage128_3d_tri or rage128_3d_line
+   with the span capture as its row callback, every row in walk order,
+   into run run. The triangle record waits for the first span
+   (rage128_gpu_capture_span). A primitive with a span is counted for the
+   palette cap here (npal_span). */
+static void
+gpu_cap_prim(rage128_t *dev, r128_gpu_t *g, const rage128_raster_state_t *rs,
+             const r3d_vtx_t *a, const r3d_vtx_t *b, const r3d_vtx_t *c,
+             int line, uint32_t run, int exact, uint32_t need)
+{
+    gpu_capw_t *pw     = &g->cw;
+    gpu_wrun_t *wr     = &pw->run[run];
+    uint64_t    t0     = g->prof ? prof_now() : 0;
+    uint32_t    palgen = dev->tex_pal_gen; /* as admission saw it */
+    uint32_t    sp0;
+
+    if (wr->s0 == GPU_SPAN_UNSET) {
+        wr->s0       = pw->nsp;
+        wr->s1       = pw->nsp;
+        wr->pymin    = INT32_MAX;
+        wr->pymax    = INT32_MIN;
+        wr->c0       = 0xffffffffu;
+        wr->z0       = 0xffffffffu;
+        wr->c1       = 0;
+        wr->z1       = 0;
+        wr->rowalias = 0;
+    }
+    pw->cap_run = run;
+    pw->cur_tri = -1;
+    pw->spanned = 0;
+    sp0         = pw->nsp;
+    if (line)
+        rage128_3d_line(dev, rs, 0, 0, a, b, rage128_gpu_capture_span);
+    else
+        rage128_3d_tri(dev, rs, 0, 0, a, b, c, rage128_gpu_capture_span);
+    wr->s1    = pw->nsp;
+    g->nspans = pw->nsp;
+    /* A re-counted draw was accepted on the count-only walk's figures,
+       and the capture repeats that walk, so it must use exactly that
+       many spans. Log a mismatch. */
+    if (exact && pw->nsp - sp0 != need) {
+        if (!g->st_reprice_miss)
+            gpu_err("RAGE128 GPU: reprice miss: predicted %u spans,"
+                    " capture consumed %u\n",
+                    need, pw->nsp - sp0);
+        g->st_reprice_miss++;
+    }
+    if (pw->spanned && gpu_draw_ci(&rs->d)
+        && (g->npal_span == 0 || g->palgen_span != palgen)) {
+        g->npal_span++;
+        g->palgen_span = palgen;
+    }
+    if (g->prof)
+        g->pr_capture_ns += prof_now() - t0;
+}
+
+/* Spans run r holds. */
+static uint32_t
+gpu_run_nspans(const r128_gpu_t *g, uint32_t r)
+{
+    const gpu_wrun_t *wr = &g->cw.run[r];
+
+    return wr->s0 == GPU_SPAN_UNSET ? 0 : wr->s1 - wr->s0;
+}
+
+/* Fold the capture into the segment at the flush: each run's row and
+   byte bounds and row-alias flag, and the copy-back's guard word. */
+static void
+gpu_cap_merge(r128_gpu_t *g)
+{
+    for (uint32_t r = 0; r < g->nruns; r++) {
+        seg_run_t        *ru = &g->runs[r];
+        const gpu_wrun_t *wr = &g->cw.run[r];
+
+        if (wr->s0 == GPU_SPAN_UNSET)
+            continue;
+        ru->rowalias |= wr->rowalias;
+        if (wr->pymin < ru->pymin)
+            ru->pymin = wr->pymin;
+        if (wr->pymax > ru->pymax)
+            ru->pymax = wr->pymax;
+        if (wr->c0 < ru->c0)
+            ru->c0 = wr->c0;
+        if (wr->c1 > ru->c1)
+            ru->c1 = wr->c1;
+        if (wr->z0 < ru->z0)
+            ru->z0 = wr->z0;
+        if (wr->z1 > ru->z1)
+            ru->z1 = wr->z1;
+    }
+    g->bk_guard |= g->cw.bk_guard;
+    g->cw.bk_guard = 0;
+}
+
+/* Admission opens a run for every primitive whose kernel, tuple or
+   serial flag differs from the last run's, but a run only matters once
+   a primitive in it produces a span. A run whose primitives all miss
+   the scissor is therefore empty, and it can split two runs that would
+   otherwise be one. This removes the empty runs and merges each run
+   into the one before it when the two share kernel, tuple and serial
+   flag and no run break came between them (a break an empty run
+   consumed passes to the next run, as the break would have waited for
+   the next captured span).
+   The runs left, and the run index each queued 2D op records, are then
+   the runs opened at the first span of a primitive, so the run cap and
+   the dispatches follow the captured spans alone. */
+static void
+gpu_runs_compact(r128_gpu_t *g)
+{
+    uint32_t newidx[GPU_RUN_CAP + 1];
+    uint32_t n = 0, carry = 0;
+
+    for (uint32_t r = 0; r < g->nruns; r++) {
+        seg_run_t *ru = &g->runs[r];
+        uint32_t   brk;
+
+        newidx[r] = n;
+        if (!gpu_run_nspans(g, r)) {
+            carry |= ru->brk;
+            continue;
+        }
+        brk   = ru->brk | carry;
+        carry = 0;
+        if (n && !brk && g->runs[n - 1].kernel == ru->kernel
+            && g->runs[n - 1].tuple == ru->tuple
+            && g->runs[n - 1].serial == ru->serial) {
+            seg_run_t *pv = &g->runs[n - 1];
+
+            pv->rowalias |= ru->rowalias;
+            if (ru->pymin < pv->pymin)
+                pv->pymin = ru->pymin;
+            if (ru->pymax > pv->pymax)
+                pv->pymax = ru->pymax;
+            if (ru->c0 < pv->c0)
+                pv->c0 = ru->c0;
+            if (ru->c1 > pv->c1)
+                pv->c1 = ru->c1;
+            if (ru->z0 < pv->z0)
+                pv->z0 = ru->z0;
+            if (ru->z1 > pv->z1)
+                pv->z1 = ru->z1;
+            if (ru->q0 < pv->q0)
+                pv->q0 = ru->q0;
+            if (ru->q1 > pv->q1)
+                pv->q1 = ru->q1;
+            /* Every run between the two is empty, so the later run's
+               span range starts where the earlier one's ends: the
+               merged range is their union. Both hold spans. */
+            {
+                gpu_wrun_t       *pr = &g->cw.run[n - 1];
+                const gpu_wrun_t *wr = &g->cw.run[r];
+
+                pr->s1 = wr->s1;
+                pr->rowalias |= wr->rowalias;
+                if (wr->pymin < pr->pymin)
+                    pr->pymin = wr->pymin;
+                if (wr->pymax > pr->pymax)
+                    pr->pymax = wr->pymax;
+                if (wr->c0 < pr->c0)
+                    pr->c0 = wr->c0;
+                if (wr->c1 > pr->c1)
+                    pr->c1 = wr->c1;
+                if (wr->z0 < pr->z0)
+                    pr->z0 = wr->z0;
+                if (wr->z1 > pr->z1)
+                    pr->z1 = wr->z1;
+            }
+            continue;
+        }
+        g->runs[n]     = *ru;
+        g->runs[n].brk = brk;
+        g->cw.run[n] = g->cw.run[r];
+        n++;
+    }
+    newidx[g->nruns] = n;
+    for (uint32_t i = 0; i < g->nfills; i++)
+        if (g->fills[i].mid > 0)
+            g->fills[i].mid = (int32_t) newidx[g->fills[i].mid];
+    for (uint32_t r = n; r < g->nruns; r++)
+        g->cw.run[r].s0 = GPU_SPAN_UNSET;
+    g->nruns = n;
+    if (carry)
+        g->run_break = 1;
+    g->adm.texr_ok = 0;
+}
+
+/* Derive admission's per-draw values (the adm block of r128_gpu_t) from
+   the state, once per draw instead of once per primitive. A draw is one
+   state capture: the primitives of a draw share the capture's sequence
+   number and the state's address, and the state does not change between
+   them. The kernel choice, the folded-pipeline tuple, the texture hull
+   and the resolved sampler slots depend on the state alone; the
+   per-primitive work (byte ranges, alias tests, capture) stays in
+   gpu_submit_prim. Submit thread only. */
+static void
+gpu_adm_draw(rage128_t *dev, r128_gpu_t *g, const rage128_raster_state_t *rs)
+{
+    if (g->adm.valid && g->adm.rs == rs && g->adm.seq == dev->r3d_draw_seq)
+        return;
+    g->adm.valid     = 1;
+    g->adm.rs        = rs;
+    g->adm.seq       = dev->r3d_draw_seq;
+    g->adm.seg_valid = 0;
+    g->adm.tup_ok    = 0;
+    g->adm.kern      = gpu_state_kernel(dev, rs);
+    g->adm.odd_c     = (rs->dst_offset & (uint32_t) (rs->d.bpp - 1)) != 0;
+    g->adm.odd_z     = (rs->d.z_en || rs->d.sten_on)
+        && (rs->t3d.z_offset & (uint32_t) (rs->d.zbpp - 1)) != 0;
+    for (int st = 0; st < 2; st++) {
+        g->adm.agp[st]     = r128_card_is_agp(rs->tex_lo[st]);
+        g->adm.q_on[st]    = rs->tex_hi[st] > rs->tex_lo[st] && !g->adm.agp[st];
+        g->adm.stg_all[st] = 0;
+        if (g->adm.q_on[st]) {
+            const r3d_stage_hdr_t *h   = &rs->d.sh[st];
+            const uint32_t        *off = st ? rs->sec_stage_off : rs->prim_stage_off;
+            uint32_t               qlo = rs->tex_lo[st], qhi = rs->tex_hi[st];
+            int                    top = h->top < 0 ? 0 : (h->top > 10 ? 10 : h->top);
+            int                    low = ((st ? rs->d.need_lod2 : rs->d.need_lod)
+                       && !h->mipdis && h->minb >= 2)
+                                     ? 0
+                                     : top;
+            int                    staged = 1;
+
+            /* The hull covers the levels low..top, chosen by the same
+               rule rage128_raster_state_capture uses to build it. If
+               any of them is sampled from VRAM, the fetch wraps at the
+               VRAM mask and rng_fold folds the hull the way it folds the
+               store ranges; a stage sampled entirely from the arena
+               keeps its card-space hull. */
+            for (int sl = low; sl <= top; sl++)
+                if (off[sl] == R128_TEX_STAGE_NONE)
+                    staged = 0;
+            rng_fold(dev->vram_mask, staged, &qlo, &qhi);
+            g->adm.qlo[st]     = qlo;
+            g->adm.qhi[st]     = qhi;
+            g->adm.stg_all[st] = staged;
+        }
+    }
+    g->adm.smip = 0;
+    if (g->adm.kern >= 0) {
+        const rage128_draw_state_t *d = &rs->d;
+
+        rage128_3d_slot_descs(dev, rs, &g->adm.sd0, &g->adm.sd1);
+        for (int sl = 0; sl <= d->sh[0].top && d->tex_en; sl++)
+            g->adm.smip |= g->adm.sd0.slot[sl].texbase != dev->svga.vram;
+        for (int sl = 0; sl <= d->sh[1].top && d->sec_en; sl++)
+            g->adm.smip |= g->adm.sd1.slot[sl].texbase != dev->svga.vram;
+    }
+}
+
+/* The segment half of the admission record, opened once per draw and
+   segment, just before the first of the draw's primitives in that
+   segment is captured: the draw's seg_draw_t (with its palette snapshot
+   and the staged-slot mark) waits for the draw's first span
+   (rage128_gpu_capture_span), and the segment takes the staged-target
+   mark here. Every flush decision for the primitive is made by then, so
+   the segment it lands in is the one it is captured into. Submit thread
+   only. */
+static void
+gpu_adm_seg(r128_gpu_t *g, const rage128_raster_state_t *rs)
+{
+    if (g->adm.seg_valid && g->adm.seg_gen == g->seg_gen)
+        return;
+    g->adm.seg_rec   = 0;
+    g->adm.seg_valid = 1;
+    g->adm.seg_gen   = g->seg_gen;
+    g->adm.texr_ok   = 0;
+    if (rs->c_staged || rs->z_staged)
+        g->seg_czstaged = 1;
 }
 
 static int gpu_submit_prim(rage128_t *dev, const rage128_raster_state_t *rs,
@@ -6452,14 +8160,21 @@ gpu_submit_prim(rage128_t *dev, const rage128_raster_state_t *rs,
 {
     r128_gpu_t      *g = (r128_gpu_t *) dev->gpu;
     uint32_t         clo, chi, zlo, zhi;
-    uint64_t         need_spans, need_px;
-    int              kern     = gpu_state_kernel(dev, rs);
+    uint64_t         need_spans, need_px, trip_spans;
+    int              kern;
     int32_t          tup      = -1;
     int              serial   = 0;
     int              repriced = 0;
     const r3d_vtx_t *gc       = line ? NULL : c;
+    int              fresh    = !(g->adm.valid && g->adm.rs == rs
+                                  && g->adm.seq == dev->r3d_draw_seq);
 
+    gpu_adm_draw(dev, g, rs);
+    kern = g->adm.kern;
     if (kern < 0) {
+        /* the refusal tally counts every refused primitive */
+        if (!fresh)
+            (void) gpu_state_kernel(dev, rs);
         rage128_gpu_fallback_guard(dev, rs, a, b, gc);
         return 0;
     }
@@ -6468,19 +8183,24 @@ gpu_submit_prim(rage128_t *dev, const rage128_raster_state_t *rs,
        off partway through capture after it was accepted, and the rest
        of its pixels would be drawn by no one. The quick estimate
        (gpu_tri_need) charges every bounding-box row at the full box
-       width, and on a tiled surface charges one span per tile-column
-       piece of each row, so a large triangle on a tiled target can
-       exceed the span cap while its real spans fit. A draw over a cap is
-       therefore counted exactly first, with a count-only walk through
+       width, so a large triangle can exceed the span cap while its real
+       spans fit. A draw whose re-price count (trip_spans) is over the cap
+       is therefore counted exactly first, with a count-only walk through
        the same rasterizer, clip and chunking the capture uses, and is
        refused to the CPU path only if the exact count is still over.
-       Only draws over a cap pay for the extra walk. */
-    /* ladder words, not pixels: a table-fog draw takes two per pixel */
-    uint64_t pxw = (rs->d.fog_en && rs->d.fog_table_en) ? 2u : 1u;
+       Only those draws pay for the extra walk.
 
-    gpu_tri_need(rs, a, b, c, &need_spans, &need_px);
-    need_px *= pxw;
-    if (need_spans > GPU_SPAN_CAP || need_px > GPU_PX_CAP) {
+       On a tiled target the re-price count also charges each tile
+       column the box crosses. A tiled draw is then re-priced whenever
+       that per-column count passes the cap, and the exact count gives
+       the self-alias test below its exact pixel count, so a large
+       aliasing tiled draw that covers few pixels still runs as a serial
+       run. The exact count itself is of whole-row spans, the capture's
+       own: a tiled draw whose per-column count is over the cap while its
+       whole-row count fits is accepted on the GPU, and only a whole-row
+       count over the cap goes to the CPU path. */
+    gpu_tri_need(rs, a, b, c, &need_spans, &need_px, &trip_spans);
+    if (trip_spans > GPU_SPAN_CAP) {
         g->dry_spans = 0;
         g->dry_px    = 0;
         if (line)
@@ -6489,8 +8209,8 @@ gpu_submit_prim(rage128_t *dev, const rage128_raster_state_t *rs,
             rage128_3d_tri(dev, rs, 0, 0, a, b, c, rage128_gpu_count_span);
         g->st_reprice++;
         need_spans = g->dry_spans;
-        need_px    = g->dry_px * pxw;
-        if (need_spans > GPU_SPAN_CAP || need_px > GPU_PX_CAP) {
+        need_px    = g->dry_px;
+        if (need_spans > GPU_SPAN_CAP) {
             g->st_toobig++;
             rage128_gpu_fallback_guard(dev, rs, a, b, gc);
             return 0;
@@ -6510,21 +8230,38 @@ gpu_submit_prim(rage128_t *dev, const rage128_raster_state_t *rs,
        the way the interpreter does. So does a draw over
        GPU_SERIAL_PX_CAP pixels, or one that arrives before the serial
        pipelines are built. A line arrives with c equal to b; gc is null
-       for it, so the ranges take the line's column bound. */
+       for it, so the ranges take the line's column bound.
+
+       A stage whose every reachable level is staged does not alias its
+       draw. Each such level was copied into the staging arena when the
+       state was captured, before the draw's first pixel, and every lane,
+       the interpreter included, samples that copy, so no pixel can read
+       a store of the same draw through it and the serial order changes
+       no byte. That draw runs as an ordinary parallel draw, at any size.
+       The levels tested are the ones the stage's texture hull covers,
+       found staged when admission derived the draw's values; one level
+       read from VRAM keeps the stage in the test. The color-over-Z test
+       and the render-to-texture flush below still see such a stage. */
     prim_ranges(rs, dev->vram_mask, a, b, gc, &clo, &chi, &zlo, &zhi);
     {
         int cz  = rng_hit(clo, chi, zlo, zhi) != 0;
-        int rtt = 0, agp = 0;
+        int rtt = 0, agp = 0, stg = 0;
 
         for (int st = 0; st < 2; st++)
             if (r3d_tex_rng_hit(rs, st, clo, chi)
                 || r3d_tex_rng_hit(rs, st, zlo, zhi)) {
+                if (g->adm.stg_all[st]) {
+                    stg = 1;
+                    continue;
+                }
                 rtt = 1;
-                agp |= r128_card_is_agp(rs->tex_lo[st]);
+                agp |= g->adm.agp[st];
             }
+        if (stg && !cz && !rtt)
+            g->st_alias_stg++;
         if (cz || rtt) {
             if (rs->c_staged || rs->z_staged || agp
-                || need_px / pxw > GPU_SERIAL_PX_CAP /* pixels, not words */
+                || need_px > GPU_SERIAL_PX_CAP
                 || !atomic_load_explicit(&g->serial_ready,
                                          memory_order_acquire)) {
                 g->st_alias_rej[cz ? 0 : 1]++;
@@ -6539,21 +8276,22 @@ gpu_submit_prim(rage128_t *dev, const rage128_raster_state_t *rs,
     /* Count accepted draws whose color or z base is not aligned to the
        cell size, so a cell can straddle two words of the kernel's
        storage view. The close-time stats report these counts. */
-    if (rs->dst_offset & (uint32_t) (rs->d.bpp - 1))
-        g->st_odd_c++;
-    if ((rs->d.z_en || rs->d.sten_on)
-        && (rs->t3d.z_offset & (uint32_t) (rs->d.zbpp - 1)))
-        g->st_odd_z++;
+    g->st_odd_c += (uint64_t) g->adm.odd_c;
+    g->st_odd_z += (uint64_t) g->adm.odd_z;
 
     /* Folded-pipeline key. Untextured kernels have no combine stage and
        run the unfolded pipeline (tuple -1), so they never split a run.
        Serial draws keep tuple -1 too: only unfolded (uber) serial
        pipelines are built. */
     if (!serial && r128_gpu_variants[kern].tex > 0) {
-        uint32_t sel[GPU_TUPLE_SEL];
+        if (!g->adm.tup_ok) {
+            uint32_t sel[GPU_TUPLE_SEL];
 
-        gpu_tuple_normalize(&rs->d, r128_gpu_variants[kern].tex, sel);
-        tup = gpu_tuple_intern(g, sel);
+            gpu_tuple_normalize(&rs->d, r128_gpu_variants[kern].tex, sel);
+            g->adm.tup    = gpu_tuple_intern(g, sel);
+            g->adm.tup_ok = 1;
+        }
+        tup = g->adm.tup;
     }
 
     /* render-to-texture: this draw samples bytes the segment writes */
@@ -6581,6 +8319,12 @@ gpu_submit_prim(rage128_t *dev, const rage128_raster_state_t *rs,
                         || rs->d.z_tiled != g->rt_ztiled))))
             gpu_flush_cause(dev, GF_RT);
     }
+    /* A staged target's stores never reach the mirror, and the segment's
+       mirror copies leave its hulls out for as long as the segment is
+       open. An open segment with carried cells therefore ends first, so
+       a staged target never shares a segment with them. */
+    if (g->bkc_on && (rs->c_staged || rs->z_staged))
+        gpu_flush_cause(dev, GF_RT);
     /* Soft submit cadence. The span cap is large enough to hold a whole
        frame, so without this a frame would reach the flip as one or two
        segments and the flip would wait for all of that GPU work.
@@ -6592,18 +8336,24 @@ gpu_submit_prim(rage128_t *dev, const rage128_raster_state_t *rs,
     if (g->nspans && g->nspans + need_spans > (uint64_t) GPU_CADENCE)
         gpu_flush_cause(dev, GF_CADENCE);
 
+    /* The run cap counts runs the capture would have opened: drop the
+       empty ones first when the cap is about to decide. */
+    if (g->nruns == GPU_RUN_CAP
+        && (g->run_break
+            || g->runs[g->nruns - 1].kernel != (uint32_t) kern
+            || g->runs[g->nruns - 1].tuple != tup
+            || g->runs[g->nruns - 1].serial != (uint32_t) serial))
+        gpu_runs_compact(g);
     {
         /* st_cap counts capacity flushes by the limit that was hit:
-           0 spans, 1 tri records (palettes included), 2 ladder words,
-           3 runs. */
+           0 spans, 1 tri records (palettes included), 3 runs; 2 is
+           unused. */
         int cap = -1;
 
         if (g->nspans + need_spans > GPU_SPAN_CAP)
             cap = 0;
-        else if (g->ntris + 2 > GPU_TRI_CAP)
+        else if (g->ntris + 2 > GPU_TRI_CAP || g->ndraws + 1 > GPU_TRI_CAP)
             cap = 1;
-        else if (g->seg_px + need_px > GPU_PX_CAP)
-            cap = 2;
         else if (g->nruns == GPU_RUN_CAP
                  && (g->run_break
                      || g->runs[g->nruns - 1].kernel != (uint32_t) kern
@@ -6614,8 +8364,9 @@ gpu_submit_prim(rage128_t *dev, const rage128_raster_state_t *rs,
            is full. After the flush npal is 0, so the snapshot fits.
            Counted under 1 with the tri records, each of which points at
            its palette (pal_base). */
-        else if (gpu_draw_ci(&rs->d) && g->npal >= GPU_PAL_CAP
-                 && g->pal_up_gen != dev->tex_pal_gen)
+        else if (gpu_draw_ci(&rs->d)
+                 && ((g->npal_span >= GPU_PAL_CAP && g->palgen_span != dev->tex_pal_gen)
+                     || (g->npal >= GPU_PAL_CAP && g->pal_up_gen != dev->tex_pal_gen)))
             cap = 1;
         if (cap >= 0) {
             g->st_cap[cap]++;
@@ -6631,10 +8382,10 @@ gpu_submit_prim(rage128_t *dev, const rage128_raster_state_t *rs,
         && (rng_hit(atomic_load(&g->c_lo), atomic_load(&g->c_hi), zlo, zhi)
             || rng_hit(atomic_load(&g->z_lo), atomic_load(&g->z_hi), clo, chi)))
         gpu_flush_cause(dev, GF_CZHAZ);
-    /* The draw stores over a queued mid fill. Mid fills are recorded
-       after the segment's mirror-back (gpu_disp_tail_fills), so the
-       fill would land on top of this draw. */
-    if (gpu_mid_range_hit(g, clo, chi) || gpu_mid_range_hit(g, zlo, zhi)) {
+    /* The draw stores over a queued mid op that writes the import after
+       the segment's mirror-back (gpu_disp_tail_fills), so that write
+       would land on top of this draw. */
+    if (gpu_mid_tail_hit(g, clo, chi) || gpu_mid_tail_hit(g, zlo, zhi)) {
         g->st_copy_mid_split++;
         gpu_flush_cause(dev, GF_2DQ);
     }
@@ -6676,79 +8427,36 @@ gpu_submit_prim(rage128_t *dev, const rage128_raster_state_t *rs,
     /* Publish the draw's byte ranges before capture starts. A CPU access
        may run on another thread while the CCE thread captures, and it
        must not pass the hazard gate while this draw is half recorded. */
-    rng_ext(&g->c_lo, &g->c_hi, clo, chi);
-    rng_ext(&g->z_lo, &g->z_hi, zlo, zhi);
+    rng_pub(g, &g->c_lo, &g->c_hi, clo, chi, 1);
+    rng_pub(g, &g->z_lo, &g->z_hi, zlo, zhi, 1);
     if (rs->c_staged)
         atomic_store_explicit(&g->c_stg, 1, memory_order_relaxed);
     if (rs->z_staged)
         atomic_store_explicit(&g->z_stg, 1, memory_order_relaxed);
     for (int st = 0; st < 2; st++)
-        if (rs->tex_hi[st] > rs->tex_lo[st] && !r128_card_is_agp(rs->tex_lo[st])) {
-            const r3d_stage_hdr_t *h   = &rs->d.sh[st];
-            const uint32_t        *off = st ? rs->sec_stage_off : rs->prim_stage_off;
-            uint32_t               qlo = rs->tex_lo[st], qhi = rs->tex_hi[st];
-            int                    top    = h->top < 0 ? 0 : (h->top > 10 ? 10 : h->top);
-            int                    low    = ((st ? rs->d.need_lod2 : rs->d.need_lod)
-                       && !h->mipdis && h->minb >= 2)
-                                      ? 0
-                                      : top;
-            int                    staged = 1;
-
-            /* The hull covers the levels low..top, chosen by the same
-               rule rage128_raster_state_capture uses to build it. If
-               any of them is sampled from VRAM, the fetch wraps at the
-               VRAM mask and rng_fold folds the hull the way it folds the
-               store ranges; a stage sampled entirely from the arena
-               keeps its card-space hull. */
-            for (int sl = low; sl <= top; sl++)
-                if (off[sl] == R128_TEX_STAGE_NONE)
-                    staged = 0;
-            rng_fold(dev->vram_mask, staged, &qlo, &qhi);
-            rng_ext(&g->q_lo, &g->q_hi, qlo, qhi);
-        }
+        if (g->adm.q_on[st])
+            rng_pub(g, &g->q_lo, &g->q_hi, g->adm.qlo[st], g->adm.qhi[st], 0);
     atomic_store_explicit(&g->pending, 1, memory_order_release);
 
-    g->cur_tri    = -1;
+    gpu_adm_seg(g, rs);
     g->cur_kernel = kern;
     g->cur_tuple  = tup;
     g->cur_serial = serial;
-    {
-        uint32_t sp0 = g->nspans;
-        uint32_t px0 = g->seg_px;
-
-        if (g->prof) {
-            uint64_t t0 = prof_now();
-
-            if (dev->ftl_open) {
-                dev->ftl_open    = 0;
-                dev->ftl_draw_ns = t0;
-                atomic_store(&dev->ftl_gap, 0);
-            }
-            if (line)
-                rage128_3d_line(dev, rs, 0, 0, a, b, rage128_gpu_capture_span);
-            else
-                rage128_3d_tri(dev, rs, 0, 0, a, b, c, rage128_gpu_capture_span);
-            g->pr_capture_ns += prof_now() - t0;
-        } else if (line) {
-            rage128_3d_line(dev, rs, 0, 0, a, b, rage128_gpu_capture_span);
-        } else {
-            rage128_3d_tri(dev, rs, 0, 0, a, b, c, rage128_gpu_capture_span);
-        }
-        /* A re-counted draw was accepted on the count-only walk's
-           figures, and the capture repeats that walk, so it must use
-           exactly that many spans and ladder words. Log a mismatch. */
-        if (repriced
-            && ((uint64_t) (g->nspans - sp0) != need_spans
-                || (uint64_t) (g->seg_px - px0) != need_px)) {
-            if (!g->st_reprice_miss)
-                gpu_err("RAGE128 GPU: reprice miss: predicted %llu/%llu spans/px,"
-                        " capture consumed %u/%u\n",
-                        (unsigned long long) need_spans,
-                        (unsigned long long) need_px,
-                        g->nspans - sp0, g->seg_px - px0);
-            g->st_reprice_miss++;
-        }
+    capture_run_open(g);
+    if (!g->adm.texr_ok || g->adm.texr_run != g->nruns - 1) {
+        capture_run_texrange(g, dev, &g->adm.sd0, &g->adm.sd1, &rs->d);
+        g->adm.texr_ok  = 1;
+        g->adm.texr_run = g->nruns - 1;
     }
+    if (g->prof && dev->ftl_open) {
+        dev->ftl_open    = 0;
+        dev->ftl_draw_ns = prof_now();
+        atomic_store(&dev->ftl_gap, 0);
+    }
+    capture_tri_coverage(g, rs, kern, g->adm.smip);
+    g->st_tris++;
+    gpu_cap_prim(dev, g, rs, a, b, c, line, g->nruns - 1, repriced,
+                 (uint32_t) need_spans);
     return 1;
 }
 
@@ -6882,41 +8590,37 @@ rage128_gpu_present_copy(rage128_t *dev, uint32_t src, uint32_t len)
         VkCommandBufferBeginInfo bi = {
             VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO
         };
-        VkMemoryBarrier mb  = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
-        VkBufferCopy    rgn = { src, sn->dst, len };
-        VkSubmitInfo    si  = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
-        VkResult        vr;
+        VkBufferCopy rgn = { src, sn->dst, len };
+        int          xq  = g->tl_sem != VK_NULL_HANDLE;
+        VkResult     vr;
 
         vkResetFences(g->dev, 1, &sn->fence);
         vkBeginCommandBuffer(sn->cb, &bi);
         /* read after write: the frame's shader and fill stores must be
-           visible to the copy's read */
-        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT
-            | VK_ACCESS_TRANSFER_WRITE_BIT;
-        mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        vkCmdPipelineBarrier(sn->cb,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
-                                 | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             0, 1, &mb, 0, NULL, 0, NULL);
+           visible to the copy's read (on the copy queue, the timeline
+           wait orders the kernels) */
+        gpu_cmd_barrier(sn->cb, xq,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                            | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        VK_ACCESS_SHADER_WRITE_BIT
+                            | VK_ACCESS_TRANSFER_WRITE_BIT,
+                        VK_ACCESS_TRANSFER_READ_BIT);
         vkCmdCopyBuffer(sn->cb, g->vram_buf, g->vram_buf, 1, &rgn);
         /* write after read: the next frame's draws must not overwrite
            the source while the copy still reads it. The barriers at the
            head of later submits cover compute work only and would not
            order against this transfer. */
-        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT
-            | VK_ACCESS_SHADER_WRITE_BIT
-            | VK_ACCESS_TRANSFER_WRITE_BIT;
-        vkCmdPipelineBarrier(sn->cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
-                                 | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                             0, 1, &mb, 0, NULL, 0, NULL);
+        gpu_cmd_barrier(sn->cb, xq, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                            | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        VK_ACCESS_TRANSFER_WRITE_BIT,
+                        VK_ACCESS_SHADER_READ_BIT
+                            | VK_ACCESS_SHADER_WRITE_BIT
+                            | VK_ACCESS_TRANSFER_WRITE_BIT);
         vkEndCommandBuffer(sn->cb);
-        si.commandBufferCount = 1;
-        si.pCommandBuffers    = &sn->cb;
         pthread_mutex_lock(&g->queue_mtx);
-        vr = vkQueueSubmit(g->queue, 1, &si, sn->fence);
+        vr = gpu_submit(g, xq ? g->xqueue : g->queue, sn->cb, sn->fence);
         pthread_mutex_unlock(&g->queue_mtx);
         if (vr != VK_SUCCESS)
             fatal("RAGE128 GPU: present copy submit failed (%d)\n", vr);
@@ -6926,6 +8630,7 @@ rage128_gpu_present_copy(rage128_t *dev, uint32_t src, uint32_t len)
         sn->len = len;
         atomic_store_explicit(&sn->used, 1, memory_order_relaxed);
         g->st_snap_copies++;
+        g->pr_snap_bytes += len;
     }
     pthread_mutex_unlock(&sn->mtx);
 }
@@ -7066,51 +8771,14 @@ gpu_rf_record(r128_gpu_t *g, uint32_t addr, uint64_t dt)
     g->pr_rf_used++;
 }
 
-/* The guest CPU, or scanout, is about to access local memory
-   [addr, addr+len): wait for any GPU work on those bytes. With writes
-   set the access stores there, so queued GPU texture reads conflict as
-   well; a read (scanout, a framebuffer aperture read) conflicts only
-   with GPU stores. A read whose bytes belong to submitted work only
-   waits on those fences (gpu_read_fence). Otherwise the CCE is
-   quiesced first: once rage128_pm4_drain_wait returns this thread is
-   the only submitter, and it can flush without a race. */
-void
-rage128_gpu_cpu_barrier(rage128_t *dev, uint32_t addr, uint32_t len, int writes)
+/* The barrier past a range hit: wait for, or flush, the GPU work on
+   [addr, addr+len). */
+static void
+gpu_cpu_barrier_wait(rage128_t *dev, uint32_t addr, uint32_t len, int writes)
 {
     r128_gpu_t *g = (r128_gpu_t *) dev->gpu;
     uint32_t    b = addr + len;
-    /* Aperture profile: on the sampled accesses (lfbt.sample) the time
-       spent here is split into the texture-cache invalidate and the
-       range test */
-    uint64_t tp = dev->lfbt.sample ? prof_now() : 0;
 
-    /* Before any early return: a store can hit cached staged texels
-       even when it hits no range of queued GPU work. */
-    if (writes) {
-        r128_texcache_dirty(dev, addr, len);
-        /* The overlay compositor keeps this frame's composed result
-           and decides whether to dispatch again from the overlay
-           registers alone, so it cannot see a store into its source
-           pixels. Clearing gpu_frame makes the next scanned line
-           compose again; without it the new pixels would not show
-           until the next frame. */
-        if (dev->ov0.gpu_frame && b > dev->ov0.gpu_src_lo
-            && addr < dev->ov0.gpu_src_hi)
-            dev->ov0.gpu_frame = 0;
-    }
-    if (tp) {
-        uint64_t t = prof_now();
-
-        dev->lfbt.tcd_ns += t - tp;
-        tp = t;
-    }
-    if (!gpu_range_hit(g, addr, b, writes)) {
-        if (tp)
-            dev->lfbt.rng_ns += prof_now() - tp;
-        return;
-    }
-    if (tp)
-        dev->lfbt.rng_ns += prof_now() - tp;
     if (rage128_on_cce_thread) {
         gpu_reap(g);
         if (!gpu_range_hit(g, addr, b, writes))
@@ -7190,6 +8858,58 @@ rage128_gpu_cpu_barrier(rage128_t *dev, uint32_t addr, uint32_t len, int writes)
             }
         }
     }
+}
+
+/* The guest CPU, or scanout, is about to access local memory
+   [addr, addr+len): wait for any GPU work on those bytes. With writes
+   set the access stores there, so queued GPU texture reads conflict as
+   well; a read (scanout, a framebuffer aperture read) conflicts only
+   with GPU stores. A read whose bytes belong to submitted work only
+   waits on those fences (gpu_read_fence). Otherwise the CCE is
+   quiesced first: once rage128_pm4_drain_wait returns this thread is
+   the only submitter, and it can flush without a race. */
+void
+rage128_gpu_cpu_barrier(rage128_t *dev, uint32_t addr, uint32_t len, int writes)
+{
+    r128_gpu_t *g = (r128_gpu_t *) dev->gpu;
+    uint32_t    b = addr + len;
+    /* Aperture profile: on the sampled accesses (lfbt.sample) the time
+       spent here is split into the texture-cache invalidate and the
+       range test */
+    uint64_t tp = dev->lfbt.sample ? prof_now() : 0;
+
+    /* Before any early return: a store can hit cached staged texels
+       even when it hits no range of queued GPU work. */
+    if (writes)
+        r128_gpu_store_note(dev, addr, len);
+    if (tp) {
+        uint64_t t = prof_now();
+
+        dev->lfbt.tcd_ns += t - tp;
+        tp = t;
+    }
+    /* The common case, a guest access no GPU work touches, is decided by
+       the two summaries without the call */
+    if (!r128_gpu_hull_maybe(&g->hull, addr, b, writes)
+        || !gpu_range_hit(g, addr, b, writes)) {
+        if (tp)
+            dev->lfbt.rng_ns += prof_now() - tp;
+        return;
+    }
+    if (tp)
+        dev->lfbt.rng_ns += prof_now() - tp;
+    gpu_cpu_barrier_wait(dev, addr, len, writes);
+}
+
+/* rage128_gpu_cpu_access (vid_ati_rage128.h) has made the store note and
+   found the hazard summary may hit: the full range test decides, as it
+   does inside rage128_gpu_cpu_barrier. */
+void
+rage128_gpu_cpu_barrier_hit(rage128_t *dev, uint32_t addr, uint32_t len,
+                            int writes)
+{
+    if (gpu_range_hit((r128_gpu_t *) dev->gpu, addr, addr + len, writes))
+        gpu_cpu_barrier_wait(dev, addr, len, writes);
 }
 
 /* Called on a CRTC_OFFSET write: every segment submitted so far, plus the
@@ -7405,9 +9125,13 @@ rage128_gpu_scan_hazard(rage128_t *dev, uint32_t lo, uint32_t len)
    submitted here without waiting for it. This poll is the driver
    waiting for its work to finish and nothing else would submit the
    segment, so answering busy without submitting would keep the guest
-   polling forever. Called on the CPU thread with the CCE idle (the
-   caller tested rage128_pm4_active), so after the drain wait this
-   thread is the only submitter. No reap: retirement belongs to the
+   polling forever. Called on the CPU thread with no CCE work queued or
+   taken (the caller tested rage128_pm4_busy); the CCE thread may still
+   be inside a pass that found none, and the drain wait below waits
+   that pass out. A wake still owed to the CCE thread can start another
+   such pass afterwards, so this thread is not guaranteed to be the
+   only one that flushes: the backend's flush mutex is what keeps two
+   flushes apart (gpu_flush_cause). No reap: retirement belongs to the
    submit side, and a signaled fence reads as idle without one. */
 int
 rage128_gpu_engine_busy(rage128_t *dev)
@@ -7598,6 +9322,53 @@ rage128_gpu_2d_barrier(rage128_t *dev, uint32_t lo, uint32_t len, int writes)
     gpu_texq_op_begin(g);
     gpu_2d_barrier_wait(dev, g, lo, (uint32_t) hi, writes);
     gpu_texq_op_end(g);
+    /* The walk that follows stores into svga.vram only, so its window is
+       marked host-newer for the mirror. Marking after the wait keeps the
+       wait's own flush from consuming the mark ahead of the stores; a
+       later flush before the stores (another window's map) can still
+       consume it, which is why r128_surf_commit marks the window again
+       once the stores are done. */
+    if (writes)
+        r128_vram_hnew(dev, lo, len);
+}
+
+/* A state capture is about to copy a texture level out of local bytes
+   [lo, lo+len) into the staging arena. The copy is what every lane
+   samples for the whole draw, so it must hold the stores of every
+   earlier draw: GPU work that stores there (the pending segment or a
+   submitted slot) is submitted and waited for first, and its stores
+   reach VRAM before the copy reads it. Queued texture reads of those
+   bytes are no conflict, since the copy only reads. The test is the
+   2D executor's, which runs on the same thread as the capture and
+   never during one. */
+void
+rage128_gpu_stage_read_barrier(rage128_t *dev, uint32_t lo, uint32_t len)
+{
+    r128_gpu_t *g  = (r128_gpu_t *) dev->gpu;
+    uint64_t    hi = (uint64_t) lo + len;
+
+    if (!g || !len)
+        return;
+    if (hi > 0xffffffffull)
+        hi = 0xffffffffull;
+    if (!gpu_range_hit_2d(g, lo, (uint32_t) hi, 0))
+        return;
+    gpu_reap(g);
+    if (!gpu_range_hit_2d(g, lo, (uint32_t) hi, 0))
+        return;
+    g->st_stage_rd_wait++;
+    if (g->async && !g->verify && !g->verify2d && !dev->synctel) {
+        if (gpu_pending_hit_2d(g, lo, (uint32_t) hi, 0))
+            gpu_flush_cause(dev, GF_TEX);
+        gpu_fence_range(g, lo, (uint32_t) hi, 0, GF_TEX);
+        return;
+    }
+    gpu_flush_cause(dev, GF_TEX);
+    /* With async on, this flush only submits: under the 2D differential
+       oracle or synchronization telemetry the stores are still in flight
+       here, so the ring is drained before the copy reads them. */
+    if (!gpu_cause_drains(g, GF_TEX))
+        gpu_drain_all(g, GF_TEX);
 }
 
 /* Queue a solid fill on the GPU instead of draining and filling on the
@@ -7745,18 +9516,35 @@ rage128_gpu_2d_fill(rage128_t *dev, uint32_t addr, uint32_t pitch,
     }
 
     /* Ordering: fills are recorded at the head of the next submit,
-       before that submit's draws, so a pending draw that overlaps this
-       range has to be submitted first; only a real byte overlap splits
-       the segment. A queued mid fill on these bytes splits it too, since
-       mid fills land after the draws. A full fill list is flushed the
-       same way to make room. */
-    if (gpu_mid_range_hit(g, addr, (uint32_t) end)) {
+       before that submit's draws. A fill over bytes the pending draws
+       store or sample is therefore ordered after them instead, as a mid
+       op written before the mirror-back (gpu_fill_t), when the mirror is
+       on: its pieces have no VRAM source, so stream order inside the
+       segment is all it needs. A pending mid op that writes the import
+       after the mirror-back on these bytes would land on top of it, so
+       that case splits the segment, as do verify, synctel and 2D verify,
+       which keep the head-only order. A head fill over a queued mid op's
+       bytes splits too, since mid ops land after the draws. A full fill
+       list is flushed to make room; that empties the segment, and the
+       fill then goes at the head. */
+    int pre = g->nspans && g->mirror_en && !g->verify2d && !dev->synctel
+        && gpu_pending_draw_hit(g, addr, (uint32_t) end, 1)
+        && !gpu_mid_tail_hit(g, addr, (uint32_t) end);
+    if (!pre && gpu_mid_range_hit(g, addr, (uint32_t) end)) {
         g->st_copy_mid_split++;
         gpu_flush_cause(dev, GF_2DQ);
     }
     if (g->nfills > GPU_FILL_CAP - nrec
-        || (g->nspans && gpu_pending_draw_hit(g, addr, (uint32_t) end, 1)))
+        || (!pre && gpu_seg_has_draws(g)
+            && gpu_pending_draw_hit(g, addr, (uint32_t) end, 1)))
         gpu_flush_cause(dev, GF_2DQ);
+    if (pre && !g->nspans)
+        pre = 0;
+    if (pre) {
+        g->run_break = 1;
+        g->nmid += (uint32_t) nrec;
+        g->st_fill_pre++;
+    }
 
     for (int i = 0; i < nrec; i++) {
         f         = &g->fills[g->nfills];
@@ -7769,7 +9557,8 @@ rage128_gpu_2d_fill(rage128_t *dev, uint32_t addr, uint32_t pitch,
         f->src    = rec[i].src;
         f->spitch = rec[i].spitch;
         f->bar    = gpu_fill_bar(g, f);
-        f->mid    = -1;
+        f->mid    = pre ? (int32_t) g->nruns : -1;
+        f->pre    = (uint8_t) pre;
         g->nfills++;
     }
     if (route == 1) {
@@ -7827,10 +9616,12 @@ gpu_tfill_rec(gpu_fill_t *rec, uint32_t *n, uint64_t addr, uint32_t pitch,
 {
     if (*n == GPU_FILL_CAP)
         return 0;
+    rec[*n].kind  = 0;
     rec[*n].addr  = (uint32_t) addr;
     rec[*n].pitch = pitch;
     rec[*n].len   = len;
     rec[*n].rows  = rows;
+    rec[*n].src   = 0;
     (*n)++;
     return 1;
 }
@@ -7860,13 +9651,20 @@ gpu_tfill_rec(gpu_fill_t *rec, uint32_t *n, uint64_t addr, uint32_t pitch,
    rows the rectangle touches: the bytes the transform can produce for
    rows [y0, y1], and the range the 2D barrier waited on for the walk.
 
+   A buffer fill needs its offset and size on a dword. Column starts are
+   multiples of 64, so only the rectangle's own left and right edges can
+   be off one, which at 16 bpp is any odd pixel. An edge column whose
+   byte range is off a dword is written as a staged copy instead: its
+   bytes of the color, at the phase its first byte has within a pixel,
+   are staged once and copied to every line of each band with a source
+   pitch of 0, the way the linear fill writes its unaligned ends. A
+   buffer copy has no alignment rule.
+
    Returns 0 when the fill does not qualify; the caller walks it on the
    CPU and counts it in st_tiled_cpu. That is the case for a right edge
    past the pitch (the walk spills into the next row), bpp 3 (the color
-   does not repeat every dword), a column edge not on a dword
-   (vkCmdFillBuffer granularity; column starts are multiples of 64, so
-   only the rectangle's own edges can be off), AGP memory or a range
-   above VRAM, or more pieces than the fill list holds. */
+   does not repeat every dword), AGP memory or a range above VRAM, no
+   room in the staging ring, or more pieces than the fill list holds. */
 int
 rage128_gpu_2d_fill_tiled(rage128_t *dev, uint32_t tbase, uint32_t tpitch,
                           uint32_t xb0, uint32_t xb1, uint32_t y0,
@@ -7878,17 +9676,18 @@ rage128_gpu_2d_fill_tiled(rage128_t *dev, uint32_t tbase, uint32_t tpitch,
     uint32_t    fc   = color;
     uint64_t    band, tlo, thi;
     uint32_t    c0, c1, cf0, cf1, t0, t1, ncol;
-    /* partial edge columns: tile column index and the byte range [a, b)
-       within the column that the rectangle covers */
+    /* partial edge columns: tile column index, the byte range [a, b)
+       within the column that the rectangle covers, and for a range off
+       a dword the staging offset of its color bytes */
     struct {
-        uint32_t col, a, b;
-    } part[2];
+        uint32_t col, a, b, src;
+    } part[2] = { { 0 } };
     uint32_t npart = 0;
 
     if (!g || g->verify)
         return 0;
     if (!r128_tiled_ok(1, tpitch) || xb0 >= xb1 || y0 > y1 || bpp == 3
-        || xb1 > tpitch || ((xb0 | xb1) & 3u))
+        || xb1 > tpitch)
         return 0;
     band = 16ull * tpitch;
     t0   = y0 >> 4;
@@ -7945,17 +9744,49 @@ rage128_gpu_2d_fill_tiled(rage128_t *dev, uint32_t tbase, uint32_t tpitch,
     }
     ncol = cf1 - cf0;
 
+    /* Stage the color bytes of every edge range that is off a dword, in
+       one reservation, so a ring wrap cannot fall between the two edges.
+       A column is 64 bytes, a whole number of pixels at 1, 2 and 4 bytes
+       per pixel, so the first byte of [a, b) is byte a % bpp of its
+       pixel. */
+    {
+        uint32_t sn = 0, soff = 0;
+        uint8_t *st;
+
+        for (uint32_t p = 0; p < npart; p++)
+            if ((part[p].a | part[p].b) & 3u)
+                sn += part[p].b - part[p].a;
+        if (sn) {
+            st = (uint8_t *) rage128_gpu_2d_stage(dev, sn, &soff);
+            if (!st)
+                return 0;
+            for (uint32_t p = 0; p < npart; p++) {
+                if (!((part[p].a | part[p].b) & 3u))
+                    continue;
+                part[p].src = soff;
+                for (uint32_t i = part[p].a; i < part[p].b; i++)
+                    *st++ = (uint8_t) (color >> ((i % (uint32_t) bpp) * 8));
+                soff += part[p].b - part[p].a;
+            }
+        }
+    }
+
     /* partial edge columns: one record per band each */
     for (uint32_t t = t0; t <= t1; t++) {
         uint32_t l0 = t == t0 ? (y0 & 15u) : 0;
         uint32_t l1 = t == t1 ? (y1 & 15u) : 15u;
 
-        for (uint32_t p = 0; p < npart; p++)
+        for (uint32_t p = 0; p < npart; p++) {
             if (!gpu_tfill_rec(rec, &nrec,
                                tlo + band * (t - t0) + (part[p].col << 10)
                                    + (l0 << 6) + part[p].a,
                                64u, part[p].b - part[p].a, l1 - l0 + 1u))
                 return 0;
+            if ((part[p].a | part[p].b) & 3u) {
+                rec[nrec - 1].kind = 1;
+                rec[nrec - 1].src  = part[p].src;
+            }
+        }
     }
     /* full columns: the line ranges in the first and last bands, then
        the run of bands whose 16 lines all lie inside the rectangle */
@@ -7986,32 +9817,43 @@ rage128_gpu_2d_fill_tiled(rage128_t *dev, uint32_t tbase, uint32_t tpitch,
         }
     }
 
-    /* Ordering as in rage128_gpu_2d_fill: the records land at the head
-       of the next submit, so a pending draw on the tile rows is
-       submitted first. Every test here uses the whole tile rows as the
-       range. */
-    if (gpu_mid_range_hit(g, (uint32_t) tlo, (uint32_t) thi)) {
+    /* Ordering as in rage128_gpu_2d_fill: a fill over bytes the pending
+       draws touch is ordered after them as a mid op written before the
+       mirror-back, and otherwise lands at the head of the next submit.
+       Every test here uses the whole tile rows as the range. */
+    int pre = g->nspans && g->mirror_en && !g->verify2d && !dev->synctel
+        && gpu_pending_draw_hit(g, (uint32_t) tlo, (uint32_t) thi, 1)
+        && !gpu_mid_tail_hit(g, (uint32_t) tlo, (uint32_t) thi);
+    if (!pre && gpu_mid_range_hit(g, (uint32_t) tlo, (uint32_t) thi)) {
         g->st_copy_mid_split++;
         gpu_flush_cause(dev, GF_2DQ);
     }
     if (g->nfills > GPU_FILL_CAP - nrec
-        || (g->nspans
+        || (!pre && gpu_seg_has_draws(g)
             && gpu_pending_draw_hit(g, (uint32_t) tlo, (uint32_t) thi, 1)))
         gpu_flush_cause(dev, GF_2DQ);
+    if (pre && !g->nspans)
+        pre = 0;
+    if (pre) {
+        g->run_break = 1;
+        g->nmid += nrec;
+        g->st_fill_pre++;
+    }
 
     for (uint32_t i = 0; i < nrec; i++) {
         gpu_fill_t *f = &g->fills[g->nfills];
 
-        f->kind   = 0;
+        f->kind   = rec[i].kind;
         f->addr   = rec[i].addr;
         f->pitch  = rec[i].pitch;
         f->len    = rec[i].len;
         f->rows   = rec[i].rows;
         f->color  = fc;
-        f->src    = 0;
+        f->src    = rec[i].src;
         f->spitch = 0;
         f->bar    = gpu_fill_bar(g, f);
-        f->mid    = -1;
+        f->mid    = pre ? (int32_t) g->nruns : -1;
+        f->pre    = (uint8_t) pre;
         g->nfills++;
     }
     g->st_fill_rects++;
@@ -8248,7 +10090,7 @@ rage128_gpu_2d_copy(rage128_t *dev, uint32_t addr, uint32_t pitch,
         gpu_flush_cause(dev, GF_2DQ);
     }
     if (g->nfills == GPU_FILL_CAP
-        || (mid < 0 && g->nspans
+        || (mid < 0 && gpu_seg_has_draws(g)
             && gpu_pending_draw_hit(g, addr, (uint32_t) end, 1)))
         gpu_flush_cause(dev, GF_2DQ);
     if (mid >= 0 && !g->nspans)
@@ -8269,6 +10111,7 @@ rage128_gpu_2d_copy(rage128_t *dev, uint32_t addr, uint32_t pitch,
     f->spitch = spitch;
     f->bar    = gpu_fill_bar(g, f);
     f->mid    = mid;
+    f->pre    = 0;
     g->nfills++;
     if (mid >= 0) {
         g->nmid++;
@@ -8368,7 +10211,8 @@ rage128_gpu_2d_rmw(rage128_t *dev, uint32_t addr, uint32_t pitch,
         gpu_flush_cause(dev, GF_2DQ);
     }
     if (g->nfills == GPU_FILL_CAP
-        || (g->nspans && gpu_pending_draw_hit(g, addr, (uint32_t) wend, 1)))
+        || (gpu_seg_has_draws(g)
+            && gpu_pending_draw_hit(g, addr, (uint32_t) wend, 1)))
         gpu_flush_cause(dev, GF_2DQ);
 
     f         = &g->fills[g->nfills];
@@ -8382,6 +10226,7 @@ rage128_gpu_2d_rmw(rage128_t *dev, uint32_t addr, uint32_t pitch,
     f->spitch = boff;
     f->bar    = gpu_fill_bar(g, f);
     f->mid    = -1;
+    f->pre    = 0;
     g->nfills++;
     g->st_q_runs[8]++;
     g->st_q_bytes[8] += (uint64_t) rows * len;
@@ -8422,6 +10267,16 @@ rage128_gpu_2d_blit(rage128_t *dev, uint32_t addr, uint32_t pitch,
     gpu_fill_t *f;
     uint64_t    dend, send;
     uint32_t    soff = 0;
+    /* Row stride of a bounce in the staging ring: the row length rounded
+       up to a word, so two staged rows never share a word and the
+       rectangle kernel, which stores a word at a time, can write them.
+       The padding must not decide whether a blit bounces: one whose
+       rows fit the ring packed end to end, and only so, is staged at
+       stride len. Its first copy then fails the pitch test of
+       gpu_r2d_ok and is recorded as copy regions, which are byte
+       exact; its second copy only reads the ring, which the kernel
+       does at any alignment. */
+    uint32_t    slen = (len + 3u) & ~3u;
     int         overlap;
 
     if (!g || g->verify)
@@ -8441,14 +10296,20 @@ rage128_gpu_2d_blit(rage128_t *dev, uint32_t addr, uint32_t pitch,
         return 0;
     }
 
-    overlap = (uint64_t) addr < send && dend > (uint64_t) src;
+    /* Source and destination are compared as whole words: the rectangle
+       kernel must not read a word that it also stores. */
+    overlap = ((uint64_t) addr & ~3ull) < ((send + 3u) & ~3ull)
+        && ((dend + 3u) & ~3ull) > ((uint64_t) src & ~3ull);
     if (overlap) {
         /* Reserve the bounce space first: a ring wrap flushes and
            drains everything, so it has to come before the pending
            hazard checks. Only the GPU writes this reservation; the host
            never touches it. */
+        if ((uint64_t) rows * slen > GPU_2DSTAGE_SIZE)
+            slen = len;
         if (!g->stage2d_ok
-            || !rage128_gpu_2d_stage(dev, rows * len, &soff)) {
+            || (uint64_t) rows * slen > GPU_2DSTAGE_SIZE
+            || !rage128_gpu_2d_stage(dev, rows * slen, &soff)) {
             rage128_gpu_2d_qskip(dev, 3, 64);
             g->st_blit_cpu++;
             return 0;
@@ -8464,10 +10325,13 @@ rage128_gpu_2d_blit(rage128_t *dev, uint32_t addr, uint32_t pitch,
         g->st_copy_mid_split++;
         gpu_flush_cause(dev, GF_2DQ);
     }
+    /* the draw tests take the windows in whole words too */
     if (g->nfills >= GPU_FILL_CAP - 1
-        || (g->nspans
-            && (gpu_pending_draw_hit(g, addr, (uint32_t) dend, 1)
-                || gpu_pending_draw_hit(g, src, (uint32_t) send, 0))))
+        || (gpu_seg_has_draws(g)
+            && (gpu_pending_draw_hit(g, addr & ~3u,
+                                     (uint32_t) ((dend + 3u) & ~3ull), 1)
+                || gpu_pending_draw_hit(g, src & ~3u,
+                                        (uint32_t) ((send + 3u) & ~3ull), 0))))
         gpu_flush_cause(dev, GF_2DQ);
 
     if (!overlap) {
@@ -8482,13 +10346,14 @@ rage128_gpu_2d_blit(rage128_t *dev, uint32_t addr, uint32_t pitch,
         f->spitch = spitch;
         f->bar    = gpu_fill_bar(g, f);
         f->mid    = -1;
+        f->pre    = 0;
         g->nfills++;
     } else {
-        /* first copy: VRAM source -> staging, rows packed at stride len */
+        /* first copy: VRAM source -> staging, rows at stride slen */
         f         = &g->fills[g->nfills];
         f->kind   = 3;
         f->addr   = soff;
-        f->pitch  = len;
+        f->pitch  = slen;
         f->len    = len;
         f->rows   = rows;
         f->color  = 0;
@@ -8496,6 +10361,7 @@ rage128_gpu_2d_blit(rage128_t *dev, uint32_t addr, uint32_t pitch,
         f->spitch = spitch;
         f->bar    = gpu_fill_bar(g, f);
         f->mid    = -1;
+        f->pre    = 0;
         g->nfills++;
         /* second copy: staging -> VRAM destination. bar is forced on:
            this copy reads the staging bytes the first one wrote, and
@@ -8508,9 +10374,10 @@ rage128_gpu_2d_blit(rage128_t *dev, uint32_t addr, uint32_t pitch,
         f->rows   = rows;
         f->color  = 0;
         f->src    = soff;
-        f->spitch = len;
+        f->spitch = slen;
         f->bar    = 1;
         f->mid    = -1;
+        f->pre    = 0;
         g->nfills++;
         g->st_blit_bounce++;
     }
@@ -8520,7 +10387,12 @@ rage128_gpu_2d_blit(rage128_t *dev, uint32_t addr, uint32_t pitch,
     /* the queued store never passes rage128_gpu_2d_barrier */
     r128_texcache_dirty(dev, addr, (uint32_t) (dend - addr));
     gpu_f_add(g, addr, (uint32_t) dend);
-    rng_ext(&g->r_lo, &g->r_hi, src, (uint32_t) send);
+    /* The source is published in whole words, as gpu_f_add publishes
+       the destination: the rectangle kernel loads the 32-bit word
+       around each source byte, so a CPU store to a byte that only
+       shares a word with a source row must wait for the copy too. */
+    rng_pub(g, &g->r_lo, &g->r_hi, src & ~3u,
+            (uint32_t) ((send + 3u) & ~3ull), 0);
     atomic_store_explicit(&g->pending, 1, memory_order_release);
 
     if (g->verify2d) {
@@ -8540,7 +10412,7 @@ rage128_gpu_2d_blit(rage128_t *dev, uint32_t addr, uint32_t pitch,
             for (uint32_t r = 0; r < rows; r++)
                 memcpy(exp + (size_t) r * len,
                        overlap ? (uint8_t *) g->stage2d.map + soff
-                               + (size_t) r * len
+                               + (size_t) r * slen
                                : dev->svga.vram + src + (uint64_t) r * spitch,
                        len);
             for (uint32_t r = 0; r < rows; r++)
@@ -8758,7 +10630,6 @@ rage128_gpu_ov0_compose(rage128_t *dev, const r128_ov0_frame_t *f)
             VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO
         };
         VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
-        VkSubmitInfo    si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
         VkResult        vr;
 
         vkResetFences(g->dev, 1, &g->ov0_fence);
@@ -8794,10 +10665,8 @@ rage128_gpu_ov0_compose(rage128_t *dev, const r128_ov0_frame_t *f)
                                  | VK_PIPELINE_STAGE_TRANSFER_BIT,
                              0, 1, &mb, 0, NULL, 0, NULL);
         vkEndCommandBuffer(g->ov0_cb);
-        si.commandBufferCount = 1;
-        si.pCommandBuffers    = &g->ov0_cb;
         pthread_mutex_lock(&g->queue_mtx);
-        vr = vkQueueSubmit(g->queue, 1, &si, g->ov0_fence);
+        vr = gpu_submit(g, g->queue, g->ov0_cb, g->ov0_fence);
         pthread_mutex_unlock(&g->queue_mtx);
         if (vr != VK_SUCCESS)
             fatal("RAGE128 GPU: OV0 submit failed (%d)\n", vr);
@@ -8837,6 +10706,7 @@ gpu_mk_buf(r128_gpu_t *g, r128_gpu_buf_t *b, VkDeviceSize sz,
 
     bci.size  = sz;
     bci.usage = usage;
+    gpu_bci_share(g, &bci);
     if (vkCreateBuffer(g->dev, &bci, NULL, &b->b) != VK_SUCCESS)
         return 0;
     vkGetBufferMemoryRequirements(g->dev, b->b, &mr);
@@ -8874,6 +10744,69 @@ gpu_mk_buf(r128_gpu_t *g, r128_gpu_buf_t *b, VkDeviceSize sz,
         return 0;
     if (vkMapMemory(g->dev, b->m, 0, VK_WHOLE_SIZE, 0, &b->map) != VK_SUCCESS)
         return 0;
+    return 1;
+}
+
+/* A device-local buffer the host never maps. A device-local type that is
+   not host-visible is taken first: on a discrete card that is video
+   memory outside the CPU's window, which the GPU reads fastest. On
+   failure it frees what it made and leaves b zeroed: a failed Vulkan
+   call leaves its output handle undefined, so only handles from calls
+   that succeeded are kept or freed. */
+static int
+gpu_mk_dbuf(r128_gpu_t *g, r128_gpu_buf_t *b, VkDeviceSize sz,
+            VkBufferUsageFlags usage)
+{
+    VkBufferCreateInfo               bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+    VkMemoryRequirements             mr;
+    VkPhysicalDeviceMemoryProperties mp;
+    VkMemoryAllocateInfo             mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+    uint32_t                         mti = ~0u;
+    VkBuffer                         buf;
+    VkDeviceMemory                   mem;
+
+    memset(b, 0, sizeof(*b));
+    bci.size  = sz;
+    bci.usage = usage;
+    gpu_bci_share(g, &bci);
+    if (vkCreateBuffer(g->dev, &bci, NULL, &buf) != VK_SUCCESS)
+        return 0;
+    vkGetBufferMemoryRequirements(g->dev, buf, &mr);
+    vkGetPhysicalDeviceMemoryProperties(g->phys, &mp);
+    for (int pass = 0; pass < 2 && mti == ~0u; pass++)
+        for (uint32_t i = 0; i < mp.memoryTypeCount; i++) {
+            VkMemoryPropertyFlags f = mp.memoryTypes[i].propertyFlags;
+
+            if (!(mr.memoryTypeBits & (1u << i))
+                || !(f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+                continue;
+            if (pass == 0 && (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+                continue;
+            mti = i;
+            break;
+        }
+    if (mti == ~0u) {
+        vkDestroyBuffer(g->dev, buf, NULL);
+        return 0;
+    }
+    if (!(g->mkbuf_logged & (1u << mti))) {
+        g->mkbuf_logged |= 1u << mti;
+        gpu_log("RAGE128 GPU: device record memory type %u flags 0x%x\n",
+                mti, (unsigned) mp.memoryTypes[mti].propertyFlags);
+    }
+    mai.allocationSize  = mr.size;
+    mai.memoryTypeIndex = mti;
+    if (vkAllocateMemory(g->dev, &mai, NULL, &mem) != VK_SUCCESS) {
+        vkDestroyBuffer(g->dev, buf, NULL);
+        return 0;
+    }
+    if (vkBindBufferMemory(g->dev, buf, mem, 0) != VK_SUCCESS) {
+        vkDestroyBuffer(g->dev, buf, NULL);
+        vkFreeMemory(g->dev, mem, NULL);
+        return 0;
+    }
+    b->b = buf;
+    b->m = mem;
     return 1;
 }
 
@@ -8915,6 +10848,7 @@ gpu_import_host(r128_gpu_t *g, void *ptr, VkDeviceSize bsz, VkDeviceSize asz,
     bci.usage         = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
         | VK_BUFFER_USAGE_TRANSFER_DST_BIT  /* 2D fills/copies in */
         | VK_BUFFER_USAGE_TRANSFER_SRC_BIT; /* present snapshot copies out */
+    gpu_bci_share(g, &bci);
     if (vkCreateBuffer(g->dev, &bci, NULL, buf) != VK_SUCCESS)
         return "buffer create failed";
     vkGetBufferMemoryRequirements(g->dev, *buf, &mr);
@@ -9629,12 +11563,36 @@ gpu_queue_pick(r128_gpu_t *g)
     qfp = (VkQueueFamilyProperties *) calloc(nqf, sizeof(*qfp));
     vkGetPhysicalDeviceQueueFamilyProperties(g->phys, &nqf, qfp);
     g->qfam = ~0u;
+    g->xfam = ~0u;
     for (uint32_t i = 0; i < nqf; i++)
         if (qfp[i].queueFlags & VK_QUEUE_COMPUTE_BIT) {
             g->qfam   = i;
             g->tqbits = qfp[i].timestampValidBits;
             break;
         }
+    if (g->qfam != ~0u) {
+        /* R128_GPU_TQ=0 keeps every copy on the kernels' queue;
+           R128_GPU_TQ=2 also accepts a family that can run kernels, which
+           is how the two-queue path is exercised on a host whose only
+           families are universal (Apple GPUs under MoltenVK expose four,
+           one queue each). */
+        const char *te   = getenv("R128_GPU_TQ");
+        int         mode = te && te[0] ? atoi(te) : 1;
+
+        for (uint32_t i = 0; mode && i < nqf; i++) {
+            VkQueueFlags f = qfp[i].queueFlags;
+
+            if (i == g->qfam || !qfp[i].queueCount
+                || !(f & VK_QUEUE_TRANSFER_BIT))
+                continue;
+            if (mode != 2
+                && (f & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)))
+                continue;
+            g->xfam    = i;
+            g->xtqbits = qfp[i].timestampValidBits;
+            break;
+        }
+    }
     free(qfp);
     if (g->qfam == ~0u)
         return "no compute queue";
@@ -9669,24 +11627,41 @@ gpu_device_create(r128_gpu_t *g)
         VkPhysicalDeviceVulkan11Features f11 = {
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES
         };
+        VkPhysicalDeviceVulkan12Features f12 = {
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES
+        };
         VkPhysicalDeviceFeatures2 f2   = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
         float                     prio = 1.0f;
-        VkDeviceQueueCreateInfo   qci  = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
-        VkDeviceCreateInfo        dci  = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
+        VkDeviceQueueCreateInfo   qci[2];
+        VkDeviceCreateInfo        dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
 
         /* The SPIR-V modules declare Int64 and StorageBuffer16BitAccess,
            so both features are required. Query them first and name the
            one that is missing: a bare vkCreateDevice failure on a new
-           host says nothing. */
+           host says nothing. The copy queue also needs timeline
+           semaphores, a Vulkan 1.2 feature; the 1.2 structure is only
+           chained on a 1.2 device, and without the feature the copy queue
+           is dropped rather than the device. */
         {
+            VkPhysicalDeviceProperties2 p2 = {
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2
+            };
             VkPhysicalDeviceVulkan11Features h11 = {
                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES
+            };
+            VkPhysicalDeviceVulkan12Features h12 = {
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES
             };
             VkPhysicalDeviceFeatures2 h2 = {
                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2
             };
 
+            vkGetPhysicalDeviceProperties2(g->phys, &p2);
+            if (p2.properties.apiVersion < VK_API_VERSION_1_2)
+                g->xfam = ~0u;
             h2.pNext = &h11;
+            if (g->xfam != ~0u)
+                h11.pNext = &h12;
             vkGetPhysicalDeviceFeatures2(g->phys, &h2);
             if (!h2.features.shaderInt64)
                 return "device lacks shaderInt64 (the kernel's 64-bit "
@@ -9694,23 +11669,144 @@ gpu_device_create(r128_gpu_t *g)
             if (!h11.storageBuffer16BitAccess)
                 return "device lacks storageBuffer16BitAccess (the u16 "
                        "vram view)";
+            if (g->xfam != ~0u && !h12.timelineSemaphore) {
+                gpu_log("RAGE128 GPU: copy queue family %u unused: no "
+                        "timeline semaphores\n",
+                        g->xfam);
+                g->xfam = ~0u;
+            }
         }
+        memset(qci, 0, sizeof(qci));
         f11.storageBuffer16BitAccess = VK_TRUE;
         f2.pNext                     = &f11;
         f2.features.shaderInt64      = VK_TRUE;
-        qci.queueFamilyIndex         = g->qfam;
-        qci.queueCount               = 1;
-        qci.pQueuePriorities         = &prio;
-        dci.pNext                    = &f2;
-        dci.queueCreateInfoCount     = 1;
-        dci.pQueueCreateInfos        = &qci;
-        dci.enabledExtensionCount    = ndext;
-        dci.ppEnabledExtensionNames  = dexts;
+        qci[0].sType                 = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci[0].queueFamilyIndex      = g->qfam;
+        qci[0].queueCount            = 1;
+        qci[0].pQueuePriorities      = &prio;
+        qci[1]                       = qci[0];
+        qci[1].queueFamilyIndex      = g->xfam;
+        if (g->xfam != ~0u) {
+            f12.timelineSemaphore = VK_TRUE;
+            f11.pNext             = &f12;
+        }
+        dci.pNext                   = &f2;
+        dci.queueCreateInfoCount    = g->xfam != ~0u ? 2 : 1;
+        dci.pQueueCreateInfos       = qci;
+        dci.enabledExtensionCount   = ndext;
+        dci.ppEnabledExtensionNames = dexts;
         if (vkCreateDevice(g->phys, &dci, NULL, &g->dev) != VK_SUCCESS)
             return "vkCreateDevice failed";
         vkGetDeviceQueue(g->dev, g->qfam, 0, &g->queue);
+        if (g->xfam != ~0u) {
+            VkSemaphoreTypeCreateInfo stci = {
+                VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO
+            };
+            VkSemaphoreCreateInfo sci = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+
+            stci.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+            sci.pNext          = &stci;
+            if (vkCreateSemaphore(g->dev, &sci, NULL, &g->tl_sem) != VK_SUCCESS) {
+                gpu_log("RAGE128 GPU: copy queue family %u unused: "
+                        "semaphore create failed\n",
+                        g->xfam);
+                g->tl_sem = VK_NULL_HANDLE;
+                g->xfam   = ~0u;
+            } else {
+                vkGetDeviceQueue(g->dev, g->xfam, 0, &g->xqueue);
+                g->fams[0] = g->qfam;
+                g->fams[1] = g->xfam;
+            }
+        }
+        if (g->xfam != ~0u)
+            gpu_log("RAGE128 GPU: copy queue family %u (timestamps %u bits) "
+                    "-- record uploads, mirror back and present copies leave the kernels' "
+                    "queue\n",
+                    g->xfam, g->xtqbits);
+        else
+            gpu_log("RAGE128 GPU: copy queue: none -- all copies on the "
+                    "kernels' queue\n");
     }
     return NULL;
+}
+
+/* Buffers that both queues touch are created concurrent over the two
+   families: an exclusive buffer used by a second family would need an
+   ownership transfer on every hand-over. */
+static void
+gpu_bci_share(const r128_gpu_t *g, VkBufferCreateInfo *bci)
+{
+    if (g->tl_sem == VK_NULL_HANDLE)
+        return;
+    bci->sharingMode           = VK_SHARING_MODE_CONCURRENT;
+    bci->queueFamilyIndexCount = 2;
+    bci->pQueueFamilyIndices   = g->fams;
+}
+
+/* Submit one command buffer in the backend's total order. queue_mtx
+   held. With a copy queue the batch first waits for the value the
+   previous batch signals, on either queue, then signals the next; the
+   wait stage is every command, so nothing in this batch starts before
+   the previous batch has completed and its writes are visible. Without
+   one, a plain submit on the single queue keeps the order. */
+static VkResult
+gpu_submit(r128_gpu_t *g, VkQueue q, VkCommandBuffer cb, VkFence f)
+{
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    VkResult     vr;
+
+    si.commandBufferCount = 1;
+    si.pCommandBuffers    = &cb;
+    if (g->tl_sem != VK_NULL_HANDLE) {
+        VkTimelineSemaphoreSubmitInfo ts = {
+            VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO
+        };
+        VkPipelineStageFlags ws = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        uint64_t             wv = g->tl_val, sv = g->tl_val + 1u;
+
+        ts.waitSemaphoreValueCount   = 1;
+        ts.pWaitSemaphoreValues      = &wv;
+        ts.signalSemaphoreValueCount = 1;
+        ts.pSignalSemaphoreValues    = &sv;
+        si.pNext                     = &ts;
+        si.waitSemaphoreCount        = 1;
+        si.pWaitSemaphores           = &g->tl_sem;
+        si.pWaitDstStageMask         = &ws;
+        si.signalSemaphoreCount      = 1;
+        si.pSignalSemaphores         = &g->tl_sem;
+        vr = vkQueueSubmit(q, 1, &si, f);
+        if (vr == VK_SUCCESS)
+            g->tl_val = sv;
+        return vr;
+    }
+    return vkQueueSubmit(q, 1, &si, f);
+}
+
+/* A memory barrier recorded into either queue's command buffer. On the
+   copy queue the compute-shader stage and the shader access bits are not
+   allowed, so they are dropped; the timeline wait between batches
+   carries the dependency on kernel work. A barrier left with no source
+   or no destination stage is not recorded. */
+static void
+gpu_cmd_barrier(VkCommandBuffer cb, int xq, VkPipelineStageFlags ss,
+                VkPipelineStageFlags ds, VkAccessFlags sa, VkAccessFlags da)
+{
+    VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+
+    if (xq) {
+        const VkAccessFlags shader = VK_ACCESS_SHADER_READ_BIT
+            | VK_ACCESS_SHADER_WRITE_BIT;
+
+        ss &= ~VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        ds &= ~VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        sa &= ~shader;
+        da &= ~shader;
+        if (!ss || !ds)
+            return;
+    }
+    mb.srcAccessMask = sa;
+    mb.dstAccessMask = da;
+    vkCmdPipelineBarrier(cb, ss, ds, 0, 1, &mb, 0, NULL, 0, NULL);
 }
 
 /* VRAM mirror: a device-local buffer covering the guest half of the
@@ -9738,6 +11834,7 @@ gpu_mirror_create(rage128_t *dev, r128_gpu_t *g)
     bci.usage     = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
         | VK_BUFFER_USAGE_TRANSFER_DST_BIT
         | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    gpu_bci_share(g, &bci);
     if (vkCreateBuffer(g->dev, &bci, NULL, &g->mirror_buf) != VK_SUCCESS)
         mwhy = "buffer create failed";
     else {
@@ -9769,7 +11866,35 @@ gpu_mirror_create(rage128_t *dev, r128_gpu_t *g)
                 mwhy = "bind failed";
         }
     }
+    if (!mwhy) {
+        /* host tables of the mirror copies; the back copy can need a
+           region per other cell, 8 per page, and the down copy of a page
+           holding carried cells up to 18 (each cell, split around the
+           two carried hulls), plus the guard */
+        g->bk_npages = dev->vram_size >> 12;
+        g->bk_cell   = (uint16_t *) calloc(g->bk_npages, sizeof(uint16_t));
+        g->bk_pg     = (uint64_t *) calloc((g->bk_npages + 63u) / 64u,
+                                           sizeof(uint64_t));
+        g->bkc_cell  = (uint16_t *) calloc(g->bk_npages, sizeof(uint16_t));
+        g->bkc_pg    = (uint64_t *) calloc((g->bk_npages + 63u) / 64u,
+                                           sizeof(uint64_t));
+        g->mir_rc    = (VkBufferCopy *) malloc(((size_t) g->bk_npages * 18u + 2u)
+                                               * sizeof(VkBufferCopy));
+        if (!dev->vram_hnew || !g->bk_cell || !g->bk_pg || !g->bkc_cell
+            || !g->bkc_pg || !g->mir_rc)
+            mwhy = "host tables";
+    }
     if (mwhy) {
+        free(g->bk_cell);
+        free(g->bk_pg);
+        free(g->bkc_cell);
+        free(g->bkc_pg);
+        free(g->mir_rc);
+        g->bk_cell  = NULL;
+        g->bk_pg    = NULL;
+        g->bkc_cell = NULL;
+        g->bkc_pg   = NULL;
+        g->mir_rc   = NULL;
         if (g->mirror_mem)
             vkFreeMemory(g->dev, g->mirror_mem, NULL);
         if (g->mirror_buf)
@@ -9780,7 +11905,17 @@ gpu_mirror_create(rage128_t *dev, r128_gpu_t *g)
         gpu_log("RAGE128 GPU: vram mirror unavailable: %s -- kernels address "
                 "the host import\n",
                 mwhy);
-    } else
+    } else {
+        const char *ae = getenv("R128_GPU_MIRROR_AUDIT");
+
+        if (ae && ae[0] == '1') {
+            g->mir_audit = gpu_mk_buf(g, &g->audit_buf, dev->vram_size,
+                                      VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+            gpu_log("RAGE128 GPU: vram mirror audit %s\n",
+                    g->mir_audit ? "on" : "unavailable (buffer)");
+        }
+    }
+    if (!mwhy)
         gpu_log("RAGE128 GPU: vram mirror: %llu bytes, memory type %u "
                 "flags 0x%x -- %s\n",
                 (unsigned long long) g->mirror_cap, mti,
@@ -9843,26 +11978,62 @@ gpu_arenas_import(rage128_t *dev, r128_gpu_t *g)
 static const char *
 gpu_slot_bufs_create(r128_gpu_t *g)
 {
-    /* Each slot has its own mapped inputs and ladder buffer, kept until
-       its fence is retired; its descriptor set binds them with the
+    /* Each slot has its own mapped inputs, kept until its fence is
+       retired; its descriptor set binds them with the
        GPU_NBIND layout. */
+    const VkBufferUsageFlags hu = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+        | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    const VkBufferUsageFlags du = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+        | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+
     for (unsigned i = 0; i < GPU_RING_SLOTS; i++) {
         gpu_slot_t *sl = &g->slot[i];
 
-        if (!gpu_mk_buf(g, &sl->b_rows, GPU_SPAN_CAP * 2 * sizeof(uint32_t),
-                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)
+        if (!gpu_mk_buf(g, &sl->b_rows, GPU_SPAN_CAP * 2 * sizeof(uint32_t), hu)
             || !gpu_mk_buf(g, &sl->b_order,
-                           GPU_SPAN_CAP * GPU_BATCH_SLOTS * sizeof(uint32_t),
-                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)
-            || !gpu_mk_buf(g, &sl->b_spans, GPU_SPAN_CAP * sizeof(seg_span_t),
-                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)
-            || !gpu_mk_buf(g, &sl->b_tris, GPU_TRI_CAP * sizeof(seg_tri_t),
-                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)
-            || !gpu_mk_buf(g, &sl->b_lad, GPU_PX_CAP * sizeof(uint32_t),
-                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)
-            || !gpu_mk_buf(g, &sl->b_pal, GPU_PAL_CAP * 256 * sizeof(uint32_t),
+                           GPU_SPAN_CAP * GPU_BATCH_SLOTS * sizeof(uint32_t), hu)
+            || !gpu_mk_buf(g, &sl->b_spans,
+                           (VkDeviceSize) GPU_SPAN_CAP * sizeof(seg_span_t), hu)
+            || !gpu_mk_buf(g, &sl->b_tris,
+                           (VkDeviceSize) GPU_TRI_CAP * sizeof(seg_tri_t), hu)
+            || !gpu_mk_buf(g, &sl->b_draws, GPU_TRI_CAP * sizeof(seg_draw_t), hu)
+            || !gpu_mk_buf(g, &sl->b_pal,
+                           GPU_PAL_CAP * 256 * sizeof(uint32_t),
                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT))
             return "segment buffer allocation failed";
+    }
+    /* The device-local record copies, about 17 MB per slot. Not fatal:
+       on a device without the room the kernels read the host buffers. */
+    g->rec_dev = 1;
+    for (unsigned i = 0; g->rec_dev && i < GPU_RING_SLOTS; i++) {
+        gpu_slot_t *sl = &g->slot[i];
+
+        if (!gpu_mk_dbuf(g, &sl->d_rows, GPU_SPAN_CAP * 2 * sizeof(uint32_t), du)
+            || !gpu_mk_dbuf(g, &sl->d_order,
+                            GPU_SPAN_CAP * GPU_BATCH_SLOTS * sizeof(uint32_t), du)
+            || !gpu_mk_dbuf(g, &sl->d_spans,
+                            (VkDeviceSize) GPU_SPAN_CAP * sizeof(seg_span_t), du)
+            || !gpu_mk_dbuf(g, &sl->d_tris,
+                            (VkDeviceSize) GPU_TRI_CAP * sizeof(seg_tri_t), du)
+            || !gpu_mk_dbuf(g, &sl->d_draws, GPU_TRI_CAP * sizeof(seg_draw_t), du))
+            g->rec_dev = 0;
+    }
+    if (!g->rec_dev) {
+        for (unsigned i = 0; i < GPU_RING_SLOTS; i++) {
+            gpu_slot_t     *sl     = &g->slot[i];
+            r128_gpu_buf_t *bfs[5] = { &sl->d_rows, &sl->d_order, &sl->d_spans,
+                                       &sl->d_tris, &sl->d_draws };
+
+            for (int k = 0; k < 5; k++) {
+                if (bfs[k]->b)
+                    vkDestroyBuffer(g->dev, bfs[k]->b, NULL);
+                if (bfs[k]->m)
+                    vkFreeMemory(g->dev, bfs[k]->m, NULL);
+                memset(bfs[k], 0, sizeof(*bfs[k]));
+            }
+        }
+        gpu_log("RAGE128 GPU: device-local records unavailable -- kernels "
+                "read the host record buffers\n");
     }
 
     /* 2D staging ring: source bytes for queued mono-expand, host-data
@@ -9931,8 +12102,9 @@ gpu_pcache_load(r128_gpu_t *g)
     long  bsz  = 0;
 
     vkGetPhysicalDeviceProperties2(g->phys, &p2);
-    gpu_cache_path(path, sizeof(path), "r128gpu.plcache");
-    f = plat_fopen(path, "rb");
+    f = gpu_cache_path(path, sizeof(path), "r128gpu.plcache")
+            ? plat_fopen(path, "rb")
+            : NULL;
     if (f) {
         fseek(f, 0, SEEK_END);
         bsz = ftell(f);
@@ -9969,8 +12141,8 @@ gpu_pcache_load(r128_gpu_t *g)
 }
 
 /* Shader modules and pipelines: the segment uber kernel (module kept
-   alive for lazy folded compiles), the ladder, and the RMW and OV0
-   kernels with their own two-binding layouts. */
+   alive for lazy folded compiles), and the RMW and OV0 kernels with
+   their own two-binding layouts. */
 static const char *
 gpu_pipelines_create(r128_gpu_t *g)
 {
@@ -9991,25 +12163,13 @@ gpu_pipelines_create(r128_gpu_t *g)
     g->boot_total = gpu_boot_total(g);
     if (gpu_uber_build(g) != VK_SUCCESS)
         return "compute pipeline failed";
-    smci.codeSize = sizeof(r128_gpu_lad_spv);
-    smci.pCode    = (const uint32_t *) r128_gpu_lad_spv;
-    if (vkCreateShaderModule(g->dev, &smci, NULL, &sm) != VK_SUCCESS)
-        return "ladder shader module failed";
-    /* every field of cpi the driver reads is set here; no other code
+    /* every field of cpi the driver reads is set here, except the
+       module and layout, which each pipeline below sets; no other code
        fills this struct */
     cpi.stage.sType               = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     cpi.stage.stage               = VK_SHADER_STAGE_COMPUTE_BIT;
-    cpi.stage.module              = sm;
     cpi.stage.pName               = "main";
     cpi.stage.pSpecializationInfo = NULL;
-    cpi.layout                    = g->plyt;
-    if (vkCreateComputePipelines(g->dev, g->pcache, 1, &cpi, NULL,
-                                 &g->lad_pipe)
-        != VK_SUCCESS) {
-        vkDestroyShaderModule(g->dev, sm, NULL);
-        return "ladder pipeline failed";
-    }
-    vkDestroyShaderModule(g->dev, sm, NULL);
     {
         VkDescriptorSetLayoutBinding    rdb[2];
         VkDescriptorSetLayoutCreateInfo rdslci = {
@@ -10055,6 +12215,85 @@ gpu_pipelines_create(r128_gpu_t *g)
         return "rmw pipeline failed";
     }
     vkDestroyShaderModule(g->dev, sm, NULL);
+    /* The rectangle kernel. A failure here is not fatal: the queued 2D
+       ops then keep their buffer commands, which store the same bytes.
+       A Vulkan create call that fails leaves its output handle
+       undefined unless the specification says otherwise, as it does
+       for a pipeline, whose handle is then null. So each handle is
+       reset to null when its call fails, the objects already created
+       are destroyed when a later step fails, and the backend keeps the
+       three handles only when every step succeeded. Destroying a null
+       handle does nothing, which is what the close path then does. */
+    {
+        VkDescriptorSetLayoutBinding    ddb[3];
+        VkDescriptorSetLayoutCreateInfo ddslci = {
+            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO
+        };
+        VkPushConstantRange        dpcr  = { VK_SHADER_STAGE_COMPUTE_BIT,
+                                             0, 32 };
+        VkPipelineLayoutCreateInfo dplci = {
+            VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO
+        };
+        VkDescriptorSetLayout ddsl  = VK_NULL_HANDLE;
+        VkPipelineLayout      dplyt = VK_NULL_HANDLE;
+        VkShaderModule        dsm   = VK_NULL_HANDLE;
+        VkPipeline            dpipe = VK_NULL_HANDLE;
+        const char           *dwhy  = NULL;
+
+        for (int i = 0; i < 3; i++) {
+            ddb[i].binding            = (uint32_t) i;
+            ddb[i].descriptorType     = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            ddb[i].descriptorCount    = 1;
+            ddb[i].stageFlags         = VK_SHADER_STAGE_COMPUTE_BIT;
+            ddb[i].pImmutableSamplers = NULL;
+        }
+        ddslci.bindingCount          = 3;
+        ddslci.pBindings             = ddb;
+        dplci.setLayoutCount         = 1;
+        dplci.pSetLayouts            = &ddsl;
+        dplci.pushConstantRangeCount = 1;
+        dplci.pPushConstantRanges    = &dpcr;
+        smci.codeSize                = sizeof(r128_gpu_r2d_spv);
+        smci.pCode                   = (const uint32_t *) r128_gpu_r2d_spv;
+        if (!g->stage2d_ok)
+            dwhy = "no 2D staging ring";
+        else if (vkCreateDescriptorSetLayout(g->dev, &ddslci, NULL, &ddsl)
+                 != VK_SUCCESS) {
+            ddsl = VK_NULL_HANDLE;
+            dwhy = "descriptor layout failed";
+        } else if (vkCreatePipelineLayout(g->dev, &dplci, NULL, &dplyt)
+                   != VK_SUCCESS) {
+            dplyt = VK_NULL_HANDLE;
+            dwhy  = "pipeline layout failed";
+        } else if (vkCreateShaderModule(g->dev, &smci, NULL, &dsm)
+                   != VK_SUCCESS) {
+            dsm  = VK_NULL_HANDLE;
+            dwhy = "shader module failed";
+        } else {
+            cpi.stage.module = dsm;
+            cpi.layout       = dplyt;
+            if (vkCreateComputePipelines(g->dev, g->pcache, 1, &cpi, NULL,
+                                         &dpipe)
+                != VK_SUCCESS) {
+                dpipe = VK_NULL_HANDLE;
+                dwhy  = "pipeline failed";
+            }
+        }
+        /* the module is only needed while the pipeline is created */
+        vkDestroyShaderModule(g->dev, dsm, NULL);
+        if (dwhy) {
+            vkDestroyPipelineLayout(g->dev, dplyt, NULL);
+            vkDestroyDescriptorSetLayout(g->dev, ddsl, NULL);
+        } else {
+            g->r2d_dsl  = ddsl;
+            g->r2d_plyt = dplyt;
+            g->r2d_pipe = dpipe;
+        }
+        g->r2d_en = !dwhy;
+        gpu_log("RAGE128 GPU: 2D rectangle kernel: %s%s\n",
+                dwhy ? "off, queued 2D ops keep buffer commands: " : "on",
+                dwhy ? dwhy : "");
+    }
     {
         VkDescriptorSetLayoutBinding    odb[2];
         VkDescriptorSetLayoutCreateInfo odslci = {
@@ -10144,6 +12383,7 @@ gpu_tuples_prime(r128_gpu_t *g)
     }
     pthread_mutex_init(&g->fold_mtx, NULL);
     pthread_mutex_init(&g->queue_mtx, NULL);
+    pthread_mutex_init(&g->sub_mtx, NULL);
     {
         pthread_mutexattr_t fa;
 
@@ -10167,8 +12407,10 @@ gpu_dsets_create(r128_gpu_t *g)
 {
     VkDescriptorPoolSize dps = {
         /* + 2 = the RMW set's vram + staging bindings,
-           + 2 more = the OV0 set's vram + out bindings */
-        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, GPU_NBIND * GPU_RING_SLOTS + 4
+           + 2 more = the OV0 set's vram + out bindings,
+           + 3 more = the rectangle kernel's vram, mirror and staging
+           bindings */
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, GPU_NBIND * GPU_RING_SLOTS + 7
     };
     VkDescriptorPoolCreateInfo dpci = {
         VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO
@@ -10177,7 +12419,7 @@ gpu_dsets_create(r128_gpu_t *g)
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO
     };
 
-    dpci.maxSets       = GPU_RING_SLOTS + 2; /* + the RMW and OV0 sets */
+    dpci.maxSets       = GPU_RING_SLOTS + 3; /* + the RMW, OV0 and rectangle sets */
     dpci.poolSizeCount = 1;
     dpci.pPoolSizes    = &dps;
     if (vkCreateDescriptorPool(g->dev, &dpci, NULL, &g->dpool) != VK_SUCCESS)
@@ -10200,14 +12442,21 @@ gpu_dsets_create(r128_gpu_t *g)
                gate refuses staged draws without stage_ok), but the set
                must stay valid */
             VkBuffer               vb            = g->mirror_en ? g->mirror_buf : g->vram_buf;
+            /* the kernels read the device-local record copies when the
+               backend has them */
+            const r128_gpu_buf_t  *rr            = g->rec_dev ? &sl->d_rows : &sl->b_rows;
+            const r128_gpu_buf_t  *ro            = g->rec_dev ? &sl->d_order : &sl->b_order;
+            const r128_gpu_buf_t  *rs            = g->rec_dev ? &sl->d_spans : &sl->b_spans;
+            const r128_gpu_buf_t  *rt            = g->rec_dev ? &sl->d_tris : &sl->b_tris;
+            const r128_gpu_buf_t  *rd            = g->rec_dev ? &sl->d_draws : &sl->b_draws;
             VkDescriptorBufferInfo bi[GPU_NBIND] = {
                 { vb,                                          0, VK_WHOLE_SIZE },
                 { vb,                                          0, VK_WHOLE_SIZE },
-                { sl->b_rows.b,                                0, VK_WHOLE_SIZE },
-                { sl->b_order.b,                               0, VK_WHOLE_SIZE },
-                { sl->b_spans.b,                               0, VK_WHOLE_SIZE },
-                { sl->b_tris.b,                                0, VK_WHOLE_SIZE },
-                { sl->b_lad.b,                                 0, VK_WHOLE_SIZE },
+                { rr->b,                                       0, VK_WHOLE_SIZE },
+                { ro->b,                                       0, VK_WHOLE_SIZE },
+                { rs->b,                                       0, VK_WHOLE_SIZE },
+                { rt->b,                                       0, VK_WHOLE_SIZE },
+                { rd->b,                                       0, VK_WHOLE_SIZE },
                 { g->stage_ok ? g->stage_buf : g->vram_buf,    0, VK_WHOLE_SIZE },
                 { sl->b_pal.b,                                 0, VK_WHOLE_SIZE },
                 /* staged color and z arenas, a 16-bit view and a word
@@ -10261,6 +12510,42 @@ gpu_dsets_create(r128_gpu_t *g)
             rwr[i].pBufferInfo     = &rbi[i];
         }
         vkUpdateDescriptorSets(g->dev, 2, rwr, 0, NULL);
+    }
+    if (g->r2d_en) {
+        VkDescriptorSetAllocateInfo dai = {
+            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO
+        };
+        /* Without a mirror the kernel is never asked to store into
+           binding 1; vram_buf keeps the set valid. */
+        VkDescriptorBufferInfo dbi[3] = {
+            { g->vram_buf,                                 0, VK_WHOLE_SIZE },
+            { g->mirror_buf ? g->mirror_buf : g->vram_buf, 0, VK_WHOLE_SIZE },
+            { g->stage2d.b,                                0, VK_WHOLE_SIZE },
+        };
+        VkWriteDescriptorSet dwr[3];
+
+        dai.descriptorPool     = g->dpool;
+        dai.descriptorSetCount = 1;
+        dai.pSetLayouts        = &g->r2d_dsl;
+        if (vkAllocateDescriptorSets(g->dev, &dai, &g->r2d_dset)
+            != VK_SUCCESS) {
+            /* the pipeline and its layouts stay, for the close path */
+            g->r2d_dset = VK_NULL_HANDLE;
+            g->r2d_en   = 0;
+            gpu_log("RAGE128 GPU: 2D rectangle kernel: off, queued 2D ops keep "
+                    "buffer commands: descriptor set failed\n");
+        } else {
+            for (int i = 0; i < 3; i++) {
+                memset(&dwr[i], 0, sizeof(dwr[i]));
+                dwr[i].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                dwr[i].dstSet          = g->r2d_dset;
+                dwr[i].dstBinding      = (uint32_t) i;
+                dwr[i].descriptorCount = 1;
+                dwr[i].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                dwr[i].pBufferInfo     = &dbi[i];
+            }
+            vkUpdateDescriptorSets(g->dev, 3, dwr, 0, NULL);
+        }
     }
     {
         VkDescriptorSetAllocateInfo oai = {
@@ -10326,9 +12611,31 @@ gpu_cmd_create(r128_gpu_t *g)
             pthread_mutex_init(&g->slot[s].fence_mtx, NULL);
         }
     }
+    if (g->tl_sem != VK_NULL_HANDLE) {
+        /* The copy queue's pool holds the slots' copy batches and the
+           present snapshots. Both record on the submit thread only, the
+           same rule that lets the slots and snapshots share one pool on
+           the single queue. */
+        VkCommandBuffer          xcbs[GPU_RING_SLOTS * 2];
+        VkCommandPoolCreateInfo  xpci = cpci;
+
+        xpci.queueFamilyIndex = g->xfam;
+        if (vkCreateCommandPool(g->dev, &xpci, NULL, &g->xpool) != VK_SUCCESS)
+            return "copy queue command pool failed";
+        cbai.commandPool        = g->xpool;
+        cbai.commandBufferCount = GPU_RING_SLOTS * 2;
+        if (vkAllocateCommandBuffers(g->dev, &cbai, xcbs) != VK_SUCCESS)
+            return "copy queue command buffer failed";
+        for (unsigned s = 0; s < GPU_RING_SLOTS; s++) {
+            g->slot[s].xcb = xcbs[s * 2];
+            g->slot[s].ucb = xcbs[s * 2 + 1];
+        }
+    }
     {
         VkCommandBuffer scbs[GPU_SNAPS];
 
+        cbai.commandPool        = g->tl_sem != VK_NULL_HANDLE ? g->xpool
+                                                              : g->pool;
         cbai.commandBufferCount = GPU_SNAPS;
         if (vkAllocateCommandBuffers(g->dev, &cbai, scbs) != VK_SUCCESS)
             return "snap command buffer failed";
@@ -10370,7 +12677,9 @@ gpu_cmd_create(r128_gpu_t *g)
         };
 
         qpci.queryType  = VK_QUERY_TYPE_TIMESTAMP;
-        qpci.queryCount = 5; /* 0-2 ladder/shade, 3-4 mirror copies */
+        /* 0-2 shading (0 -> 1 empty), 3 -> 0 mirror down, 5 -> 4 mirror
+           back and tail fills */
+        qpci.queryCount = 6;
         for (unsigned s = 0; s < GPU_RING_SLOTS; s++)
             if (vkCreateQueryPool(g->dev, &qpci, NULL, &g->slot[s].tqpool)
                 != VK_SUCCESS) {
@@ -10437,11 +12746,20 @@ gpu_init_abort(rage128_t *dev, r128_gpu_t *g, int ifn_ok, const char *why)
                 gpu_czstage_rollback(g, &dev->z_stage,
                                      &g->zstage_buf, &g->zstage_mem);
             }
+            if (g->xpool)
+                vkDestroyCommandPool(g->dev, g->xpool, NULL);
+            if (g->tl_sem)
+                vkDestroySemaphore(g->dev, g->tl_sem, NULL);
             vkDestroyDevice(g->dev, NULL);
         }
         if (g->inst)
             vkDestroyInstance(g->inst, NULL);
     }
+    free(g->bk_cell);
+    free(g->bk_pg);
+    free(g->bkc_cell);
+    free(g->bkc_pg);
+    free(g->mir_rc);
     free(g->learned);
     free(g->tuples);
     free(g);
@@ -10531,6 +12849,7 @@ rage128_gpu_init_real(rage128_t *dev)
     why = gpu_cmd_create(g);
     if (why)
         goto fail;
+    gpu_capw_setup(g);
     gpu_threads_start(g);
 
     dev->gpu = g;
@@ -10573,6 +12892,14 @@ rage128_gpu_init(rage128_t *dev)
             gpu_log("RAGE128 GPU: off (gpu_raster config is Off)\n");
         return;
     }
+    /* The host-newer map exists from device init on, before any guest
+       code runs, so no store can come before it and go unmarked. Every
+       page starts marked: the mirror holds nothing yet. */
+    dev->vram_hnew = (atomic_uchar *) malloc(dev->vram_size >> 12);
+    if (dev->vram_hnew)
+        for (uint32_t p = 0; p < (dev->vram_size >> 12); p++)
+            atomic_init(&dev->vram_hnew[p], 1);
+    atomic_init(&dev->vram_hnew_all, 0);
     if (de && !strcmp(de, "0")) {
         rage128_gpu_init_real(dev);
         return;
@@ -10642,9 +12969,14 @@ gpu_close_threads(r128_gpu_t *g)
 static void
 gpu_stats_core(rage128_t *dev, r128_gpu_t *g)
 {
+    gpu_log("RAGE128 GPU: records: %s, uploaded %llu bytes, draws=%llu\n",
+            g->rec_dev ? "device-local" : "host", (unsigned long long) g->rec_up_bytes,
+            (unsigned long long) g->st_draws);
+    gpu_log("RAGE128 GPU: carry: submits=%llu\n",
+            (unsigned long long) g->st_carry);
     gpu_log("RAGE128 GPU: close: segments=%llu runs=%llu spans=%llu tris=%llu fallback_draws=%llu"
             " reprice=%llu reprice-miss=%llu toobig=%llu spandrop=%llu pxdrop=%llu cz-alias=%llu rtt-alias=%llu"
-            " cz-serial=%llu rtt-serial=%llu line-fb=%llu point-fb=%llu"
+            " cz-serial=%llu rtt-serial=%llu rtt-stg=%llu stg-rdwait=%llu line-fb=%llu point-fb=%llu"
             " px=%llu wide-spans=%llu wide-px=%llu odd-c=%llu odd-z=%llu row-alias=%llu\n",
             (unsigned long long) g->st_segments, (unsigned long long) g->st_runs,
             (unsigned long long) g->st_spans,
@@ -10657,6 +12989,8 @@ gpu_stats_core(rage128_t *dev, r128_gpu_t *g)
             (unsigned long long) g->st_alias_rej[1],
             (unsigned long long) g->st_alias_ser[0],
             (unsigned long long) g->st_alias_ser[1],
+            (unsigned long long) g->st_alias_stg,
+            (unsigned long long) g->st_stage_rd_wait,
             (unsigned long long) g->st_fb_line,
             (unsigned long long) g->st_fb_point,
             (unsigned long long) g->st_px_total,
@@ -10694,14 +13028,19 @@ gpu_stats_core(rage128_t *dev, r128_gpu_t *g)
         gpu_log("RAGE128 GPU: flush causes:%s\n", line);
     }
     gpu_log("RAGE128 GPU: tex-arena: recycles draw=%llu flush=%llu wrap=%llu "
-            "grows=%llu hits=%llu kills=%llu peak=%u cap=%u\n",
+            "wrap-kept=%llu grows=%llu hits=%llu kills=%llu full=%llu peak=%u "
+            "cap=%u cpu-in=%llu cpu-pgskip=%llu\n",
             (unsigned long long) dev->tex_stage.n_rec_draw,
             (unsigned long long) dev->tex_stage.n_rec_flush,
             (unsigned long long) dev->tex_stage.n_rec_wrap,
+            (unsigned long long) dev->tex_stage.n_wrap_kept,
             (unsigned long long) dev->tex_stage.n_grow,
             (unsigned long long) dev->tex_stage.n_hit,
             (unsigned long long) dev->tex_stage.n_kill,
-            dev->tex_stage.peak_used, dev->tex_stage.cap);
+            (unsigned long long) dev->tex_stage.n_full,
+            dev->tex_stage.peak_used, dev->tex_stage.cap,
+            (unsigned long long) atomic_load(&dev->tex_stage.n_cpu_in),
+            (unsigned long long) atomic_load(&dev->tex_stage.n_cpu_pgskip));
     {
         char  line[256];
         char *p = line;
@@ -10840,12 +13179,13 @@ gpu_stats_2d(r128_gpu_t *g)
         || g->st_fill_skip[1] || g->st_fill_skip[2] || g->st_fill_skip[3]
         || g->st_fill_skip[4])
         gpu_log("RAGE128 GPU: 2d fill: rects=%llu rows=%llu px=%llu tiled=%llu "
-                "cpu=%llu (dom=%llu stage=%llu) nb=%llu skip: "
+                "pre=%llu cpu=%llu (dom=%llu stage=%llu) nb=%llu skip: "
                 "rop=%llu wmask=%llu aux=%llu pat=%llu cca=%llu bad=%llu\n",
                 (unsigned long long) g->st_fill_rects,
                 (unsigned long long) g->st_fill_rows,
                 (unsigned long long) g->st_fill_px,
                 (unsigned long long) g->st_fill_tiled,
+                (unsigned long long) g->st_fill_pre,
                 (unsigned long long) g->st_fill_cpu,
                 (unsigned long long) g->st_fill_cpu_r[0],
                 (unsigned long long) g->st_fill_cpu_r[1],
@@ -10961,6 +13301,12 @@ gpu_stats_2d(r128_gpu_t *g)
     if (g->st_tiled_cpu)
         gpu_log("RAGE128 GPU: 2d tiled: cpu=%llu\n",
                 (unsigned long long) g->st_tiled_cpu);
+    if (g->st_q2d_cmds || g->st_q2d_disp)
+        gpu_log("RAGE128 GPU: 2d record: commands=%llu regions=%llu "
+                "rect-dispatches=%llu\n",
+                (unsigned long long) g->st_q2d_cmds,
+                (unsigned long long) g->st_q2d_regions,
+                (unsigned long long) g->st_q2d_disp);
     if (g->st_2ds_bytes)
         gpu_log("RAGE128 GPU: 2d stage: bytes=%llu recycles=%llu full=%llu\n",
                 (unsigned long long) g->st_2ds_bytes,
@@ -11065,10 +13411,29 @@ gpu_stats_coverage(r128_gpu_t *g)
 static void
 gpu_stats_prof_run(rage128_t *dev, r128_gpu_t *g)
 {
+    {
+        gpu_lvctx_t *lc = &g->lc0;
+
+        g->pr_sort_level_ns += lc->pr_sort_level_ns;
+        g->pr_sort_emit_ns += lc->pr_sort_emit_ns;
+        g->pr_sort_rows += lc->pr_sort_rows;
+        g->pr_lvpairs += lc->pr_lvpairs;
+        g->pr_lvl += lc->pr_lvl;
+        g->pr_slots += lc->pr_slots;
+        for (unsigned b = 0; b < GPU_LVBINS; b++) {
+            g->pr_lvbin_rows[b] += lc->pr_lvbin_rows[b];
+            g->pr_lvbin_pairs[b] += lc->pr_lvbin_pairs[b];
+            g->pr_lvbin_ns[b] += lc->pr_lvbin_ns[b];
+        }
+        for (unsigned c = 0; c < 3; c++) {
+            g->pr_lv_rows_cls[c] += lc->pr_lv_rows_cls[c];
+            g->pr_lv_pairs_cls[c] += lc->pr_lv_pairs_cls[c];
+        }
+    }
     if (g->prof)
         gpu_log("RAGE128 GPU: prof: wall=%llums capture=%llums sort=%llums "
-                "record=%llums wait=%llums reuse=%llums drain=%llums "
-                "px=%llu wg=%llu bat=%llu crit=%llu crit_lvl=%llu\n",
+                "record=%llums wait=%llums reuse=%llums drain=%llums px=%llu "
+                "wg=%llu bat=%llu crit=%llu crit_lvl=%llu\n",
                 (unsigned long long) ((prof_now() - g->pr_t0) / 1000000),
                 (unsigned long long) (g->pr_capture_ns / 1000000),
                 (unsigned long long) (g->pr_sort_ns / 1000000),
@@ -11159,9 +13524,18 @@ gpu_stats_prof_pack(r128_gpu_t *g)
                 (unsigned long long) (g->pr_gpu_shade_ns / 1000000),
                 (unsigned long long) g->pr_gpu_seg, g->tqbits, g->max_wg_x);
         if (g->mirror_en)
-            gpu_log("RAGE128 GPU: vram mirror: copies=%llums bytes=%llu\n",
+            gpu_log("RAGE128 GPU: vram mirror: copies=%llums bytes=%llu "
+                    "down=%llu back=%llu\n",
                     (unsigned long long) (g->pr_gpu_mirror_ns / 1000000),
-                    (unsigned long long) g->pr_mirror_bytes);
+                    (unsigned long long) g->pr_mirror_bytes,
+                    (unsigned long long) g->pr_mir_dn_bytes,
+                    (unsigned long long) g->pr_mir_bk_bytes);
+        /* the other streams that cross the bus on a discrete card: queued
+           2D stores into the import, and present snapshots, each read and
+           written there */
+        gpu_log("RAGE128 GPU: bus: q2d=%llu snap=%llu\n",
+                (unsigned long long) g->pr_q2d_bytes,
+                (unsigned long long) g->pr_snap_bytes);
         gpu_log("RAGE128 GPU: fanout hist bins: <48 <120 <240 <480 <960 <1920 "
                 "<3840 <7680 >=7680 (pixel-weighted)\n");
         for (int v = 0; v < GPU_KERNELS; v++) {
@@ -11228,6 +13602,10 @@ gpu_close_vk(r128_gpu_t *g)
             pthread_mutex_destroy(&g->snaps[s].mtx);
         }
     vkDestroyCommandPool(g->dev, g->pool, NULL);
+    if (g->xpool)
+        vkDestroyCommandPool(g->dev, g->xpool, NULL);
+    if (g->tl_sem)
+        vkDestroySemaphore(g->dev, g->tl_sem, NULL);
     vkDestroyDescriptorPool(g->dev, g->dpool, NULL);
     for (int v = 0; v < GPU_KERNELS; v++)
         vkDestroyPipeline(g->dev, g->pipes[v], NULL);
@@ -11238,10 +13616,12 @@ gpu_close_vk(r128_gpu_t *g)
         for (int v = 0; v < GPU_KERNELS; v++)
             if (g->tuples[i].pipes[v])
                 vkDestroyPipeline(g->dev, g->tuples[i].pipes[v], NULL);
-    vkDestroyPipeline(g->dev, g->lad_pipe, NULL);
     vkDestroyPipeline(g->dev, g->rmw_pipe, NULL);
     vkDestroyPipelineLayout(g->dev, g->rmw_plyt, NULL);
     vkDestroyDescriptorSetLayout(g->dev, g->rmw_dsl, NULL);
+    vkDestroyPipeline(g->dev, g->r2d_pipe, NULL);
+    vkDestroyPipelineLayout(g->dev, g->r2d_plyt, NULL);
+    vkDestroyDescriptorSetLayout(g->dev, g->r2d_dsl, NULL);
     vkDestroyPipeline(g->dev, g->ov0_pipe, NULL);
     vkDestroyPipelineLayout(g->dev, g->ov0_plyt, NULL);
     vkDestroyDescriptorSetLayout(g->dev, g->ov0_dsl, NULL);
@@ -11254,6 +13634,7 @@ gpu_close_vk(r128_gpu_t *g)
     if (g->ov0_pool)
         vkDestroyCommandPool(g->dev, g->ov0_pool, NULL);
     pthread_mutex_destroy(&g->queue_mtx);
+    pthread_mutex_destroy(&g->sub_mtx);
     pthread_mutex_destroy(&g->flush_mtx);
     vkDestroyShaderModule(g->dev, g->seg_sm, NULL);
     vkDestroyPipelineCache(g->dev, g->pcache, NULL);
@@ -11264,10 +13645,13 @@ gpu_close_vk(r128_gpu_t *g)
     vkDestroyDescriptorSetLayout(g->dev, g->dsl, NULL);
     for (unsigned s = 0; s < GPU_RING_SLOTS; s++) {
         gpu_slot_t     *sl      = &g->slot[s];
-        r128_gpu_buf_t *bufs[6] = { &sl->b_rows, &sl->b_order, &sl->b_spans,
-                                    &sl->b_tris, &sl->b_lad, &sl->b_pal };
+        r128_gpu_buf_t *bufs[11] = { &sl->b_rows, &sl->b_order, &sl->b_spans,
+                                     &sl->b_tris, &sl->b_draws, &sl->b_pal,
+                                     &sl->d_rows, &sl->d_order, &sl->d_spans,
+                                     &sl->d_tris, &sl->d_draws };
 
-        for (int i = 0; i < 6; i++) {
+        /* the device-local copies are null handles without rec_dev */
+        for (int i = 0; i < 11; i++) {
             vkDestroyBuffer(g->dev, bufs[i]->b, NULL);
             vkFreeMemory(g->dev, bufs[i]->m, NULL);
         }
@@ -11282,6 +13666,16 @@ gpu_close_vk(r128_gpu_t *g)
         vkDestroyBuffer(g->dev, g->mirror_buf, NULL);
         vkFreeMemory(g->dev, g->mirror_mem, NULL);
     }
+    gpu_capw_free(g);
+    if (g->mir_audit) {
+        vkDestroyBuffer(g->dev, g->audit_buf.b, NULL);
+        vkFreeMemory(g->dev, g->audit_buf.m, NULL);
+    }
+    free(g->bk_cell);
+    free(g->bk_pg);
+    free(g->bkc_cell);
+    free(g->bkc_pg);
+    free(g->mir_rc);
     if (g->stage_ok) {
         vkDestroyBuffer(g->dev, g->stage_buf, NULL);
         vkFreeMemory(g->dev, g->stage_mem, NULL);
@@ -11308,6 +13702,8 @@ rage128_gpu_close(rage128_t *dev)
     if (!g) {
         gpu_vram_unseat(dev);
         gpu_tel_close();
+        free(dev->vram_hnew);
+        dev->vram_hnew = NULL;
         return;
     }
     dev->gpu = NULL;
@@ -11335,6 +13731,11 @@ rage128_gpu_close(rage128_t *dev)
             (unsigned long long) (g->st_live_ns / 1000000));
     gpu_stats_prof_pack(g);
 
+    if (g->mir_audit)
+        gpu_log("RAGE128 GPU: mirror audit: pages=%llu bytes=%llu bad=%llu\n",
+                (unsigned long long) g->st_audit_pages,
+                (unsigned long long) g->st_audit_bytes,
+                (unsigned long long) g->st_audit_bad);
     gpu_close_vk(g);
     /* With the imports destroyed the aligned host blocks can be freed.
        The arenas the backend moved are freed here, not by
@@ -11352,6 +13753,8 @@ rage128_gpu_close(rage128_t *dev)
     free(g->v_tris);
     free(g->v_save);
     free(g);
+    free(dev->vram_hnew);
+    dev->vram_hnew = NULL;
     gpu_tel_close();
 }
 
@@ -11412,6 +13815,15 @@ rage128_gpu_engine_busy(rage128_t *dev)
 }
 void
 rage128_gpu_cpu_barrier(rage128_t *dev, uint32_t addr, uint32_t len, int writes)
+{
+    (void) dev;
+    (void) addr;
+    (void) len;
+    (void) writes;
+}
+void
+rage128_gpu_cpu_barrier_hit(rage128_t *dev, uint32_t addr, uint32_t len,
+                            int writes)
 {
     (void) dev;
     (void) addr;
@@ -11493,6 +13905,13 @@ rage128_gpu_2d_barrier(rage128_t *dev, uint32_t lo, uint32_t len, int writes)
     (void) lo;
     (void) len;
     (void) writes;
+}
+void
+rage128_gpu_stage_read_barrier(rage128_t *dev, uint32_t lo, uint32_t len)
+{
+    (void) dev;
+    (void) lo;
+    (void) len;
 }
 int
 rage128_gpu_2d_fill(rage128_t *dev, uint32_t addr, uint32_t pitch,
@@ -11626,6 +14045,17 @@ rage128_gpu_submit_point(rage128_t *dev, const rage128_raster_state_t *rs,
     return 0;
 }
 void
+rage128_gpu_cpu_prim(rage128_t *dev, const rage128_raster_state_t *rs,
+                     const r3d_vtx_t *a, const r3d_vtx_t *b,
+                     const r3d_vtx_t *c)
+{
+    (void) dev;
+    (void) rs;
+    (void) a;
+    (void) b;
+    (void) c;
+}
+void
 rage128_gpu_stage_quiesce(rage128_t *dev, int per_draw)
 {
     (void) dev;
@@ -11711,7 +14141,7 @@ rage128_gpu_2d_verify_bad(rage128_t *dev, int table, uint64_t bad)
 }
 uint64_t
 rage128_gpu_capture_span(const r128_jit_tri_t *tri, int64_t e0,
-                         int64_t e1, int64_t e2, double zline,
+                         int64_t e1, int64_t e2, int64_t zline,
                          uint32_t drow, uint32_t zrow, int32_t py)
 {
     (void) tri;
@@ -11726,7 +14156,7 @@ rage128_gpu_capture_span(const r128_jit_tri_t *tri, int64_t e0,
 }
 uint64_t
 rage128_gpu_count_span(const r128_jit_tri_t *tri, int64_t e0,
-                       int64_t e1, int64_t e2, double zline,
+                       int64_t e1, int64_t e2, int64_t zline,
                        uint32_t drow, uint32_t zrow, int32_t py)
 {
     (void) tri;
@@ -11738,19 +14168,6 @@ rage128_gpu_count_span(const r128_jit_tri_t *tri, int64_t e0,
     (void) zrow;
     (void) py;
     return 0;
-}
-int
-rage128_gpu_capture_row_cover(const r128_jit_tri_t *tri, int64_t e0,
-                              int64_t e1, int64_t e2, int32_t py,
-                              int32_t *cx0, int32_t *cx1)
-{
-    (void) e0;
-    (void) e1;
-    (void) e2;
-    (void) py;
-    *cx0 = tri->x0;
-    *cx1 = tri->x1;
-    return 1;
 }
 
 #endif /* R128_GPU_HAVE_VULKAN */

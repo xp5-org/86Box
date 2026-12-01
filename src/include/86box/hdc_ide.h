@@ -107,6 +107,8 @@ typedef struct ide_s {
     int      mdma_mode;
     int      do_initial_read;
     uint8_t  is_jride;
+    uint8_t  removable;  /* ATA removable drive (hdd_num is an rdisk slot) */
+    struct ide_cf_t *cf; /* private CompactFlash channel and image, if attached */
     uint32_t drive;
     uint32_t cfg_spt;
     uint32_t cfg_hpc;
@@ -199,10 +201,16 @@ extern ide_t *ide_get_drive(int ch);
 extern void   ide_irq(ide_t *ide, int set, int log);
 extern void   ide_allocate_buffer(ide_t *dev);
 extern void   ide_atapi_attach(ide_t *dev);
+extern int    ide_ata_removable_attach(int ch, int hdd_num);
 #endif
 
 extern void *ide_xtide_init(void);
 extern void  ide_xtide_close(void);
+extern void *ide_lpt_init(int port);
+extern void  ide_lpt_close(int port);
+extern int   ide_lpt_intrq(int port);
+extern int   ide_lpt_channel(int port);
+extern void  ide_lpt_set_irq(int port, void (*lpt_irq)(int set, void *priv), void *priv);
 extern void  ide_xtide_set_is_jride(int is_jride);
 extern uint8_t *ide_get_pio_buffer(void *priv);
 extern void  ide_complete_pio_buffer_read(void *priv);
@@ -217,6 +225,18 @@ extern uint8_t  ide_readb(uint16_t addr, void *priv);
 extern uint8_t  ide_read_alt_status(uint16_t addr, void *priv);
 extern uint16_t ide_readw(uint16_t addr, void *priv);
 
+/* A private PIO ATA channel for a CompactFlash PC Card. The caller decodes
+   card addresses and owns the channel from insertion to removal. */
+typedef struct ide_cf_t ide_cf_t;
+extern int       ide_cf_image_valid(const char *fn);
+extern ide_cf_t *ide_cf_open(const char *fn, int wp, void (*irq)(int, void *), void *priv);
+extern void      ide_cf_close(ide_cf_t *cf);
+extern void      ide_cf_reset(ide_cf_t *cf);
+extern uint8_t   ide_cf_read(ide_cf_t *cf, int reg);
+extern void      ide_cf_write(ide_cf_t *cf, int reg, uint8_t val);
+extern uint16_t  ide_cf_read_data(ide_cf_t *cf);
+extern void      ide_cf_write_data(ide_cf_t *cf, uint16_t val);
+
 extern void ide_set_bus_master(int board,
                                int (*dma)(uint8_t *data, int transfer_length, int total_length, int out, void *priv),
                                void (*set_irq)(uint8_t status, void *priv), void *priv);
@@ -226,6 +246,8 @@ extern void win_cdrom_reload(uint8_t id);
 
 extern void ide_set_base_addr(int board, int base, uint16_t port);
 extern void ide_set_irq(int board, int irq);
+extern void ide_set_pio_wait_ns(int board, double ns_per_word);
+extern void ide_set_single_sector_gap_ns(int board, double ns_per_sector);
 
 extern void ide_handlers(uint8_t board, int set);
 

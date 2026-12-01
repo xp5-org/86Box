@@ -10,16 +10,20 @@
  *
  * Authors: Joakim L. Gilje <jgilje@jgilje.net>
  *          Jasmine Iwanek <jriwanek@gmail.com>
+ *          Marcos Alves
  *
  *          Copyright 2021 Joakim L. Gilje
  *          Copyright 2025 Jasmine Iwanek
+ *          Copyright 2026 Marcos Alves
  */
 #include <cstdint>
 #include <cstdio>
 #include <vector>
-#include <QListWidgetItem>
-#include <QStringBuilder>
 
+#include <QSignalBlocker>
+#include <QListWidgetItem>
+#include <QTimer>
+#include <QStringBuilder>
 #ifdef USE_VFIO
 #    include <algorithm>
 #    include <cstring>
@@ -45,7 +49,10 @@ extern "C" {
 #include <86box/ini.h>
 #include <86box/config.h>
 #include <86box/isa_bridge.h>
+#include <86box/pci_xbridge.h>
 #ifdef USE_VFIO
+#    include <86box/ini.h>
+#    include <86box/config.h>
 #    include <86box/vfio.h>
 #endif
 }
@@ -53,6 +60,7 @@ extern "C" {
 #include "qt_settings_completer.hpp"
 
 #include "qt_settingsotherperipherals.hpp"
+#include "qt_settingspcmcia.hpp"
 #include "ui_qt_settingsotherperipherals.h"
 
 #include "qt_deviceconfig.hpp"
@@ -72,7 +80,6 @@ enum {
     ColumnCheck = 0,
     ColumnGroup,
     ColumnLocation,
-    ColumnID,
     ColumnName
 };
 
@@ -80,7 +87,8 @@ enum {
 enum {
     GroupRole = Qt::UserRole, /* IOMMU group, -1 for a device that was not found */
     ROMEnabledRole,
-    ROMFileRole
+    ROMFileRole,
+    IDRole /* vendor:device from sysfs, shown after the name */
 };
 
 /* The IOMMU group decides what can be passed through: the host has to give
@@ -168,32 +176,9 @@ readSysfsId(const QString &path)
     return id.isEmpty() ? QStringLiteral("????") : id.rightJustified(4, '0');
 }
 
-/* Device names as lspci gives them, by dddd:bb:dd.f location. */
-static QHash<QString, QString>
-lspciNames()
-{
-    QHash<QString, QString> names;
-    QProcess                lspci;
-
-    lspci.start(QStringLiteral("lspci"), { QStringLiteral("-D") });
-    if (!lspci.waitForFinished(5000)) {
-        lspci.kill();
-        lspci.waitForFinished();
-        return names;
-    }
-
-    const auto lines = QString::fromLocal8Bit(lspci.readAllStandardOutput()).split('\n');
-    for (const auto &line : lines) {
-        const int space = line.indexOf(' ');
-        if (space > 0)
-            names.insert(line.left(space), line.mid(space + 1).trimmed());
-    }
-
-    return names;
-}
-
+/* A device that was found is named later, from lspci. */
 static QModelIndex
-appendDevice(QStandardItemModel *model, int group, const QString &location, const QString &id, const QString &name)
+appendDevice(QStandardItemModel *model, int group, const QString &location, const QString &id, const QString &name = QString())
 {
     auto *check = new QStandardItem;
     check->setCheckable(true);
@@ -201,11 +186,11 @@ appendDevice(QStandardItemModel *model, int group, const QString &location, cons
     check->setData(group, GroupRole);
     check->setData(false, ROMEnabledRole);
     check->setData(QString(), ROMFileRole);
+    check->setData(id, IDRole);
 
     QList<QStandardItem *> row = { check,
                                    new QStandardItem((group >= 0) ? QString::number(group) : QStringLiteral("??")),
                                    new QStandardItem(location),
-                                   new QStandardItem(QStringLiteral("[%1]").arg(id)),
                                    new QStandardItem(name) };
     for (auto *item : row)
         item->setEditable(false);
@@ -215,11 +200,45 @@ appendDevice(QStandardItemModel *model, int group, const QString &location, cons
 }
 #endif
 
+/* Slots 0..4 are ISA bridges 1..5, slots 5..6 are PCI bridges 1..2. */
+static constexpr int BRIDGE_SLOTS = ISA_BRIDGE_MAX + PCI_XBRIDGE_MAX;
+
+static inline bool
+bridgeIsPci(int slot)
+{
+    return slot >= ISA_BRIDGE_MAX;
+}
+
+static inline int
+bridgeInst(int slot)
+{
+    return bridgeIsPci(slot) ? slot - ISA_BRIDGE_MAX + 1 : slot + 1;
+}
+
+static void
+bridgeSection(int slot, char *buf, int len)
+{
+    if (bridgeIsPci(slot))
+        pci_xbridge_section(bridgeInst(slot), buf, len);
+    else
+        isa_bridge_section(bridgeInst(slot), buf, len);
+}
+
+static int *
+bridgeEnabledFlag(int slot)
+{
+    return bridgeIsPci(slot) ? &pci_xbridge_enabled[bridgeInst(slot) - 1] : &isa_bridge_enabled[slot];
+}
+
 SettingsOtherPeripherals::SettingsOtherPeripherals(QWidget *parent)
     : QWidget(parent)
     , ui(new Ui::SettingsOtherPeripherals)
 {
     ui->setupUi(this);
+
+    /* The PC Card controller and its sockets, a tab of its own. */
+    pcmcia = new SettingsPcmcia(this);
+    ui->tabWidgetSound->addTab(pcmcia, QIcon(":/settings/qt/icons/pcmcia.ico"), tr("PCMCIA"));
 
     /* Memory expansion cards: one shared set of four slots, fed from the
        ISA board list (isamem) on ISA machines and from the MCA board list
@@ -227,6 +246,8 @@ SettingsOtherPeripherals::SettingsOtherPeripherals(QWidget *parent)
     for (uint8_t i = 0; i < ISAMEM_MAX; ++i) {
         scMemExpCard[i] = new SettingsCompleter(findChild<QComboBox *>(QString("comboBoxMemExpCard%1").arg(i + 1)), nullptr);
         memexp_cfg_changed[i] = 0;
+        isaMemoryCards[i] = isamem_type[i];
+        mcaMemoryCards[i] = mcamem_type[i];
     }
 
     for (uint8_t i = 0; i < ISAROM_MAX; ++i) {
@@ -236,6 +257,12 @@ SettingsOtherPeripherals::SettingsOtherPeripherals(QWidget *parent)
 
     scRTC           = new SettingsCompleter(ui->comboBoxRTC, nullptr);
     isartc_cfg_changed         = 0;
+
+    ui->checkBoxISABugger->setChecked(bugger_enabled > 0);
+    ui->checkBoxPOSTCard->setChecked(postcard_enabled > 0);
+    ui->checkBoxUnitTester->setChecked(unittester_enabled > 0);
+    ui->pushButtonConfigureUT->setEnabled(ui->checkBoxUnitTester->isChecked());
+    ui->checkBoxKeyCard->setChecked(novell_keycard_enabled > 0);
 
     unittester_cfg_changed     = 0;
     softpower_cfg_changed      = 0;
@@ -284,11 +311,15 @@ SettingsOtherPeripherals::SettingsOtherPeripherals(QWidget *parent)
                     isaBridge[s].monitorAuto = on;
             });
     isaBridgeLoad();
+    isaBridgeStatusTimer = new QTimer(this);
+    connect(isaBridgeStatusTimer, &QTimer::timeout, this, [this] { isaBridgeUpdateStatus(); });
+    isaBridgeStatusTimer->start(1000);
+    isaBridgeUpdateStatus();
     isaBridgeRefreshList(-1);
 
 #ifdef USE_VFIO
     vfioModel = new VFIODeviceModel(this);
-    vfioModel->setHorizontalHeaderLabels({ QString(), tr("Group"), tr("Location"), tr("ID"), tr("Name") });
+    vfioModel->setHorizontalHeaderLabels({ QString(), tr("Group"), tr("Location"), tr("Name") });
     ui->treeViewVFIO->setModel(vfioModel);
 
     /* FileField fixes its own width; let this one stretch across the panel. */
@@ -304,6 +335,13 @@ SettingsOtherPeripherals::SettingsOtherPeripherals(QWidget *parent)
 
     connect(ui->treeViewVFIO->selectionModel(), &QItemSelectionModel::currentRowChanged, this,
             [this](const QModelIndex &, const QModelIndex &) { vfioUpdateControls(); });
+    /* Keep the current index on the checkbox, which is the only cell the
+       space key toggles; clicking a row makes the clicked cell current. */
+    connect(ui->treeViewVFIO->selectionModel(), &QItemSelectionModel::currentChanged, this,
+            [this](const QModelIndex &current, const QModelIndex &) {
+                if (current.isValid() && (current.column() != ColumnCheck))
+                    ui->treeViewVFIO->selectionModel()->setCurrentIndex(current.siblingAtColumn(ColumnCheck), QItemSelectionModel::NoUpdate);
+            });
     connect(vfioModel, &QAbstractItemModel::dataChanged, this,
             [this](const QModelIndex &, const QModelIndex &, const QVector<int> &roles) {
                 if (roles.isEmpty() || roles.contains(Qt::CheckStateRole))
@@ -332,6 +370,14 @@ SettingsOtherPeripherals::SettingsOtherPeripherals(QWidget *parent)
     if (vfioModel->rowCount() > 0)
         ui->treeViewVFIO->setCurrentIndex(vfioModel->index(0, 0));
     vfioUpdateControls();
+
+    /* Only run lspci if the tab is ever shown. */
+    connect(ui->tabWidgetSound, &QTabWidget::currentChanged, this, [this](int index) {
+        if (ui->tabWidgetSound->widget(index) == ui->tabVFIO)
+            vfioRequestNames();
+    });
+    if (ui->tabWidgetSound->currentWidget() == ui->tabVFIO)
+        vfioRequestNames();
 #else
     /* VFIO is only available on Linux, with the development branch. */
     ui->tabWidgetSound->removeTab(ui->tabWidgetSound->indexOf(ui->tabVFIO));
@@ -351,49 +397,58 @@ SettingsOtherPeripherals::~SettingsOtherPeripherals()
 
     delete scRTC;
 
+#ifdef USE_VFIO
+    /* Killing lspci finishes it, which would name devices in a page being torn down. */
+    if (vfioLspci) {
+        vfioLspci->disconnect(this);
+        delete vfioLspci;
+    }
+#endif
+
     delete ui;
 }
 
 void
 SettingsOtherPeripherals::onCurrentMachineChanged(int machineId)
 {
+    if (this->machineId >= 0) {
+        const bool hadMca = machine_has_bus(this->machineId, MACHINE_BUS_MCA) > 0;
+        if (hadMca || hasIsaOrSidecarBus(this->machineId)) {
+            int *pending = hadMca ? mcaMemoryCards : isaMemoryCards;
+            for (uint8_t i = 0; i < ISAMEM_MAX; ++i) {
+                auto *combo = findChild<QComboBox *>(QString("comboBoxMemExpCard%1").arg(i + 1));
+                pending[i] = combo->currentData().toInt();
+            }
+        }
+    }
+
     this->machineId = machineId;
+    pcmcia->onCurrentMachineChanged(machineId);
 
     bool machineHasIsa          = (machine_has_bus(machineId, MACHINE_BUS_ISA) > 0);
     bool machineHasIsaOrSidecar = hasIsaOrSidecarBus(machineId);
     const bool nativeSoftPower = machines[machineId].init == machine_ibm5140_init;
 
-    ui->pushButtonConfigureRTC->setEnabled(machineHasIsaOrSidecar);
     ui->comboBoxRTC->setEnabled(machineHasIsaOrSidecar);
     ui->checkBoxISABugger->setEnabled(machineHasIsa);
-    ui->tabIsaBridge->setEnabled(machineHasIsa);
-    ui->pushButtonConfigureUT->setEnabled(unittester_enabled > 0);
+    ui->tabIsaBridge->setEnabled(machineHasIsa || (machine_has_bus(machineId, MACHINE_BUS_PCI) > 0));
+    isaBridgeRefreshList(-1);
     ui->checkBoxKeyCard->setEnabled(machineHasIsa);
-    ui->pushButtonConfigureKeyCard->setEnabled(novell_keycard_enabled > 0);
+    ui->pushButtonConfigureKeyCard->setEnabled(machineHasIsa && ui->checkBoxKeyCard->isChecked());
     ui->checkBoxSoftPower->setEnabled(machineHasIsa && !nativeSoftPower);
     ui->pushButtonConfigureSoftPower->setEnabled(machineHasIsa && !nativeSoftPower && softpower_card_enabled);
 
-    ui->checkBoxISABugger->setChecked((machineHasIsa && (bugger_enabled > 0)) ? true : false);
-    ui->checkBoxPOSTCard->setChecked(postcard_enabled > 0 ? true : false);
-    ui->checkBoxUnitTester->setChecked(unittester_enabled > 0 ? true : false);
-    ui->checkBoxKeyCard->setChecked((machineHasIsa && (novell_keycard_enabled > 0)) ? true : false);
+    if (!machineHasIsa) {
+        ui->checkBoxISABugger->setChecked(false);
+        ui->checkBoxKeyCard->setChecked(false);
+    }
     /* Native power hardware must not overwrite the optional card preference. */
     ui->checkBoxSoftPower->setChecked(nativeSoftPower || (machineHasIsa && softpower_card_enabled));
 
+    const QVariant currentRtc = ui->comboBoxRTC->currentData();
+    const int preferredRtc = currentRtc.isValid() ? currentRtc.toInt() : isartc_type;
     scRTC->removeRows();
     ui->comboBoxRTC->clear();
-
-    for (uint8_t i = 0; i < ISAMEM_MAX; ++i) {
-        scMemExpCard[i]->removeRows();
-        if (auto *cb = findChild<QComboBox *>(QString("comboBoxMemExpCard%1").arg(i + 1)))
-            cb->clear();
-    }
-
-    for (uint8_t i = 0; i < ISAROM_MAX; ++i) {
-        scIsaRomCard[i]->removeRows();
-        if (auto *cb = findChild<QComboBox *>(QString("comboBoxIsaRomCard%1").arg(i + 1)))
-            cb->clear();
-    }
 
     int selectedRow = 0;
 
@@ -406,18 +461,20 @@ SettingsOtherPeripherals::onCurrentMachineChanged(int machineId)
 
         int row = rtcRows.add(rtc.name, rtc.id);
         scRTC->addDevice(rtc.dev, rtc.name);
-        if (rtc.id == isartc_type)
+        if (rtc.id == preferredRtc)
             selectedRow = row;
     }
     rtcRows.commit();
     ui->comboBoxRTC->setCurrentIndex(selectedRow);
-    ui->pushButtonConfigureRTC->setEnabled((isartc_type != 0) && isartc_has_config(isartc_type) && machineHasIsaOrSidecar);
+    const int rtc = ui->comboBoxRTC->currentData().toInt();
+    ui->pushButtonConfigureRTC->setEnabled(rtc != 0 && isartc_has_config(rtc) && machineHasIsaOrSidecar);
 
     // Memory Expansion Cards (shared UI: ISA or MCA boards depending on
     // the machine bus).  The isamem/mcamem databases and their config
     // globals remain separate; only the four dropdown slots are shared.
     const bool mca_bus = (machine_has_bus(machineId, MACHINE_BUS_MCA) > 0);
     const bool isa_bus = !mca_bus && hasIsaOrSidecarBus(machineId);
+    const int *preferredMemoryCards = mca_bus ? mcaMemoryCards : isaMemoryCards;
 
     QComboBox          *mem_cbox[ISAMEM_MAX]         = { 0 };
     QAbstractItemModel *mem_models[ISAMEM_MAX]       = { 0 };
@@ -425,6 +482,7 @@ SettingsOtherPeripherals::onCurrentMachineChanged(int machineId)
     int                 mem_selectedRows[ISAMEM_MAX] = { 0 };
 
     for (uint8_t i = 0; i < ISAMEM_MAX; ++i) {
+        scMemExpCard[i]->removeRows();
         mem_cbox[i]        = findChild<QComboBox *>(QString("comboBoxMemExpCard%1").arg(i + 1));
         mem_models[i]      = mem_cbox[i]->model();
         mem_removeRows_[i] = mem_models[i]->rowCount();
@@ -441,26 +499,24 @@ SettingsOtherPeripherals::onCurrentMachineChanged(int machineId)
     for (const auto &card : mem_cards) {
         if (card.available && device_is_valid(card.dev, machineId)) {
             for (uint8_t i = 0; i < ISAMEM_MAX; ++i) {
-                int cur = mca_bus ? mcamem_type[i] : isamem_type[i];
                 int row = mem_rows[i].add(card.name, card.id);
                 scMemExpCard[i]->addDevice(card.dev, card.name);
 
-                if (card.id == cur)
+                if (card.id == preferredMemoryCards[i])
                     mem_selectedRows[i] = row - mem_removeRows_[i];
             }
         }
     }
 
     for (uint8_t i = 0; i < ISAMEM_MAX; ++i) {
+        const QSignalBlocker signalsBlocked(mem_cbox[i]);
         mem_rows[i].commit();
-        const device_t *seldev = mca_bus ? mcamem_get_device(mcamem_type[i]) : isamem_get_device(isamem_type[i]);
-        bool            hascfg = mca_bus ? (mcamem_has_config(mcamem_type[i]) != 0) : (isamem_has_config(isamem_type[i]) != 0);
-
         mem_models[i]->removeRows(0, mem_removeRows_[i]);
         mem_cbox[i]->setEnabled(mem_models[i]->rowCount() > 1);
-        mem_cbox[i]->setCurrentIndex(-1);
         mem_cbox[i]->setCurrentIndex(mem_selectedRows[i]);
-        findChild<QPushButton *>(QString("pushButtonConfigureMemExpCard%1").arg(i + 1))->setEnabled(device_is_valid(seldev, machineId) && hascfg);
+        const int type = mem_cbox[i]->currentData().toInt();
+        const bool hasConfig = mca_bus ? mcamem_has_config(type) != 0 : isamem_has_config(type) != 0;
+        findChild<QPushButton *>(QString("pushButtonConfigureMemExpCard%1").arg(i + 1))->setEnabled((mca_bus || isa_bus) && hasConfig);
     }
 
     // ISA ROM Expansion Cards
@@ -468,9 +524,13 @@ SettingsOtherPeripherals::onCurrentMachineChanged(int machineId)
     QAbstractItemModel *isarom_models[ISAROM_MAX]       = { 0 };
     int                 isarom_removeRows_[ISAROM_MAX]  = { 0 };
     int                 isarom_selectedRows[ISAROM_MAX] = { 0 };
+    int                 preferredRomCards[ISAROM_MAX];
 
     for (uint8_t i = 0; i < ISAROM_MAX; ++i) {
+        scIsaRomCard[i]->removeRows();
         isarom_cbox[i]        = findChild<QComboBox *>(QString("comboBoxIsaRomCard%1").arg(i + 1));
+        const QVariant current = isarom_cbox[i]->currentData();
+        preferredRomCards[i] = current.isValid() ? current.toInt() : isarom_type[i];
         isarom_models[i]      = isarom_cbox[i]->model();
         isarom_removeRows_[i] = isarom_models[i]->rowCount();
     }
@@ -482,19 +542,20 @@ SettingsOtherPeripherals::onCurrentMachineChanged(int machineId)
                 int row = isarom_rows[i].add(card.name, card.id);
                 scIsaRomCard[i]->addDevice(card.dev, card.name);
 
-                if (card.id == isarom_type[i])
+                if (card.id == preferredRomCards[i])
                     isarom_selectedRows[i] = row - isarom_removeRows_[i];
             }
         }
     }
 
     for (uint8_t i = 0; i < ISAROM_MAX; ++i) {
+        const QSignalBlocker signalsBlocked(isarom_cbox[i]);
         isarom_rows[i].commit();
         isarom_models[i]->removeRows(0, isarom_removeRows_[i]);
         isarom_cbox[i]->setEnabled(isarom_models[i]->rowCount() > 1);
-        isarom_cbox[i]->setCurrentIndex(-1);
         isarom_cbox[i]->setCurrentIndex(isarom_selectedRows[i]);
-        findChild<QPushButton *>(QString("pushButtonConfigureIsaRomCard%1").arg(i + 1))->setEnabled((isarom_type[i] != 0) && isarom_has_config(isarom_type[i]) && machineHasIsaOrSidecar);
+        const int type = isarom_cbox[i]->currentData().toInt();
+        findChild<QPushButton *>(QString("pushButtonConfigureIsaRomCard%1").arg(i + 1))->setEnabled(type != 0 && isarom_has_config(type) && machineHasIsaOrSidecar);
     }
 }
 
@@ -514,7 +575,7 @@ SettingsOtherPeripherals::changed()
     has_changed |= (novell_keycard_enabled != (ui->checkBoxKeyCard->isChecked() ? 1 : 0));
     has_changed |= novell_keycard_cfg_changed;
 
-    for (int i = 0; i < ISA_BRIDGE_MAX; i++)
+    for (int i = 0; i < BRIDGE_SLOTS; i++)
         has_changed |= isaBridgeSlotDiffers(i);
 
     /* Memory expansion boards (shared slots; active family by machine). */
@@ -542,7 +603,13 @@ SettingsOtherPeripherals::changed()
     has_changed |= vfioChanged();
 #endif
 
-    return has_changed ? (SETTINGS_CHANGED | SETTINGS_REQUIRE_HARD_RESET) : 0;
+    return (has_changed ? (SETTINGS_CHANGED | SETTINGS_REQUIRE_HARD_RESET) : 0) | pcmcia->changed();
+}
+
+int
+SettingsOtherPeripherals::pcmciaCard(int s) const
+{
+    return pcmcia->socketCard(s);
 }
 
 void
@@ -553,6 +620,7 @@ SettingsOtherPeripherals::restore()
 void
 SettingsOtherPeripherals::save(int soft)
 {
+    pcmcia->save(soft);
     if (soft)
         return;
 
@@ -564,24 +632,34 @@ SettingsOtherPeripherals::save(int soft)
     softpower_enabled      = softpower_card_enabled ? 1 : 0;
     novell_keycard_enabled = ui->checkBoxKeyCard->isChecked() ? 1 : 0;
 
-    /* External ISA bridges. */
-    for (int i = 0; i < ISA_BRIDGE_MAX; i++) {
-        char sec[64];
+    /* External ISA / PCI bridges. */
+    for (int i = 0; i < BRIDGE_SLOTS; i++) {
+        char       sec[64];
+        const bool pci  = bridgeIsPci(i);
+        const int  inst = bridgeInst(i);
 
-        isa_bridge_section(i + 1, sec, sizeof(sec));
-        isa_bridge_enabled[i] = isaBridge[i].enabled ? 1 : 0;
+        bridgeSection(i, sec, sizeof(sec));
+        *bridgeEnabledFlag(i) = isaBridge[i].enabled ? 1 : 0;
         if (!isaBridge[i].enabled) {
-            isa_bridge_delete_config(i + 1);
+            if (pci)
+                pci_xbridge_delete_config(inst);
+            else
+                isa_bridge_delete_config(inst);
         } else {
-            isa_bridge_seed_defaults(i + 1);
-            if (isaBridge[i].romEnabled)
-                config_set_int(sec, "rom_enabled", 1);
+            if (pci)
+                pci_xbridge_seed_defaults(inst);
             else
-                config_delete_var(sec, "rom_enabled");
-            if (isaBridge[i].romFile.isEmpty())
-                config_delete_var(sec, "rom_fn");
-            else
-                config_set_string(sec, "rom_fn", isaBridge[i].romFile.toUtf8().constData());
+                isa_bridge_seed_defaults(inst);
+            if (!pci) {
+                if (isaBridge[i].romEnabled)
+                    config_set_int(sec, "rom_enabled", 1);
+                else
+                    config_delete_var(sec, "rom_enabled");
+                if (isaBridge[i].romFile.isEmpty())
+                    config_delete_var(sec, "rom_fn");
+                else
+                    config_set_string(sec, "rom_fn", isaBridge[i].romFile.toUtf8().constData());
+            }
             if (isaBridge[i].serverCmd.isEmpty())
                 config_delete_var(sec, "server_cmd");
             else
@@ -634,7 +712,8 @@ SettingsOtherPeripherals::on_comboBoxRTC_currentIndexChanged(int index)
     if (index < 0)
         return;
 
-    ui->pushButtonConfigureRTC->setEnabled((index != 0) && isartc_has_config(index) && hasIsaOrSidecarBus(machineId));
+    const int type = ui->comboBoxRTC->currentData().toInt();
+    ui->pushButtonConfigureRTC->setEnabled((type != 0) && isartc_has_config(type) && hasIsaOrSidecarBus(machineId));
 }
 
 void
@@ -664,7 +743,8 @@ SettingsOtherPeripherals::on_comboBoxMemExpCard1_currentIndexChanged(int index)
         return;
 
     const bool mca_bus = (machine_has_bus(machineId, MACHINE_BUS_MCA) > 0);
-    ui->pushButtonConfigureMemExpCard1->setEnabled(device_is_valid(memexp_slot_device(index, mca_bus), machineId) && memexp_slot_has_config(index, mca_bus));
+    const int  type    = ui->comboBoxMemExpCard1->currentData().toInt();
+    ui->pushButtonConfigureMemExpCard1->setEnabled(device_is_valid(memexp_slot_device(type, mca_bus), machineId) && memexp_slot_has_config(type, mca_bus));
 }
 
 void
@@ -681,7 +761,8 @@ SettingsOtherPeripherals::on_comboBoxMemExpCard2_currentIndexChanged(int index)
         return;
 
     const bool mca_bus = (machine_has_bus(machineId, MACHINE_BUS_MCA) > 0);
-    ui->pushButtonConfigureMemExpCard2->setEnabled(device_is_valid(memexp_slot_device(index, mca_bus), machineId) && memexp_slot_has_config(index, mca_bus));
+    const int  type    = ui->comboBoxMemExpCard2->currentData().toInt();
+    ui->pushButtonConfigureMemExpCard2->setEnabled(device_is_valid(memexp_slot_device(type, mca_bus), machineId) && memexp_slot_has_config(type, mca_bus));
 }
 
 void
@@ -698,7 +779,8 @@ SettingsOtherPeripherals::on_comboBoxMemExpCard3_currentIndexChanged(int index)
         return;
 
     const bool mca_bus = (machine_has_bus(machineId, MACHINE_BUS_MCA) > 0);
-    ui->pushButtonConfigureMemExpCard3->setEnabled(device_is_valid(memexp_slot_device(index, mca_bus), machineId) && memexp_slot_has_config(index, mca_bus));
+    const int  type    = ui->comboBoxMemExpCard3->currentData().toInt();
+    ui->pushButtonConfigureMemExpCard3->setEnabled(device_is_valid(memexp_slot_device(type, mca_bus), machineId) && memexp_slot_has_config(type, mca_bus));
 }
 
 void
@@ -715,7 +797,8 @@ SettingsOtherPeripherals::on_comboBoxMemExpCard4_currentIndexChanged(int index)
         return;
 
     const bool mca_bus = (machine_has_bus(machineId, MACHINE_BUS_MCA) > 0);
-    ui->pushButtonConfigureMemExpCard4->setEnabled(device_is_valid(memexp_slot_device(index, mca_bus), machineId) && memexp_slot_has_config(index, mca_bus));
+    const int  type    = ui->comboBoxMemExpCard4->currentData().toInt();
+    ui->pushButtonConfigureMemExpCard4->setEnabled(device_is_valid(memexp_slot_device(type, mca_bus), machineId) && memexp_slot_has_config(type, mca_bus));
 }
 
 void
@@ -731,7 +814,8 @@ SettingsOtherPeripherals::on_comboBoxIsaRomCard1_currentIndexChanged(int index)
     if (index < 0)
         return;
 
-    ui->pushButtonConfigureIsaRomCard1->setEnabled((index != 0) && isarom_has_config(index) && hasIsaOrSidecarBus(machineId));
+    const int type = ui->comboBoxIsaRomCard1->currentData().toInt();
+    ui->pushButtonConfigureIsaRomCard1->setEnabled((type != 0) && isarom_has_config(type) && hasIsaOrSidecarBus(machineId));
 }
 
 void
@@ -746,7 +830,8 @@ SettingsOtherPeripherals::on_comboBoxIsaRomCard2_currentIndexChanged(int index)
     if (index < 0)
         return;
 
-    ui->pushButtonConfigureIsaRomCard2->setEnabled((index != 0) && isarom_has_config(index) && hasIsaOrSidecarBus(machineId));
+    const int type = ui->comboBoxIsaRomCard2->currentData().toInt();
+    ui->pushButtonConfigureIsaRomCard2->setEnabled((type != 0) && isarom_has_config(type) && hasIsaOrSidecarBus(machineId));
 }
 
 void
@@ -761,7 +846,8 @@ SettingsOtherPeripherals::on_comboBoxIsaRomCard3_currentIndexChanged(int index)
     if (index < 0)
         return;
 
-    ui->pushButtonConfigureIsaRomCard3->setEnabled((index != 0) && isarom_has_config(index) && hasIsaOrSidecarBus(machineId));
+    const int type = ui->comboBoxIsaRomCard3->currentData().toInt();
+    ui->pushButtonConfigureIsaRomCard3->setEnabled((type != 0) && isarom_has_config(type) && hasIsaOrSidecarBus(machineId));
 }
 
 void
@@ -776,7 +862,8 @@ SettingsOtherPeripherals::on_comboBoxIsaRomCard4_currentIndexChanged(int index)
     if (index < 0)
         return;
 
-    ui->pushButtonConfigureIsaRomCard4->setEnabled((index != 0) && isarom_has_config(index) && hasIsaOrSidecarBus(machineId));
+    const int type = ui->comboBoxIsaRomCard4->currentData().toInt();
+    ui->pushButtonConfigureIsaRomCard4->setEnabled((type != 0) && isarom_has_config(type) && hasIsaOrSidecarBus(machineId));
 }
 
 void
@@ -825,16 +912,16 @@ SettingsOtherPeripherals::on_pushButtonConfigureKeyCard_clicked()
     novell_keycard_cfg_changed |= DeviceConfig::ConfigureDevice(&novell_keycard_device);
 }
 
-/* ---- External ISA Bridge tab ---------------------------------------- */
+/* ---- External ISA/PCI Bridge tab ------------------------------------ */
 
 void
 SettingsOtherPeripherals::isaBridgeLoad()
 {
-    for (int i = 0; i < ISA_BRIDGE_MAX; i++) {
+    for (int i = 0; i < BRIDGE_SLOTS; i++) {
         char sec[64];
 
-        isa_bridge_section(i + 1, sec, sizeof(sec));
-        isaBridge[i].enabled     = isa_bridge_enabled[i] != 0;
+        bridgeSection(i, sec, sizeof(sec));
+        isaBridge[i].enabled     = *bridgeEnabledFlag(i) != 0;
         isaBridge[i].romEnabled  = config_get_int(sec, "rom_enabled", 0) != 0;
         isaBridge[i].romFile     = QString::fromUtf8(config_get_string(sec, "rom_fn", ""));
         isaBridge[i].serverCmd   = QString::fromUtf8(config_get_string(sec, "server_cmd", ""));
@@ -875,26 +962,37 @@ SettingsOtherPeripherals::isaBridgeRefreshList(int selectSlot)
 {
     int keep = (selectSlot >= 0) ? selectSlot : isaBridgeCurrentSlot();
     int row  = -1;
-    int used = 0;
+    int used[2] = { 0, 0 };
 
     isaBridgeUpdating = true;
     ui->listIsaBridges->clear();
-    for (int i = 0; i < ISA_BRIDGE_MAX; i++) {
-        char sec[64];
+    for (int i = 0; i < BRIDGE_SLOTS; i++) {
+        char          sec[64];
+        const bool    pci = bridgeIsPci(i);
+        const QString shm = [&] {
+            bridgeSection(i, sec, sizeof(sec));
+            return QString::fromUtf8(config_get_string(sec, "shm_path", ""));
+        }();
+        QString text;
 
         if (!isaBridge[i].enabled)
             continue;
-        used++;
-        isa_bridge_section(i + 1, sec, sizeof(sec));
-        const int     base = config_get_hex16(sec, "base", 0x300);
-        const int     irq  = config_get_int(sec, "irq", 5);
-        const QString shm  = QString::fromUtf8(config_get_string(sec, "shm_path", ""));
-        const QString text = tr("#%1   I/O %2h   %3   %4")
-                                 .arg(i + 1)
-                                 .arg(QString::number(base, 16).toUpper().rightJustified(3, QChar('0')))
-                                 .arg(irq ? tr("IRQ %1").arg(irq) : tr("no IRQ"))
-                                 .arg(shm.isEmpty() ? QString("/dev/shm/isabridge%1").arg(i + 1) : shm);
-        auto         *item = new QListWidgetItem(text, ui->listIsaBridges);
+        used[pci ? 1 : 0]++;
+        if (pci) {
+            text = tr("PCI #%1   %2")
+                       .arg(bridgeInst(i))
+                       .arg(shm.isEmpty() ? QString("/dev/shm/pcibridge%1").arg(bridgeInst(i)) : shm);
+        } else {
+            const int base = config_get_hex16(sec, "base", 0x300);
+            const int irq  = config_get_int(sec, "irq", 5);
+
+            text = tr("ISA #%1   I/O %2h   %3   %4")
+                       .arg(bridgeInst(i))
+                       .arg(QString::number(base, 16).toUpper().rightJustified(3, QChar('0')))
+                       .arg(irq ? tr("IRQ %1").arg(irq) : tr("no IRQ"))
+                       .arg(shm.isEmpty() ? QString("/dev/shm/isabridge%1").arg(bridgeInst(i)) : shm);
+        }
+        auto *item = new QListWidgetItem(text, ui->listIsaBridges);
         item->setData(Qt::UserRole, i);
         if (i == keep)
             row = ui->listIsaBridges->count() - 1;
@@ -904,7 +1002,8 @@ SettingsOtherPeripherals::isaBridgeRefreshList(int selectSlot)
     ui->listIsaBridges->setCurrentRow(row);
     isaBridgeUpdating = false;
 
-    ui->pushButtonIsaBridgeNew->setEnabled(used < ISA_BRIDGE_MAX);
+    ui->pushButtonIsaBridgeNew->setEnabled((used[0] < ISA_BRIDGE_MAX) && (machine_has_bus(machineId, MACHINE_BUS_ISA) > 0));
+    ui->pushButtonPciBridgeNew->setEnabled((used[1] < PCI_XBRIDGE_MAX) && (machine_has_bus(machineId, MACHINE_BUS_PCI) > 0));
     isaBridgeShowSelected();
 }
 
@@ -917,9 +1016,12 @@ SettingsOtherPeripherals::isaBridgeShowSelected()
     isaBridgeUpdating = true;
     ui->pushButtonIsaBridgeRemove->setEnabled(on);
     ui->groupBoxIsaBridgeSel->setEnabled(on);
-    ui->checkBoxIsaBridgeRom->setChecked(on && isaBridge[s].romEnabled);
-    ui->fileFieldIsaBridgeRom->setFileName(on ? isaBridge[s].romFile : QString());
-    ui->fileFieldIsaBridgeRom->setEnabled(on && isaBridge[s].romEnabled);
+    const bool isa = on && !bridgeIsPci(s);
+    ui->pushButtonConfigureIsaBridge->setEnabled(isa);
+    ui->checkBoxIsaBridgeRom->setEnabled(isa);
+    ui->checkBoxIsaBridgeRom->setChecked(isa && isaBridge[s].romEnabled);
+    ui->fileFieldIsaBridgeRom->setFileName(isa ? isaBridge[s].romFile : QString());
+    ui->fileFieldIsaBridgeRom->setEnabled(isa && isaBridge[s].romEnabled);
     ui->lineEditIsaBridgeServer->setText(on ? isaBridge[s].serverCmd : QString());
     ui->checkBoxIsaBridgeServerAuto->setChecked(on && isaBridge[s].serverAuto);
     ui->pushButtonIsaBridgeServer->setEnabled(on);
@@ -927,6 +1029,42 @@ SettingsOtherPeripherals::isaBridgeShowSelected()
     ui->checkBoxIsaBridgeMonitorAuto->setChecked(on && isaBridge[s].monitorAuto);
     ui->pushButtonIsaBridgeMonitor->setEnabled(on);
     isaBridgeUpdating = false;
+}
+
+/* Running / stopped state next to each Launch button. */
+void
+SettingsOtherPeripherals::isaBridgeUpdateStatus()
+{
+    const int s = isaBridgeCurrentSlot();
+
+    auto show = [](QLabel *label, int st, bool haveCmd) {
+        static const char *const text[] = { QT_TR_NOOP("Stopped"), QT_TR_NOOP("Running"),
+                                            QT_TR_NOOP("Running"),
+                                            QT_TR_NOOP("Device already connected") };
+        static const char *const color[] = { "", "green", "green", "darkorange" };
+
+        if (st < 0 || st > 3)
+            st = 0;
+        label->setText(haveCmd || st ? tr(text[st]) : QString());
+        label->setStyleSheet(*color[st] ? QString("color: %1").arg(color[st]) : QString());
+    };
+
+    if (s < 0) {
+        show(ui->labelIsaBridgeServerStatus, 0, false);
+        show(ui->labelIsaBridgeMonitorStatus, 0, false);
+        return;
+    }
+    const bool pci = bridgeIsPci(s);
+    const int  n   = bridgeInst(s);
+
+    show(ui->labelIsaBridgeServerStatus,
+         pci ? pci_xbridge_prog_status(n, 0, isaBridge[s].serverCmd.toUtf8().constData())
+             : isa_bridge_prog_status(n, 0, isaBridge[s].serverCmd.toUtf8().constData()),
+         !isaBridge[s].serverCmd.isEmpty());
+    show(ui->labelIsaBridgeMonitorStatus,
+         pci ? pci_xbridge_prog_status(n, 1, isaBridge[s].monitorCmd.toUtf8().constData())
+             : isa_bridge_prog_status(n, 1, isaBridge[s].monitorCmd.toUtf8().constData()),
+         !isaBridge[s].monitorCmd.isEmpty());
 }
 
 void
@@ -937,20 +1075,36 @@ SettingsOtherPeripherals::on_listIsaBridges_currentRowChanged(int row)
         isaBridgeShowSelected();
 }
 
+/* Fit the first free bridge among slots [first, first + count). */
 void
-SettingsOtherPeripherals::on_pushButtonIsaBridgeNew_clicked()
+SettingsOtherPeripherals::isaBridgeNewSlot(int first, int count)
 {
-    for (int i = 0; i < ISA_BRIDGE_MAX; i++) {
+    for (int i = first; i < first + count; i++) {
         if (isaBridge[i].enabled)
             continue;
-        isaBridge[i]            = IsaBridgeSlot();
-        isaBridge[i].enabled    = true;
+        isaBridge[i]         = IsaBridgeSlot();
+        isaBridge[i].enabled = true;
         /* Own I/O base, window, IRQ and shm file from the start, so the
            new entry doesn't land on top of the others. */
-        isa_bridge_seed_defaults(i + 1);
+        if (bridgeIsPci(i))
+            pci_xbridge_seed_defaults(bridgeInst(i));
+        else
+            isa_bridge_seed_defaults(bridgeInst(i));
         isaBridgeRefreshList(i);
         return;
     }
+}
+
+void
+SettingsOtherPeripherals::on_pushButtonIsaBridgeNew_clicked()
+{
+    isaBridgeNewSlot(0, ISA_BRIDGE_MAX);
+}
+
+void
+SettingsOtherPeripherals::on_pushButtonPciBridgeNew_clicked()
+{
+    isaBridgeNewSlot(ISA_BRIDGE_MAX, PCI_XBRIDGE_MAX);
 }
 
 void
@@ -970,6 +1124,8 @@ SettingsOtherPeripherals::on_pushButtonConfigureIsaBridge_clicked()
     const int s = isaBridgeCurrentSlot();
 
     if (s < 0)
+        return;
+    if (bridgeIsPci(s))
         return;
     isaBridge[s].cfgChanged |= DeviceConfig::ConfigureDevice(&isa_bridge_device, s + 1);
     isaBridgeRefreshList(s);
@@ -993,9 +1149,13 @@ SettingsOtherPeripherals::on_pushButtonIsaBridgeServer_clicked()
 
     if (s < 0)
         return;
-    isa_bridge_section(s + 1, sec, sizeof(sec));
+    bridgeSection(s, sec, sizeof(sec));
     config_set_string(sec, "server_cmd", isaBridge[s].serverCmd.toUtf8().constData());
-    isa_bridge_launch_server(s + 1);
+    if (bridgeIsPci(s))
+        pci_xbridge_launch_server(bridgeInst(s));
+    else
+        isa_bridge_launch_server(bridgeInst(s));
+    isaBridgeUpdateStatus();
 }
 
 void
@@ -1007,9 +1167,13 @@ SettingsOtherPeripherals::on_pushButtonIsaBridgeMonitor_clicked()
     if (s < 0)
         return;
     /* The launcher reads the command from the slot's config section. */
-    isa_bridge_section(s + 1, sec, sizeof(sec));
+    bridgeSection(s, sec, sizeof(sec));
     config_set_string(sec, "monitor_cmd", isaBridge[s].monitorCmd.toUtf8().constData());
-    isa_bridge_launch_monitor(s + 1);
+    if (bridgeIsPci(s))
+        pci_xbridge_launch_monitor(bridgeInst(s));
+    else
+        isa_bridge_launch_monitor(bridgeInst(s));
+    isaBridgeUpdateStatus();
 }
 
 #ifdef USE_VFIO
@@ -1043,10 +1207,8 @@ SettingsOtherPeripherals::vfioEnumerate()
         return (a.group != b.group) ? (a.group < b.group) : (a.location < b.location);
     });
 
-    const auto names = devices.isEmpty() ? QHash<QString, QString>() : lspciNames();
     for (const auto &device : devices)
-        appendDevice(vfioModel, device.group, device.location, device.id,
-                     names.value(device.location, tr("Unknown device")));
+        appendDevice(vfioModel, device.group, device.location, device.id);
 
     if (devices.isEmpty()) {
         const auto warning_icon = QIcon(":/misc/qt/icons/warning.ico");
@@ -1055,10 +1217,74 @@ SettingsOtherPeripherals::vfioEnumerate()
     ui->vfioNoGroupsWarning->setVisible(devices.isEmpty());
 }
 
+/* Name the devices from one lspci call, in the background. */
+void
+SettingsOtherPeripherals::vfioRequestNames()
+{
+    if (vfioNamesRequested)
+        return;
+    vfioNamesRequested = true;
+
+    auto *lspci   = new QProcess(this);
+    auto *timeout = new QTimer(lspci);
+    vfioLspci     = lspci;
+    timeout->setSingleShot(true);
+    connect(timeout, &QTimer::timeout, lspci, &QProcess::kill);
+
+    /* A killed or failed lspci names the devices it got to, if any. */
+    auto done = [this, lspci] {
+        QHash<QString, QString> names;
+        const auto lines = QString::fromLocal8Bit(lspci->readAllStandardOutput()).split('\n');
+        for (const auto &line : lines) {
+            const int space = line.indexOf(' ');
+            if (space > 0)
+                names.insert(line.left(space), line.mid(space + 1).trimmed());
+        }
+        vfioSetNames(names);
+        vfioLspci = nullptr;
+        lspci->deleteLater();
+    };
+    connect(lspci, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this, done);
+    connect(lspci, &QProcess::errorOccurred, this, [done](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart)
+            done();
+    });
+
+    lspci->start(QStringLiteral("lspci"), { QStringLiteral("-D") });
+    timeout->start(5000);
+}
+
+/* The IDs go after the name, as lspci -nn puts them, but without the class code. */
+void
+SettingsOtherPeripherals::vfioSetNames(const QHash<QString, QString> &names)
+{
+    for (int row = 0; row < vfioModel->rowCount(); row++) {
+        const QModelIndex index = vfioModel->index(row, ColumnCheck);
+        if (index.data(GroupRole).toInt() < 0)
+            continue;
+
+        const QString name = names.value(index.siblingAtColumn(ColumnLocation).data().toString(), tr("Unknown device"));
+        vfioModel->setData(index.siblingAtColumn(ColumnName), QString(name % QStringLiteral(" [") % index.data(IDRole).toString() % ']'));
+    }
+
+    ui->treeViewVFIO->resizeColumnToContents(ColumnName);
+}
+
 /* Check the configured devices, adding the ones not found at the end. */
 void
 SettingsOtherPeripherals::vfioRestore()
 {
+    /* A device no longer passed through keeps its ROM file in the
+       configuration, for when it is again. */
+    for (int row = 0; row < vfioModel->rowCount(); row++) {
+        const QModelIndex index    = vfioModel->index(row, ColumnCheck);
+        const QString     location = index.siblingAtColumn(ColumnLocation).data().toString();
+        const QString     romFile  = QString::fromUtf8(config_get_string("VFIO", (location % QStringLiteral("_rom_fn")).toUtf8().constData(), (char *) ""));
+        const int         enable   = config_get_int("VFIO", (location % QStringLiteral("_rom_enable")).toUtf8().constData(), !romFile.isEmpty());
+        vfioModel->setData(index, enable != 0, ROMEnabledRole);
+        vfioModel->setData(index, romFile, ROMFileRole);
+    }
+
     for (int i = 0; (i < VFIO_DEVICE_MAX) && vfio_device_conf[i].location[0]; i++) {
         const QString location = normalizedLocation(vfio_device_conf[i].location);
 
@@ -1067,12 +1293,12 @@ SettingsOtherPeripherals::vfioRestore()
         if (vfioModel->rowCount() > 0)
             matches = vfioModel->match(vfioModel->index(0, ColumnLocation), Qt::DisplayRole, location, 1, Qt::MatchExactly);
         if (matches.isEmpty())
-            index = appendDevice(vfioModel, -1, location, QStringLiteral("????:????"), tr("Unknown device"));
+            index = appendDevice(vfioModel, -1, location, QString(), tr("Unknown device"));
         else
             index = matches.first().siblingAtColumn(ColumnCheck);
 
         vfioModel->setData(index, static_cast<int>(Qt::Checked), Qt::CheckStateRole);
-        vfioModel->setData(index, vfio_device_conf[i].rom_fn[0] != '\0', ROMEnabledRole);
+        vfioModel->setData(index, vfio_device_conf[i].rom_enable != 0, ROMEnabledRole);
         vfioModel->setData(index, QString(vfio_device_conf[i].rom_fn), ROMFileRole);
     }
 }
@@ -1087,8 +1313,8 @@ SettingsOtherPeripherals::vfioSelectedDevices() const
         if (index.data(Qt::CheckStateRole).toInt() != Qt::Checked)
             continue;
 
-        const QString romFile = index.data(ROMEnabledRole).toBool() ? index.data(ROMFileRole).toString() : QString();
-        devices.append({ index.siblingAtColumn(ColumnLocation).data().toString(), romFile });
+        devices.append({ index.siblingAtColumn(ColumnLocation).data().toString(),
+                         index.data(ROMEnabledRole).toBool(), index.data(ROMFileRole).toString() });
     }
 
     return devices;
@@ -1099,7 +1325,8 @@ SettingsOtherPeripherals::vfioChanged() const
 {
     VFIODeviceList current;
     for (int i = 0; (i < VFIO_DEVICE_MAX) && vfio_device_conf[i].location[0]; i++)
-        current.append({ normalizedLocation(vfio_device_conf[i].location), QString(vfio_device_conf[i].rom_fn) });
+        current.append({ normalizedLocation(vfio_device_conf[i].location),
+                         vfio_device_conf[i].rom_enable != 0, QString(vfio_device_conf[i].rom_fn) });
 
     /* The order the devices are listed in is not a change. */
     VFIODeviceList selected = vfioSelectedDevices();
@@ -1115,12 +1342,22 @@ SettingsOtherPeripherals::vfioSave()
     memset(vfio_device_conf, 0, sizeof(vfio_device_conf));
 
     int i = 0;
-    for (const auto &device : vfioSelectedDevices()) {
+    for (const auto &[location, romEnabled, romFile] : vfioSelectedDevices()) {
         if (i >= VFIO_DEVICE_MAX)
             break;
-        strncpy(vfio_device_conf[i].location, device.first.toUtf8().constData(), sizeof(vfio_device_conf[i].location) - 1);
-        strncpy(vfio_device_conf[i].rom_fn, device.second.toUtf8().constData(), sizeof(vfio_device_conf[i].rom_fn) - 1);
+        strncpy(vfio_device_conf[i].location, location.toUtf8().constData(), sizeof(vfio_device_conf[i].location) - 1);
+        strncpy(vfio_device_conf[i].rom_fn, romFile.toUtf8().constData(), sizeof(vfio_device_conf[i].rom_fn) - 1);
+        vfio_device_conf[i].rom_enable = romEnabled;
         i++;
+    }
+
+    /* config.c saves the custom ROM of the devices passed through, and
+       this one the others' for when they are again. */
+    for (int row = 0; row < vfioModel->rowCount(); row++) {
+        const QModelIndex index = vfioModel->index(row, ColumnCheck);
+        if (index.data(Qt::CheckStateRole).toInt() != Qt::Checked)
+            config_save_vfio_rom(index.siblingAtColumn(ColumnLocation).data().toString().toUtf8().constData(),
+                                 index.data(ROMFileRole).toString().toUtf8().constData(), index.data(ROMEnabledRole).toBool());
     }
 }
 

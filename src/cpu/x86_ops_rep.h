@@ -17,8 +17,17 @@
             if (cpu_state.abrt)                                                                                   \
                 return 1;                                                                                         \
                                                                                                                   \
+            const uint32_t dr6 = dr[6];                                                                           \
+            const int      tr  = trap;                                                                            \
             temp = inb(DX);                                                                                       \
             writememb_n(es, DEST_REG, addr64, temp);                                                              \
+            if (cpu_state.abrt) {                                                                                 \
+                /* The store faulted, so the instruction did not execute and its port                             \
+                   read takes no I/O breakpoint trap (Intel 1999 vol. 3 p. 15-9). */                              \
+                dr[6] = dr6;                                                                                      \
+                trap  = tr;                                                                                       \
+                return 1;                                                                                         \
+            }                                                                                                     \
                                                                                                                   \
             if (cpu_state.flags & D_FLAG)                                                                         \
                 DEST_REG--;                                                                                       \
@@ -56,8 +65,17 @@
             if (cpu_state.abrt)                                                                                   \
                 return 1;                                                                                         \
                                                                                                                   \
+            const uint32_t dr6 = dr[6];                                                                           \
+            const int      tr  = trap;                                                                            \
             temp = inw(DX);                                                                                       \
             writememw_n(es, DEST_REG, addr64a, temp);                                                             \
+            if (cpu_state.abrt) {                                                                                 \
+                /* The store faulted, so the instruction did not execute and its port                             \
+                   read takes no I/O breakpoint trap (Intel 1999 vol. 3 p. 15-9). */                              \
+                dr[6] = dr6;                                                                                      \
+                trap  = tr;                                                                                       \
+                return 1;                                                                                         \
+            }                                                                                                     \
                                                                                                                   \
             if (cpu_state.flags & D_FLAG)                                                                         \
                 DEST_REG -= 2;                                                                                    \
@@ -95,8 +113,17 @@
             if (cpu_state.abrt)                                                                                   \
                 return 1;                                                                                         \
                                                                                                                   \
+            const uint32_t dr6 = dr[6];                                                                           \
+            const int      tr  = trap;                                                                            \
             temp = inl(DX);                                                                                       \
             writememl_n(es, DEST_REG, addr64a, temp);                                                             \
+            if (cpu_state.abrt) {                                                                                 \
+                /* The store faulted, so the instruction did not execute and its port                             \
+                   read takes no I/O breakpoint trap (Intel 1999 vol. 3 p. 15-9). */                              \
+                dr[6] = dr6;                                                                                      \
+                trap  = tr;                                                                                       \
+                return 1;                                                                                         \
+            }                                                                                                     \
                                                                                                                   \
             if (cpu_state.flags & D_FLAG)                                                                         \
                 DEST_REG -= 4;                                                                                    \
@@ -135,6 +162,8 @@
             check_io_perm(DX, 1);                                                                                 \
                                                                                                                   \
             temp = readmemb_n(cpu_state.ea_seg->base, SRC_REG, addr64);                                           \
+            if (cpu_state.abrt)                                                                                   \
+                return 1;                                                                                         \
             outb(DX, temp);                                                                                       \
                                                                                                                   \
             if (cpu_state.flags & D_FLAG)                                                                         \
@@ -173,6 +202,8 @@
             check_io_perm(DX, 2);                                                                                 \
                                                                                                                   \
             temp = readmemw_n(cpu_state.ea_seg->base, SRC_REG, addr64a);                                          \
+            if (cpu_state.abrt)                                                                                   \
+                return 1;                                                                                         \
             outw(DX, temp);                                                                                       \
                                                                                                                   \
             if (cpu_state.flags & D_FLAG)                                                                         \
@@ -211,6 +242,8 @@
             check_io_perm(DX, 4);                                                                                 \
                                                                                                                   \
             temp = readmeml_n(cpu_state.ea_seg->base, SRC_REG, addr64a);                                          \
+            if (cpu_state.abrt)                                                                                   \
+                return 1;                                                                                         \
             outl(DX, temp);                                                                                       \
                                                                                                                   \
             if (cpu_state.flags & D_FLAG)                                                                         \
@@ -258,6 +291,8 @@
                                                                                                                   \
             temp = readmemb_n(cpu_state.ea_seg->base, SRC_REG, addr64);                                           \
             writememb_n(es, DEST_REG, addr64_2, temp);                                                            \
+            if (cpu_state.abrt)                                                                                   \
+                break;                                                                                            \
                                                                                                                   \
             if (cpu_state.flags & D_FLAG) {                                                                       \
                 DEST_REG--;                                                                                       \
@@ -271,7 +306,7 @@
             reads++;                                                                                              \
             writes++;                                                                                             \
             total_cycles += is486 ? 3 : 4;                                                                        \
-            if (cycles < cycles_end)                                                                              \
+            if ((cycles < cycles_end) || smi_line)                                                                \
                 break;                                                                                            \
         }                                                                                                         \
         PREFETCH_RUN(total_cycles, 1, -1, reads, 0, writes, 0, 0);                                                \
@@ -309,6 +344,8 @@
                                                                                                                   \
             temp = readmemw_n(cpu_state.ea_seg->base, SRC_REG, addr64a);                                          \
             writememw_n(es, DEST_REG, addr64a_2, temp);                                                           \
+            if (cpu_state.abrt)                                                                                   \
+                break;                                                                                            \
                                                                                                                   \
             if (cpu_state.flags & D_FLAG) {                                                                       \
                 DEST_REG -= 2;                                                                                    \
@@ -322,7 +359,7 @@
             reads++;                                                                                              \
             writes++;                                                                                             \
             total_cycles += is486 ? 3 : 4;                                                                        \
-            if (cycles < cycles_end)                                                                              \
+            if ((cycles < cycles_end) || smi_line)                                                                \
                 break;                                                                                            \
         }                                                                                                         \
         PREFETCH_RUN(total_cycles, 1, -1, reads, 0, writes, 0, 0);                                                \
@@ -360,6 +397,8 @@
                                                                                                                   \
             temp = readmeml_n(cpu_state.ea_seg->base, SRC_REG, addr64a);                                          \
             writememl_n(es, DEST_REG, addr64a_2, temp);                                                           \
+            if (cpu_state.abrt)                                                                                   \
+                break;                                                                                            \
                                                                                                                   \
             if (cpu_state.flags & D_FLAG) {                                                                       \
                 DEST_REG -= 4;                                                                                    \
@@ -373,7 +412,7 @@
             reads++;                                                                                              \
             writes++;                                                                                             \
             total_cycles += is486 ? 3 : 4;                                                                        \
-            if (cycles < cycles_end)                                                                              \
+            if ((cycles < cycles_end) || smi_line)                                                                \
                 break;                                                                                            \
         }                                                                                                         \
         PREFETCH_RUN(total_cycles, 1, -1, reads, 0, writes, 0, 0);                                                \
@@ -407,7 +446,7 @@
             cycles -= is486 ? 4 : 5;                                                                              \
             writes++;                                                                                             \
             total_cycles += is486 ? 4 : 5;                                                                        \
-            if (cycles < cycles_end)                                                                              \
+            if ((cycles < cycles_end) || smi_line)                                                                \
                 break;                                                                                            \
         }                                                                                                         \
         PREFETCH_RUN(total_cycles, 1, -1, 0, 0, writes, 0, 0);                                                    \
@@ -440,7 +479,7 @@
             cycles -= is486 ? 4 : 5;                                                                              \
             writes++;                                                                                             \
             total_cycles += is486 ? 4 : 5;                                                                        \
-            if (cycles < cycles_end)                                                                              \
+            if ((cycles < cycles_end) || smi_line)                                                                \
                 break;                                                                                            \
         }                                                                                                         \
         PREFETCH_RUN(total_cycles, 1, -1, 0, 0, writes, 0, 0);                                                    \
@@ -473,7 +512,7 @@
             cycles -= is486 ? 4 : 5;                                                                              \
             writes++;                                                                                             \
             total_cycles += is486 ? 4 : 5;                                                                        \
-            if (cycles < cycles_end)                                                                              \
+            if ((cycles < cycles_end) || smi_line)                                                                \
                 break;                                                                                            \
         }                                                                                                         \
         PREFETCH_RUN(total_cycles, 1, -1, 0, 0, 0, writes, 0);                                                    \
@@ -508,7 +547,7 @@
             cycles -= is486 ? 4 : 5;                                                                              \
             reads++;                                                                                              \
             total_cycles += is486 ? 4 : 5;                                                                        \
-            if (cycles < cycles_end)                                                                              \
+            if ((cycles < cycles_end) || smi_line)                                                                \
                 break;                                                                                            \
         }                                                                                                         \
         PREFETCH_RUN(total_cycles, 1, -1, reads, 0, 0, 0, 0);                                                     \
@@ -542,7 +581,7 @@
             cycles -= is486 ? 4 : 5;                                                                              \
             reads++;                                                                                              \
             total_cycles += is486 ? 4 : 5;                                                                        \
-            if (cycles < cycles_end)                                                                              \
+            if ((cycles < cycles_end) || smi_line)                                                                \
                 break;                                                                                            \
         }                                                                                                         \
         PREFETCH_RUN(total_cycles, 1, -1, reads, 0, 0, 0, 0);                                                     \
@@ -576,7 +615,7 @@
             cycles -= is486 ? 4 : 5;                                                                              \
             reads++;                                                                                              \
             total_cycles += is486 ? 4 : 5;                                                                        \
-            if (cycles < cycles_end)                                                                              \
+            if ((cycles < cycles_end) || smi_line)                                                                \
                 break;                                                                                            \
         }                                                                                                         \
         PREFETCH_RUN(total_cycles, 1, -1, 0, reads, 0, 0, 0);                                                     \
@@ -616,6 +655,8 @@
             is_compare = 1;                                                                                       \
             temp2 = readmemb_n2(cpu_state.ea_seg->base, SRC_REG, addr64_2);                                       \
             is_compare = 0;                                                                                       \
+            if (cpu_state.abrt)                                                                                   \
+                return 1;                                                                                         \
                                                                                                                   \
             if (cpu_state.flags & D_FLAG) {                                                                       \
                 DEST_REG--;                                                                                       \
@@ -667,6 +708,8 @@
             is_compare = 1;                                                                                       \
             temp2 = readmemw_n2(cpu_state.ea_seg->base, SRC_REG, addr64a_2);                                      \
             is_compare = 0;                                                                                       \
+            if (cpu_state.abrt)                                                                                   \
+                return 1;                                                                                         \
                                                                                                                   \
             if (cpu_state.flags & D_FLAG) {                                                                       \
                 DEST_REG -= 2;                                                                                    \
@@ -718,6 +761,8 @@
             is_compare = 1;                                                                                       \
             temp2 = readmeml_n2(cpu_state.ea_seg->base, SRC_REG, addr64a_2);                                      \
             is_compare = 0;                                                                                       \
+            if (cpu_state.abrt)                                                                                   \
+                return 1;                                                                                         \
                                                                                                                   \
             if (cpu_state.flags & D_FLAG) {                                                                       \
                 DEST_REG -= 4;                                                                                    \
@@ -766,7 +811,7 @@
             cycles -= is486 ? 5 : 8;                                                                              \
             reads++;                                                                                              \
             total_cycles += is486 ? 5 : 8;                                                                        \
-            if (cycles < cycles_end)                                                                              \
+            if ((cycles < cycles_end) || smi_line)                                                                \
                 break;                                                                                            \
         }                                                                                                         \
         PREFETCH_RUN(total_cycles, 1, -1, reads, 0, 0, 0, 0);                                                     \
@@ -801,7 +846,7 @@
             cycles -= is486 ? 5 : 8;                                                                              \
             reads++;                                                                                              \
             total_cycles += is486 ? 5 : 8;                                                                        \
-            if (cycles < cycles_end)                                                                              \
+            if ((cycles < cycles_end) || smi_line)                                                                \
                 break;                                                                                            \
         }                                                                                                         \
         PREFETCH_RUN(total_cycles, 1, -1, reads, 0, 0, 0, 0);                                                     \
@@ -836,7 +881,7 @@
             cycles -= is486 ? 5 : 8;                                                                              \
             reads++;                                                                                              \
             total_cycles += is486 ? 5 : 8;                                                                        \
-            if (cycles < cycles_end)                                                                              \
+            if ((cycles < cycles_end) || smi_line)                                                                \
                 break;                                                                                            \
         }                                                                                                         \
         PREFETCH_RUN(total_cycles, 1, -1, 0, reads, 0, 0, 0);                                                     \

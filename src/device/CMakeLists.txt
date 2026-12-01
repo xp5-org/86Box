@@ -20,6 +20,7 @@ add_library(dev OBJECT
     access_bus.c
     ast_nvr.c
     ast_readout.c
+    board_led.c
     bugger.c
     cartridge.c
     cassette.c
@@ -34,50 +35,83 @@ add_library(dev OBJECT
     i2c.c
     i2c_gpio.c
     ibm_5161.c
+    ibm_pc700_power.c
+    ibm_pc700_readout.c
     inboard386.c
     ibm_xma.c
     mcamem.c
     isamem.c
     isarom.c
     isa_bridge.c
+    pci_xbridge.c
     bus_bridge.c
     isartc.c
     isapnp.c
     kbc_3270pc.c
     kbc_at.c
     kbc_at_dev.c
+    kbc_at_upi42.c
     kbc_ps2_m25.c
+    kbc_tvis.c
     kbc_xt.c
     keyboard.c
     keyboard_at.c
     keyboard_xt.c
     lpt.c
     lpt_bpck.c
+    lpt_bpck_link.c
+    lpt_bpfdd.c
+    lpt_on26.c
+    lpt_epia.c
+    lpt_freecom.c
+    lpt_bpmcd.c
     lpt_ditto.c
     lpt_epat.c
+    lpt_zip.c
     mouse.c
     mouse_bus.c
     mouse_ibm7690_tablet.c
     mouse_microtouch_touchscreen.c
+    mouse_elo_touchscreen.c
     mouse_ps2.c
-    mouse_serial.c
     mouse_upc.c
     nec_mate_unk.c
+    # Generic Intel 8251/8255 cores used by PC-98
+    pc98_i8251.c
+    pc98_mouse.c
+    pc98_ppi8255.c
+    mouse_serial.c
+    mouse_vaxmate.c
     novell_cardkey.c
+    nec_mate_unk.c
     pci_bridge.c
-    phoenix_486_jumper.c
     postcard.c
+    phoenix_486_jumper.c
     radisys_config.c
-    serial.c
-    softpower.c
+    serial_backend.c
+    serial_host.c
+    serial_i8251.c
+    serial_ns8250.c
+    serial_scn26x1.c
+    softpower_ibm5140.c
     smbus_ali7101.c
     smbus_piix4.c
     smbus_sis5595.c
+    tandy_clkmouse.c
     tulip_jumper.c
     unittester.c
     zenith_scratchpad.c
     lightpen_pxl380.c
+    ../pcmcia/pcmcia.c
+    ../pcmcia/pcic_pd6722.c
+    ../pcmcia/net_te100pc16.c
+    ../pcmcia/pccard_cis.c
+    ../pcmcia/pccard_mfc.c
+    ../pcmcia/scsi_apa1460.c
+    ../pcmcia/pccard_cf.c
 )
+
+add_subdirectory(modem)
 
 if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT MSVC)
     target_link_libraries(86Box atomic)
@@ -122,7 +156,4 @@ if(PCL)
     target_compile_definitions(dev PRIVATE USE_PCL)
 endif()
 
-if(WACOM)
-    target_compile_definitions(dev PRIVATE USE_WACOM)
-    target_sources(dev PRIVATE mouse_wacom_tablet.c)
-endif()
+target_sources(dev PRIVATE mouse_wacom_tablet.c)

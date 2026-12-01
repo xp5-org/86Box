@@ -4,8 +4,10 @@
 #include <QString>
 #include <QWidget>
 #ifdef USE_VFIO
+#    include <tuple>
+
+#    include <QHash>
 #    include <QList>
-#    include <QPair>
 #    include <QString>
 #endif
 
@@ -14,8 +16,10 @@ class SettingsOtherPeripherals;
 }
 
 #ifdef USE_VFIO
+class QProcess;
 class VFIODeviceModel;
 #endif
+class SettingsPcmcia;
 
 class SettingsOtherPeripherals : public QWidget {
     Q_OBJECT
@@ -25,6 +29,7 @@ public:
     ~SettingsOtherPeripherals();
 
     int  changed();
+    int  pcmciaCard(int s) const; /* the PC Card chosen for socket s now */
 
     void restore();
     void save(int soft);
@@ -65,6 +70,7 @@ private slots:
 
     void on_listIsaBridges_currentRowChanged(int row);
     void on_pushButtonIsaBridgeNew_clicked();
+    void on_pushButtonPciBridgeNew_clicked();
     void on_pushButtonIsaBridgeRemove_clicked();
     void on_pushButtonConfigureIsaBridge_clicked();
     void on_checkBoxIsaBridgeRom_stateChanged(int arg1);
@@ -72,7 +78,8 @@ private slots:
     void on_pushButtonIsaBridgeMonitor_clicked();
 
 private:
-    /* What the External ISA Bridge tab edits for one slot. The ROM image
+    /* What the External ISA/PCI Bridge tab edits for one slot. Slots 0..4
+       are ISA bridges 1..5, slots 5..6 are PCI bridges 1..2. The ROM image
        and monitor command live in the slot's config section (not in the
        device's Configure dialog), so they are staged here until save(). */
     struct IsaBridgeSlot {
@@ -89,15 +96,19 @@ private:
     void isaBridgeLoad();
     void isaBridgeRefreshList(int selectSlot);
     void isaBridgeShowSelected();
+    void isaBridgeUpdateStatus();
     int  isaBridgeCurrentSlot() const;
     bool isaBridgeSlotDiffers(int slot) const;
+    void isaBridgeNewSlot(int first, int count);
 
-    IsaBridgeSlot isaBridge[5];
-    IsaBridgeSlot isaBridgeOrig[5];
+    IsaBridgeSlot isaBridge[7];
+    QTimer       *isaBridgeStatusTimer = nullptr;
+    IsaBridgeSlot isaBridgeOrig[7];
     bool          isaBridgeUpdating = false;
 
     Ui::SettingsOtherPeripherals *ui;
-    int                           machineId { 0 };
+    int                           machineId { -1 };
+    SettingsPcmcia               *pcmcia; /* the PCMCIA tab */
 
     int                           memexp_cfg_changed[4]      = { 0, 0, 0, 0 };
     int                           isarom_cfg_changed[4]      = { 0, 0, 0, 0 };
@@ -107,24 +118,31 @@ private:
     int                           softpower_cfg_changed      = 0;
     bool                          softpower_card_enabled     = false;
 
+    int                           isaMemoryCards[4] = {};
+    int                           mcaMemoryCards[4] = {};
+
     SettingsCompleter            *scRTC;
 
     SettingsCompleter            *scMemExpCard[4];
     SettingsCompleter            *scIsaRomCard[4];
 
 #ifdef USE_VFIO
-    /* Location and custom ROM file of each device to pass through. */
-    using VFIODeviceList = QList<QPair<QString, QString>>;
+    /* Location, custom ROM enabled and custom ROM file of each device to pass through. */
+    using VFIODeviceList = QList<std::tuple<QString, bool, QString>>;
 
     void           vfioEnumerate();
     void           vfioRestore();
+    void           vfioRequestNames();
+    void           vfioSetNames(const QHash<QString, QString> &names);
     void           vfioUpdateControls();
     VFIODeviceList vfioSelectedDevices() const;
     int            vfioChanged() const;
     void           vfioSave();
 
     VFIODeviceModel              *vfioModel;
-    bool                          vfioUpdating = false;
+    QProcess                     *vfioLspci          = nullptr;
+    bool                          vfioUpdating       = false;
+    bool                          vfioNamesRequested = false;
 #endif
 };
 

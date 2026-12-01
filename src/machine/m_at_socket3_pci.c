@@ -42,6 +42,7 @@
 #include <86box/port_92.h>
 #include <86box/video.h>
 #include <86box/flash.h>
+#include <86box/scsi.h>
 #include <86box/scsi_ncr53c8xx.h>
 #include <86box/hwm.h>
 #include <86box/machine.h>
@@ -690,7 +691,8 @@ machine_at_486sp3_init(const machine_t *model)
     device_add(&sst_flash_29ee010_device);
 
     device_add(&i420tx_device);
-    device_add(machine_get_scsi_device(machine));
+    if ((scsi_card_current[0] == SCSI_CARD_INTERNAL) && machine_get_scsi_device(machine))
+        device_add(machine_get_scsi_device(machine));
 
     return ret;
 }
@@ -759,7 +761,8 @@ machine_at_486sp3g_init(const machine_t *model)
     device_add(&sst_flash_29ee010_device);
 
     device_add(&i420zx_device);
-    device_add(machine_get_scsi_device(machine));
+    if ((scsi_card_current[0] == SCSI_CARD_INTERNAL) && machine_get_scsi_device(machine))
+        device_add(machine_get_scsi_device(machine));
 
     return ret;
 }
@@ -1305,7 +1308,7 @@ static const device_config_t zida4dps_config[] = {
             },
             {
                 .name          = "AwardBIOS v4.51PG - Revision 1.72F (Funworld OEM)",
-                .internal_name = "4dps_172f",
+                .internal_name = "4dps",
                 .bios_type     = BIOS_NORMAL,
                 .files_no      = 1,
                 .local         = 0,
@@ -1314,7 +1317,7 @@ static const device_config_t zida4dps_config[] = {
             },
             {
                 .name          = "AwardBIOS v4.51PG - Revision 4.00A (patched)",
-                .internal_name = "4dps",
+                .internal_name = "4dps_400a",
                 .bios_type     = BIOS_NORMAL,
                 .files_no      = 1,
                 .local         = 0,

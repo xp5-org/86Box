@@ -308,7 +308,7 @@ RendererStack::mousePressEvent(QMouseEvent *event)
 void
 RendererStack::wheelEvent(QWheelEvent *event)
 {
-    if (!mouse_capture) {
+    if (!mouse_capture && (mouse_input_mode < 1)) {
         event->ignore();
         return;
     }
@@ -320,6 +320,22 @@ RendererStack::wheelEvent(QWheelEvent *event)
     } else {
         mouse_set_z((short) event->angleDelta().y());
         mouse_set_w((short) event->angleDelta().x());
+    }
+#else
+    /* While the mouse is captured, the native input filters read the wheel.
+       A tablet is never captured, so its wheel comes from Qt's angleDelta,
+       120 units per notch. The core's WHEEL_DELTA is 120 on Windows and 1
+       on macOS, so macOS passes whole notches and keeps the remainder. */
+    if (!mouse_capture) {
+#    ifdef __APPLE__
+        static int wheel_rem = 0;
+
+        wheel_rem += event->angleDelta().y();
+        mouse_set_z(wheel_rem / 120);
+        wheel_rem %= 120;
+#    else
+        mouse_set_z(event->angleDelta().y());
+#    endif
     }
 #endif
     event->accept();
@@ -374,9 +390,12 @@ RendererStack::enterEvent(QEvent *event)
 {
     mousedata.mouse_tablet_in_proximity = m_monitor_index + 1;
 
-    if (mouse_input_mode == 1)
-        QApplication::setOverrideCursor((tablet_get_device(tablet_type) && !memcmp(tablet_get_device(tablet_type)->internal_name, "wacom", 5)) ? Qt::BlankCursor : Qt::ArrowCursor);
-    else if (mouse_input_mode == 2)
+    if (mouse_input_mode == 1) {
+        const auto *tablet = tablet_get_device(tablet_type);
+        const bool hide_cursor = tablet_type && tablet && tablet != &mouse_mtouch_device &&
+                                 tablet != &mouse_ibm7690_touch_device && tablet != &mouse_elo_device;
+        QApplication::setOverrideCursor(hide_cursor ? Qt::BlankCursor : Qt::ArrowCursor);
+    } else if (mouse_input_mode == 2)
         QApplication::setOverrideCursor(Qt::CrossCursor);
 }
 
@@ -429,7 +448,8 @@ RendererStack::createRenderer(Renderer renderer)
             {
                 auto sw        = new SoftwareRenderer(this);
                 rendererWindow = sw;
-                connect(this, &RendererStack::blitToRenderer, sw, &SoftwareRenderer::onBlit, Qt::QueuedConnection);
+                /* Delivered on the renderer's worker thread. */
+                connect(this, &RendererStack::blitToRenderer, sw->blitContext(), [sw](int buf_idx, int x, int y, int w, int h) { sw->onBlit(buf_idx, x, y, w, h); }, Qt::QueuedConnection);
                 current.reset(sw);
             }
             break;

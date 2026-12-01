@@ -24,7 +24,10 @@
 #include <86box/86box.h>
 #include <86box/plat.h>
 #include <86box/ui.h>
+#include <86box/timer.h>
+#include <86box/device.h>
 #include <86box/hdd.h>
+#include <86box/lpt.h>
 #include <86box/cdrom.h>
 #include <86box/scsi_device.h>
 #include <86box/scsi_tape.h>
@@ -34,7 +37,7 @@
 
 #define HDD_OVERHEAD_TIME 50.0
 
-hard_disk_t hdd[HDD_NUM];
+hard_disk_t hdd[HDD_SLOTS];
 
 int
 hdd_init(void)
@@ -53,6 +56,9 @@ hdd_string_to_bus(char *str, int cdrom)
     if (!strcmp(str, "mfm") && !cdrom)
         return HDD_BUS_MFM;
 
+    if (!strcmp(str, "sasi") && !cdrom)
+        return HDD_BUS_SASI;
+
     if (!strcmp(str, "esdi") && !cdrom)
         return HDD_BUS_ESDI;
 
@@ -62,9 +68,9 @@ hdd_string_to_bus(char *str, int cdrom)
     if (!strcmp(str, "atapi"))
         return HDD_BUS_ATAPI;
 
-    /* Removable disks only: reached through a parallel-port bridge. */
-    if (!strcmp(str, "lpt") && cdrom)
-        return CDROM_BUS_LPT;
+    /* Reached through a parallel port bridge. */
+    if (!strcmp(str, "lpt"))
+        return HDD_BUS_LPT;
 
     if (!strcmp(str, "xta"))
         return HDD_BUS_XTA;
@@ -113,6 +119,11 @@ hdd_bus_to_string(int bus, int cdrom)
         case HDD_BUS_MFM:
             if (!cdrom)
                 s = "mfm";
+            break;
+
+        case HDD_BUS_SASI:
+            if (!cdrom)
+                s = "sasi";
             break;
 
         case HDD_BUS_XTA:
@@ -167,9 +178,8 @@ hdd_bus_to_string(int bus, int cdrom)
             break;
 
         /* Removable-mode only: the QIC-117 tape buses. */
-        case TAPE_BUS_LPT:
-            if (cdrom)
-                s = "lpt";
+        case HDD_BUS_LPT:
+            s = "lpt";
             break;
 
         case TAPE_BUS_FDC:
@@ -545,8 +555,8 @@ static hdd_preset_t hdd_speed_presets[] = {
     { .name = "[PIO IDE] Seagate SWIFT (ST1186A)",                .internal_name = "ST1186A",                          .model = "st1186AT",                                                    .zones =  1, .avg_spt =  33, .heads =  1, .rpm = 3600,  .full_stroke_ms = 35, .track_seek_ms = 4,   .rcache_num_seg =  1, .rcache_seg_size =   32, .max_multiple =  1 },
     { .name = "[PIO IDE] Seagate SWIFT (ST1201A)",                .internal_name = "ST1201A",                          .model = "st1201AT",                                                    .zones =  1, .avg_spt =  50, .heads =  1, .rpm = 3600,  .full_stroke_ms = 33, .track_seek_ms = 4,   .rcache_num_seg =  1, .rcache_seg_size =   32, .max_multiple =  1 },
     { .name = "[PIO IDE] Seagate SWIFT (ST1239A)",                .internal_name = "ST1239A",                          .model = "st1239AT",                                                    .zones =  1, .avg_spt =  50, .heads =  2, .rpm = 3600,  .full_stroke_ms = 33, .track_seek_ms = 4,   .rcache_num_seg =  1, .rcache_seg_size =   32, .max_multiple =  1 },
-    { .name = "[PIO IDE] Westen Digital WD93024-A",               .internal_name = "WD93024A",                         .model = "WD93024A",                                                    .zones =  1, .avg_spt =  33, .heads =  1, .rpm = 3600,  .full_stroke_ms = 33, .track_seek_ms = 4,   .rcache_num_seg =  1, .rcache_seg_size =   32, .max_multiple =  1 },
-    { .name = "[PIO IDE] Westen Digital WD93044-A",               .internal_name = "WD93044A",                         .model = "WD93044A",                                                    .zones =  1, .avg_spt =  50, .heads =  1, .rpm = 3600,  .full_stroke_ms = 33, .track_seek_ms = 4,   .rcache_num_seg =  1, .rcache_seg_size =   32, .max_multiple =  1 },
+    { .name = "[PIO IDE] Western Digital WD93024-A",               .internal_name = "WD93024A",                         .model = "WD93024A",                                                    .zones =  1, .avg_spt =  33, .heads =  1, .rpm = 3600,  .full_stroke_ms = 33, .track_seek_ms = 4,   .rcache_num_seg =  1, .rcache_seg_size =   32, .max_multiple =  1 },
+    { .name = "[PIO IDE] Western Digital WD93044-A",               .internal_name = "WD93044A",                         .model = "WD93044A",                                                    .zones =  1, .avg_spt =  50, .heads =  1, .rpm = 3600,  .full_stroke_ms = 33, .track_seek_ms = 4,   .rcache_num_seg =  1, .rcache_seg_size =   32, .max_multiple =  1 },
     { .name = "[PIO-2] IBM DSAA-3270",                            .internal_name = "DSAA3270",                         .model = "DSAA-3270",                            .version = "25505120", .zones =  8, .avg_spt = 268, .heads =  2, .rpm = 4500,  .full_stroke_ms = 25, .track_seek_ms = 2.1, .rcache_num_seg =  3, .rcache_seg_size =   32, .max_multiple =  8 },
     { .name = "[CE-ATA] Hitachi DK110A-13",                       .internal_name = "DK110A13",                         .model = "HITACHI DK110A",                                              .zones =  1, .avg_spt = 150, .heads =  4, .rpm = 4464,  .full_stroke_ms = 35, .track_seek_ms = 6,   .rcache_num_seg =  1, .rcache_seg_size =   32, .max_multiple =  8 }, // Never produced nor released
     { .name = "[ATA-1] Alps Electric DR-311C AT",                 .internal_name = "DR311",                            .model = "ALPS DR311",                           .version = "E125052E", .zones =  1, .avg_spt =  33, .heads =  2, .rpm = 3448,  .full_stroke_ms = 50, .track_seek_ms = 5,   .rcache_num_seg =  1, .rcache_seg_size =  128, .max_multiple =  8 },
@@ -1061,10 +1071,10 @@ static hdd_preset_t hdd_speed_presets[] = {
     { .name = "[ATA-5] Seagate U4 - 4GB",                         .internal_name = "ST34311A",                         .model = "ST34311A",                                                    .zones = 16, .avg_spt = 311, .heads =  2, .rpm = 5400,  .full_stroke_ms = 25, .track_seek_ms = 2,   .rcache_num_seg = 16, .rcache_seg_size =  256, .max_multiple = 32 },
     { .name = "[ATA-5] Seagate U4 - 6GB",                         .internal_name = "ST36421A",                         .model = "ST36421A",                                                    .zones = 16, .avg_spt = 311, .heads =  3, .rpm = 5400,  .full_stroke_ms = 25, .track_seek_ms = 2,   .rcache_num_seg = 16, .rcache_seg_size =  256, .max_multiple = 32 },
     { .name = "[ATA-5] Seagate U4 - 8GB",                         .internal_name = "ST38421A",                         .model = "ST38421A",                                                    .zones = 16, .avg_spt = 311, .heads =  4, .rpm = 5400,  .full_stroke_ms = 25, .track_seek_ms = 2,   .rcache_num_seg = 16, .rcache_seg_size =  256, .max_multiple = 32 },
-    { .name = "[ATA-5] Seagate U8 - 4.3gb",                       .internal_name = "ST34313A",                         .model = "ST34313A",                                                    .zones = 16, .avg_spt = 289, .heads =  1, .rpm = 5400,  .full_stroke_ms = 25, .track_seek_ms = 1.5, .rcache_num_seg = 16, .rcache_seg_size =  512, .max_multiple = 32 },
-    { .name = "[ATA-5] Seagate U8 - 8.4gb",                       .internal_name = "ST38410A",                         .model = "ST38410A",                                                    .zones = 16, .avg_spt = 289, .heads =  2, .rpm = 5400,  .full_stroke_ms = 25, .track_seek_ms = 1.5, .rcache_num_seg = 16, .rcache_seg_size =  512, .max_multiple = 32 },
-    { .name = "[ATA-5] Seagate U8 - 13gb",                        .internal_name = "ST313021A",                        .model = "ST313021A",                                                   .zones = 16, .avg_spt = 289, .heads =  3, .rpm = 5400,  .full_stroke_ms = 25, .track_seek_ms = 1.5, .rcache_num_seg = 16, .rcache_seg_size =  512, .max_multiple = 32 },
-    { .name = "[ATA-5] Seagate U8 - 17.2gb",                      .internal_name = "ST317221A",                        .model = "ST317221A",                                                   .zones = 16, .avg_spt = 289, .heads =  4, .rpm = 5400,  .full_stroke_ms = 25, .track_seek_ms = 1.5, .rcache_num_seg = 16, .rcache_seg_size =  512, .max_multiple = 32 },
+    { .name = "[ATA-5] Seagate U8 - 4.3GB",                       .internal_name = "ST34313A",                         .model = "ST34313A",                                                    .zones = 16, .avg_spt = 289, .heads =  1, .rpm = 5400,  .full_stroke_ms = 25, .track_seek_ms = 1.5, .rcache_num_seg = 16, .rcache_seg_size =  512, .max_multiple = 32 },
+    { .name = "[ATA-5] Seagate U8 - 8.4GB",                       .internal_name = "ST38410A",                         .model = "ST38410A",                                                    .zones = 16, .avg_spt = 289, .heads =  2, .rpm = 5400,  .full_stroke_ms = 25, .track_seek_ms = 1.5, .rcache_num_seg = 16, .rcache_seg_size =  512, .max_multiple = 32 },
+    { .name = "[ATA-5] Seagate U8 - 13GB",                        .internal_name = "ST313021A",                        .model = "ST313021A",                                                   .zones = 16, .avg_spt = 289, .heads =  3, .rpm = 5400,  .full_stroke_ms = 25, .track_seek_ms = 1.5, .rcache_num_seg = 16, .rcache_seg_size =  512, .max_multiple = 32 },
+    { .name = "[ATA-5] Seagate U8 - 17.2GB",                      .internal_name = "ST317221A",                        .model = "ST317221A",                                                   .zones = 16, .avg_spt = 289, .heads =  4, .rpm = 5400,  .full_stroke_ms = 25, .track_seek_ms = 1.5, .rcache_num_seg = 16, .rcache_seg_size =  512, .max_multiple = 32 },
     { .name = "[ATA-5] Seagate U10 - 10GB",                       .internal_name = "ST310212A",                        .model = "ST310212A",                                                   .zones = 16, .avg_spt = 289, .heads =  2, .rpm = 5400,  .full_stroke_ms = 25, .track_seek_ms = 1.5, .rcache_num_seg = 16, .rcache_seg_size =  512, .max_multiple = 32 },
     { .name = "[ATA-5] Seagate U10 - 15GB",                       .internal_name = "ST315323A",                        .model = "ST315323A",                                                   .zones = 16, .avg_spt = 289, .heads =  3, .rpm = 5400,  .full_stroke_ms = 25, .track_seek_ms = 1.5, .rcache_num_seg = 16, .rcache_seg_size =  512, .max_multiple = 32 },
     { .name = "[ATA-5] Seagate U10 - 20GB",                       .internal_name = "ST320423A",                        .model = "ST320423A",                                                   .zones = 16, .avg_spt = 289, .heads =  4, .rpm = 5400,  .full_stroke_ms = 25, .track_seek_ms = 1.5, .rcache_num_seg = 16, .rcache_seg_size =  512, .max_multiple = 32 },
@@ -1088,6 +1098,18 @@ static hdd_preset_t hdd_speed_presets[] = {
     { .name = "[ATA-7] Maxtor DiamondMax Plus 9 (6Y080P0)",       .internal_name = "6Y068P0",                          .model = "Maxtor 6Y080P0",                                              .zones = 16, .avg_spt = 610, .heads =  2, .rpm = 7200,  .full_stroke_ms = 18, .track_seek_ms = 0.9, .rcache_num_seg = 16, .rcache_seg_size = 1024, .max_multiple = 32 },
     { .name = "[ATA-7] Maxtor DiamondMax Plus 9 (6Y120L0)",       .internal_name = "6Y120L0",                          .model = "Maxtor 6Y120L0",                                              .zones = 16, .avg_spt = 610, .heads =  4, .rpm = 7200,  .full_stroke_ms = 18, .track_seek_ms = 0.9, .rcache_num_seg = 16, .rcache_seg_size =  256, .max_multiple = 32 },
     { .name = "[ATA-7] Maxtor DiamondMax Plus 9 (6Y120P0)",       .internal_name = "6Y120P0",                          .model = "Maxtor 6Y120P0",                                              .zones = 16, .avg_spt = 610, .heads =  4, .rpm = 7200,  .full_stroke_ms = 18, .track_seek_ms = 0.9, .rcache_num_seg = 16, .rcache_seg_size = 1024, .max_multiple = 32 },
+    /* SCSI-1 NEC drives */
+    { .name = "[SCSI-1] NEC D3835 (40 MB, 3600 RPM)",             .internal_name = "D3835",       .vendor = "NEC",     .model = "D3835",                                                       .zones =  1, .avg_spt =  41, .heads =  2, .rpm = 3600,  .full_stroke_ms = 40, .track_seek_ms = 6,   .rcache_num_seg =  1, .rcache_seg_size =  128, .max_multiple =  1 },
+    { .name = "[SCSI-1] NEC D3841 (45 MB, 3600 RPM)",             .internal_name = "D3841",       .vendor = "NEC",     .model = "D3841",                                                       .zones =  1, .avg_spt =  25, .heads =  8, .rpm = 3600,  .full_stroke_ms = 28, .track_seek_ms = 8,   .rcache_num_seg =  1, .rcache_seg_size =   16, .max_multiple =  1 },
+    { .name = "[SCSI-1] NEC D3855 (105 MB, 3456 RPM)",            .internal_name = "D3855",       .vendor = "NEC",     .model = "D3855",                                                       .zones =  1, .avg_spt =  41, .heads =  4, .rpm = 3456,  .full_stroke_ms = 45, .track_seek_ms = 8,   .rcache_num_seg =  1, .rcache_seg_size =   64, .max_multiple =  1 },
+    { .name = "[SCSI-1] NEC D3856 (105 MB, 3456 RPM)",            .internal_name = "D3856",       .vendor = "NEC",     .model = "D3856",                                                       .zones =  1, .avg_spt =  41, .heads =  4, .rpm = 3456,  .full_stroke_ms = 38, .track_seek_ms = 8,   .rcache_num_seg =  1, .rcache_seg_size =  128, .max_multiple =  1 },
+    { .name = "[SCSI-1] NEC D3861 (114 MB, 3573 RPM)",            .internal_name = "D3861",       .vendor = "NEC",     .model = "D3861",                                                       .zones =  1, .avg_spt =  35, .heads =  7, .rpm = 3573,  .full_stroke_ms = 40, .track_seek_ms = 5,   .rcache_num_seg =  1, .rcache_seg_size =   32, .max_multiple =  1 },
+    { .name = "[SCSI-1] NEC D3872 (331 MB, 3600 RPM)",            .internal_name = "D3872",       .vendor = "NEC",     .model = "D3872",                                                       .zones =  1, .avg_spt =  63, .heads =  7, .rpm = 3600,  .full_stroke_ms = 28, .track_seek_ms = 4,   .rcache_num_seg =  1, .rcache_seg_size =   64, .max_multiple =  1 },
+    { .name = "[SCSI-1] NEC D3881 (420 MB, 3600 RPM)",            .internal_name = "D3881",       .vendor = "NEC",     .model = "D3881",                                                       .zones =  1, .avg_spt =  63, .heads =  9, .rpm = 3600,  .full_stroke_ms = 30, .track_seek_ms = 4,   .rcache_num_seg =  1, .rcache_seg_size =  128, .max_multiple =  1 },
+    { .name = "[SCSI-1] NEC D5852 (147 MB, 3573 RPM)",            .internal_name = "D5852",       .vendor = "NEC",     .model = "D5852",                                                       .zones =  1, .avg_spt =  35, .heads = 10, .rpm = 3573,  .full_stroke_ms = 46, .track_seek_ms = 5,   .rcache_num_seg =  1, .rcache_seg_size =   32, .max_multiple =  1 },
+    { .name = "[SCSI-1] NEC D5862 (350 MB, 3573 RPM)",            .internal_name = "D5862",       .vendor = "NEC",     .model = "D5862",                                                       .zones =  1, .avg_spt =  35, .heads = 15, .rpm = 3573,  .full_stroke_ms = 36, .track_seek_ms = 4,   .rcache_num_seg =  1, .rcache_seg_size =    8, .max_multiple =  1 },
+    { .name = "[SCSI-1] NEC D5882 (631 MB, 3573 RPM)",            .internal_name = "D5882",       .vendor = "NEC",     .model = "D5882",                                                       .zones =  4, .avg_spt =  53, .heads = 15, .rpm = 3573,  .full_stroke_ms = 32, .track_seek_ms = 4,   .rcache_num_seg =  1, .rcache_seg_size =   64, .max_multiple =  1 },
+    { .name = "[SCSI-1] NEC D5892 (1.4 GB, 3603 RPM)",            .internal_name = "D5892",       .vendor = "NEC",     .model = "D5892",                                                       .zones =  8, .avg_spt =  86, .heads = 19, .rpm = 3603,  .full_stroke_ms = 28, .track_seek_ms = 3.5, .rcache_num_seg =  2, .rcache_seg_size =  128, .max_multiple =  1 },
     { .name = "[SCSI-2] IBM Deskstar XP 540",                     .internal_name = "DPES30540",   .vendor = "IBM",     .model = "DPES-30540",                                                  .zones = 16, .avg_spt = 280, .heads =  4, .rpm = 5400,  .full_stroke_ms = 22, .track_seek_ms = 2.3, .rcache_num_seg = 16, .rcache_seg_size =   56, .max_multiple = 16 },
     { .name = "[SCSI-2] IBM Deskstar XP 810",                     .internal_name = "DPES30810",   .vendor = "IBM",     .model = "DPES-30810",                                                  .zones = 16, .avg_spt = 280, .heads =  4, .rpm = 5400,  .full_stroke_ms = 22, .track_seek_ms = 2.3, .rcache_num_seg = 16, .rcache_seg_size =   56, .max_multiple = 16 },
     { .name = "[SCSI-2] IBM Deskstar XP 1080",                    .internal_name = "DPES31080",   .vendor = "IBM",     .model = "DPES-31080",                                                  .zones = 16, .avg_spt = 280, .heads =  4, .rpm = 5400,  .full_stroke_ms = 22, .track_seek_ms = 2.3, .rcache_num_seg = 16, .rcache_seg_size =   56, .max_multiple = 16 },
@@ -1150,6 +1172,50 @@ hdd_preset_is_generic(int preset)
             !strncmp(hdd_speed_presets[preset].name, "[Generic]", 9));
 }
 
+int
+hdd_preset_is_nec_scsi1(int preset)
+{
+    return (preset >= 0) && (preset < hdd_preset_get_num()) &&
+           !strncmp(hdd_speed_presets[preset].name, "[SCSI-1] NEC ", 13) &&
+           (hdd_speed_presets[preset].vendor != NULL) &&
+           !strcmp(hdd_speed_presets[preset].vendor, "NEC");
+}
+
+int
+hdd_preset_default_nec_scsi1(void)
+{
+    for (int i = 0; i < hdd_preset_get_num(); i++) {
+        if (hdd_preset_is_nec_scsi1(i))
+            return i;
+    }
+
+    return 0;
+}
+
+int
+hdd_scsi_controller_requires_nec_scsi1(const char *controller_internal_name)
+{
+    return (controller_internal_name != NULL) && !strcmp(controller_internal_name, "pc9801_55_scsi");
+}
+
+int
+hdd_preset_allowed_for_scsi_controller(int preset, const char *controller_internal_name)
+{
+    if (hdd_scsi_controller_requires_nec_scsi1(controller_internal_name))
+        return (preset == 0) || hdd_preset_is_nec_scsi1(preset);
+
+    return (preset >= 0) && (preset < hdd_preset_get_num());
+}
+
+int
+hdd_preset_resolve_for_scsi_controller(int preset, const char *controller_internal_name)
+{
+    if (hdd_preset_allowed_for_scsi_controller(preset, controller_internal_name))
+        return preset;
+
+    return hdd_scsi_controller_requires_nec_scsi1(controller_internal_name) ? hdd_preset_default_nec_scsi1() : 0;
+}
+
 void
 hdd_preset_apply(int hdd_id)
 {
@@ -1198,23 +1264,27 @@ hdd_preset_apply(int hdd_id)
 
     hd->cache.write_size = 64;
 
-    hd->num_zones = preset->zones;
-
     disk_sectors        = hd->tracks * hd->hpc * hd->spt;
     sectors_per_surface = (uint32_t) ceil((double) disk_sectors / (double) hd->phy_heads);
     cylinders           = (uint32_t) ceil((double) sectors_per_surface / (double) preset->avg_spt);
+    if (cylinders == 0)
+        cylinders = 1;
     hd->phy_cyl         = cylinders;
-    cylinders_per_zone  = cylinders / preset->zones;
+    uint32_t num_zones  = (cylinders < preset->zones) ? cylinders : preset->zones;
+    hd->num_zones       = num_zones;
+    cylinders_per_zone  = cylinders / num_zones;
 
-    for (uint32_t i = 0; i < preset->zones; i++) {
-        zone_percent = i * 100 / (double) preset->zones;
+    for (uint32_t i = 0; i < num_zones; i++) {
+        zone_percent = i * 100 / (double) num_zones;
 
-        if (i < preset->zones - 1) {
+        if (i < num_zones - 1) {
             /* Function for realistic zone sector density */
             double spt_percent = -0.00341684 * pow(zone_percent, 2) - 0.175811 * zone_percent + 118.48;
             spt                = (uint32_t) ceil((double) preset->avg_spt * spt_percent / 100);
-        } else
-            spt = (uint32_t) ceil((double) (disk_sectors - total_sectors) / (double) (cylinders_per_zone * preset->heads));
+        } else {
+            uint32_t rem_sectors = (disk_sectors > total_sectors) ? (disk_sectors - total_sectors) : 1;
+            spt                  = (uint32_t) ceil((double) rem_sectors / (double) (cylinders_per_zone * preset->heads));
+        }
 
         zone_sectors = spt * cylinders_per_zone * preset->heads;
         total_sectors += zone_sectors;
@@ -1225,4 +1295,74 @@ hdd_preset_apply(int hdd_id)
 
     hdd_zones_init(hd);
     hdd_cache_init(hd);
+}
+
+void
+hdd_preset_apply_for_scsi_controller(int hdd_id, const char *controller_internal_name)
+{
+    hard_disk_t *hd = &hdd[hdd_id];
+
+    hd->speed_preset = (uint32_t) hdd_preset_resolve_for_scsi_controller((int) hd->speed_preset,
+                                                                         controller_internal_name);
+    hdd_preset_apply(hdd_id);
+
+    if (hdd_scsi_controller_requires_nec_scsi1(controller_internal_name))
+        hd->vendor = "NEC";
+}
+
+/* The bridges a hard disk on bus LPT can sit behind, by HDD_LPT_*. */
+static const struct {
+    const char     *internal_name;
+    const char     *name;
+    const device_t *device;
+} hdd_lpt_bridges[HDD_LPT_BRIDGES] = {
+    { "on26", "OnSpec 90c26", &lpt_on26_device },
+    { "epat", "Shuttle EPAT", &lpt_epat_device },
+    { "epia", "Shuttle EPIA", &lpt_epia_device },
+    { "bpck", "MicroSolutions BackPack", &lpt_bpck_device },
+    { "frpw", "Freecom Power", &lpt_frpw_device },
+    { "friq", "Freecom IQ", &lpt_friq_device }
+};
+
+/* Whether a CD-ROM drive on bus LPT can sit behind the bridge: the EPAT
+   model drives a removable disk of its own instead. */
+int
+cdrom_lpt_bridge_valid(int bridge)
+{
+    return (bridge >= 0) && (bridge < HDD_LPT_BRIDGES) && (bridge != HDD_LPT_EPAT);
+}
+
+static int
+hdd_lpt_bridge_valid(int bridge)
+{
+    return ((bridge >= 0) && (bridge < HDD_LPT_BRIDGES)) ? bridge : HDD_LPT_ON26;
+}
+
+const device_t *
+hdd_lpt_bridge_device(int bridge)
+{
+    return hdd_lpt_bridges[hdd_lpt_bridge_valid(bridge)].device;
+}
+
+const char *
+hdd_lpt_bridge_get_internal_name(int bridge)
+{
+    return hdd_lpt_bridges[hdd_lpt_bridge_valid(bridge)].internal_name;
+}
+
+const char *
+hdd_lpt_bridge_get_name(int bridge)
+{
+    return hdd_lpt_bridges[hdd_lpt_bridge_valid(bridge)].name;
+}
+
+int
+hdd_lpt_bridge_get_from_internal_name(const char *s)
+{
+    for (int i = 0; i < HDD_LPT_BRIDGES; i++) {
+        if (!strcmp(hdd_lpt_bridges[i].internal_name, s))
+            return i;
+    }
+
+    return HDD_LPT_ON26;
 }

@@ -32,6 +32,8 @@
 #include "x86.h"
 #include "x87_sf.h"
 #include <86box/device.h>
+#include <86box/ini.h>
+#include <86box/config.h>
 #include <86box/machine.h>
 #include <86box/io.h>
 #include "x86_ops.h"
@@ -49,6 +51,7 @@
 
 #ifdef USE_DYNAREC
 #    include "codegen.h"
+#    include "x86seg.h"
 #endif /* USE_DYNAREC */
 #include "x87_timings.h"
 
@@ -80,11 +83,15 @@ enum {
 #define CPUID_3DNOWE (1UL << 30UL) /* Extended 3DNow! instructions */
 #define CPUID_3DNOW  (1UL << 31UL) /* 3DNow! instructions */
 
-/* APIC CPUID visibility is gated by both the CPU model and board policy. */
+/* APIC CPUID visibility is gated by both the CPU model and board policy, and
+   by IA32_APIC_BASE[11]: with the local APIC globally disabled the processor
+   is one without an on-chip APIC, and the CPUID flag reads 0 (Intel SDM vol.
+   3A, 10.4.3). Windows XP's PIC HALs clear that bit on a P6, and its
+   processr.sys takes the CPUID flag with the bit clear as a failure. */
 static uint32_t
 cpu_cpuid_apic_probe_flags(uint32_t edx)
 {
-    if (cpu_apic_feature_enabled())
+    if (cpu_apic_feature_enabled() && cpu_lapic_base_enabled_index(cpu_lapic_index_source()))
         edx |= CPUID_APIC;
 
     return edx;
@@ -187,6 +194,7 @@ int cpu_prefetch_cycles;
 int cpu_prefetch_width;
 int cpu_mem_prefetch_cycles;
 int cpu_rom_prefetch_cycles;
+int cpu_mca_bus;
 int cpu_waitstates;
 int io_waitstates; /* Extra cycles added to IN/OUT instruction timing (x86_ops_io.h) -
                        cpu_waitstates only ever throttles memory bus cycles; this covers
@@ -207,7 +215,6 @@ int reg_op_waitstates; /* Extra cycles added to pure register/branch instruction
                            io_waitstates. */
 int cpu_cache_int_enabled;
 int cpu_cache_ext_enabled;
-int cpu_flush_pending;
 int cpu_old_paging;
 int cpu_isa_speed;
 int cpu_pci_speed;
@@ -244,6 +251,15 @@ int is_nec;
 int is286;
 int is386;
 int is6117;
+int is386ex;
+int retf_checks_eip_limit;
+int retf_stack_test;
+int call_far_stack_test;
+int call_far_checks_eip_limit;
+int int_frame_fault_restores;
+int call_gate_fault_restores;
+int far_load_order;
+int task_busy_undo;
 int is486 = 1;
 int is586 = 0;
 int cpu_isintel;
@@ -260,6 +276,8 @@ int is_k6;
 int is_p6;
 int is_cxsmm;
 int is_cx6x86;
+int is_gxm;
+gxm_t gxm;
 int hasfpu;
 
 int timing_rr;
@@ -303,6 +321,8 @@ static uint32_t tr_cache_data[256][4][4];
 static uint32_t tr_cache_fill_buf[4];
 static uint32_t tr_cache_read_buf[4];
 
+/* An 8087's or 80187's error output, when the board routes it to a 8259 */
+void (*fpu_int_line)(int level) = NULL;
 
 uint64_t cpu_CR4_mask;
 /* CR4 bits a write may set without #GP, but which always read 0 */
@@ -313,6 +333,16 @@ int fpu_ignne;
 int fpu_ferr_timing;
 /* FERR# asserted for the error ES holds (x87_ferr_assert) */
 int fpu_ferr;
+
+void
+fpu_int_set(int level)
+{
+    if (fpu_int_line != NULL)
+        fpu_int_line(level);
+    else
+        nmi = level;
+}
+
 uint64_t tsc = 0;
 
 double cpu_dmulti;
@@ -401,15 +431,86 @@ cpu_init_keeps_state(void)
     return cpu_is_p5() || (cpu_isintel && is_p6);
 }
 
+/* Whether a soft reset (the keyboard controller's reset pulse, port 92h, a
+   shutdown) leaves the FPU as it was, as the books give it:
+   - a 287 or 387 beside the CPU: on the IBM PC AT the reset pulse and a
+     shutdown reach only the CPU's RESET pin, the coprocessor is reset by
+     the system reset and an OUT to port F1h (IBM PC AT Technical
+     Reference, Mar 1986, pp. 1-53
+     and 2-4, and the planar schematic, sheets 1, 3 and 22);
+   - the Intel486 family: with no self-test (BIST) at RESET "the floating
+     point registers are unchanged" (Intel486 DX data sheet, Oct 1992,
+     section 6.5 and Table 6.2; Intel486 family data book, Jan 1995,
+     Table 9-10), an Intel487 SX included;
+   - the Am486DX family: the same words and table (Am486DX/DX2 Hardware
+     Reference Manual, 1993, pp. 6-16 and 6-17, Table 6-2); the Enhanced
+     Am486 and the Am5x86 keep the floating-point registers on SRESET too
+     (Enhanced Am486 data sheet, Mar 1996, section 6);
+   - the K5, K6 and K6-2: INIT preserves the floating-point state (AMD-K5
+     TRM 18524C, INIT; AMD-K6 data sheet 20695E, Table 28 note 3; AMD-K6-2
+     data sheet 21850, Table 32 note 3);
+   - the P54C, P55C and the P6 family: INIT (cpu_init_keeps_state);
+   - the Pentium OverDrive (P24T): a board built for it ties its INIT to
+     the SRESET pin (Intel OverDrive Processors 290436-006, Table B-4), and
+     INIT leaves the floating point registers; a RESET without self-test
+     does not alter them either (Pentium OverDrive data sheet 290544-001,
+     8.2 and Table 8-2);
+   - the Cyrix 6x86, 6x86L, 6x86MX and MII: the socket's INIT pin is their
+     WM_RST, and "WM_RST does not change the state of the configuration
+     registers, the on-chip cache, the write buffers and the FPU registers"
+     (6x86 data book, pp. 3-6 and 3-9; 6x86MX data book, pp. 3-6 and 3-9;
+     MII data book, Feb 1999, pp. 3-6 and 3-9); for the 6x86L, Application
+     Note 102, May 1997, pin AA33 and 3.3: "the floating point registers
+     remain unchanged";
+   - the VIA Cyrix III (Samuel): INIT# "resets integer registers and does
+     not affect internal cache or floating point registers" (VIA Cyrix III
+     Processor Datasheet, Nov 2000, v1.2, pin descriptions).
+   The others keep the reset the soft FPU has always given them: the CPUs
+   for which no book at hand gives the FPU state after a soft reset (Cyrix
+   486 and 5x86, the IDT WinChip, IBM's 486s, the ST STPC, the RapidCAD,
+   the K6-2+ and K6-III). */
+int
+cpu_soft_reset_keeps_fpu(void)
+{
+    if (cpu_init_keeps_state() || (fpu_type == FPU_487SX))
+        return 1;
+    if (fpu_type != FPU_INTERNAL)
+        return 1;
+    if (cpu_s == NULL)
+        return 0;
+
+    switch (cpu_s->cpu_type) {
+        case CPU_i486DX:
+        case CPU_i486DX_SLENH:
+        case CPU_Am486DX:
+        case CPU_Am486DXL:
+        case CPU_ENH_Am486DX:
+        case CPU_P24T:
+        case CPU_K5:
+        case CPU_5K86:
+        case CPU_K6:
+        case CPU_K6_2:
+        case CPU_K6_2C:
+        case CPU_Cx6x86:
+        case CPU_Cx6x86L:
+        case CPU_Cx6x86MX:
+        case CPU_CYRIX3S:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+/* The reset signature in EDX, for a soft reset's caller. A 386 or later
+   gets it from reset_common() once the reset is done, which for a deferred
+   or held one is later than its caller; the books of the 8086 and the 286
+   give no DX after RESET (80286 and 80287 PRM, 1987, Table 5-3), and theirs
+   is still written here. */
 void
 cpu_set_edx(void)
 {
-    EDX = cpu_s->edx_reset;
-    /* Its callers are soft resets, the INIT pin: a processor that has one
-       (the P54C and P55C) resets "without altering the FPU state"
-       (Pentium Vol. 3, 16.2). */
-    if (fpu_softfloat && !cpu_init_keeps_state())
-        SF_FPU_reset();
+    if (!is386)
+        EDX = cpu_s->edx_reset;
 }
 
 cpu_family_t *
@@ -436,8 +537,51 @@ cpu_is_eligible(const cpu_family_t *cpu_family, int cpu, int machine)
     uint8_t          i;
     double           multi;
 
+    /* Native PC-98 choices stay bounded even under full override. The VX's
+       firmware patch explicitly enables selected CPU upgrades. Read the
+       prospective machine's section: Settings may not have saved it yet. */
+    const int allow_override = !(machine_s->bus_flags & MACHINE_PC98);
+    if (machine_s->init == machine_pc9801vx_init) {
+        const device_t *cfg_device = machine_get_device(machine);
+        const int       upgraded   = cfg_device && config_get_int(cfg_device->name, "skip_timer_checks", 0);
+        if (cpu_s->cpu_type == CPU_286) {
+            if ((cpu_s->rspeed != 8000000 && cpu_s->rspeed != 10000000) || cpu_s->multi != 1.0)
+                return 0;
+        } else {
+            const int   sx       = cpu_s->cpu_type == CPU_386SX && cpu_family->package == CPU_PKG_386SX && (!strcmp(cpu_family->internal_name, "i386sx") || !strcmp(cpu_family->internal_name, "am386sx"));
+            const int   dx       = cpu_s->cpu_type == CPU_386DX && cpu_family->package == CPU_PKG_386DX && (!strcmp(cpu_family->internal_name, "i386dx") || !strcmp(cpu_family->internal_name, "am386dx"));
+            const char *family   = cpu_family->internal_name;
+            const int   intel_sx = !strcmp(family, "i486sx") && cpu_s->cpu_type == CPU_i486SX;
+            const int   intel_dx = (!strcmp(family, "i486dx") || !strcmp(family, "i486dx2")) && cpu_s->cpu_type == CPU_i486DX;
+            /* Intel DX4 uses the SL-enhanced core in the catalogue. Admit
+               that requested family, but not the other enhanced families. */
+            const int      intel_dx4        = !strcmp(family, "idx4") && cpu_s->cpu_type == CPU_i486DX_SLENH;
+            const int      amd_sx           = !strcmp(family, "am486sx") && cpu_s->cpu_type == CPU_Am486SX;
+            const int      amd_dx           = (!strcmp(family, "am486dx") || !strcmp(family, "am486dx2") || !strcmp(family, "am486dx4")) && cpu_s->cpu_type == CPU_Am486DX;
+            const double   expected_multi   = intel_dx4 || !strcmp(family, "am486dx4") ? 3.0 : !strcmp(family, "i486dx2") || !strcmp(family, "am486dx2") ? 2.0
+                                                                                                                                                         : 1.0;
+            const uint32_t expected_package = !strcmp(family, "am486dx4") ? CPU_PKG_SOCKET3 : CPU_PKG_SOCKET1;
+            const int      cpu486           = (intel_sx || intel_dx || intel_dx4 || amd_sx || amd_dx) && (cpu_family->package & expected_package) && cpu_s->multi == expected_multi && cpu_s->rspeed >= 16000000 && cpu_s->rspeed <= 100000000;
+            if (upgraded && cpu486)
+                return 1;
+            if (!(sx || dx) || cpu_s->rspeed < 16000000 || cpu_s->rspeed > (upgraded ? 40000000 : 33333333) || cpu_s->multi != 1.0)
+                return 0;
+            if (upgraded)
+                return 1;
+        }
+    }
+
+    if (machine_s->init == machine_pc9801bx4_init) {
+        /* NEC's BX4/U2 has DX2-66; Intel DX4-100 is its documented ODP.
+         * Do not expose other Socket 1 CPUs merely because their package fits. */
+        const int dx2 = (!strcmp(cpu_family->internal_name, "i486dx2") || !strcmp(cpu_family->internal_name, "i486dx2_slenh")) && cpu_s->rspeed == 66666666 && cpu_s->multi == 2.0;
+        const int dx4 = !strcmp(cpu_family->internal_name, "idx4") && cpu_s->rspeed == 100000000 && cpu_s->multi == 3.0;
+        if (!(dx2 || dx4))
+            return 0;
+    }
+
     /* Full override. */
-    if (cpu_override > 1)
+    if (allow_override && cpu_override > 1)
         return 1;
 
     /* Add implicit CPU package compatibility. */
@@ -452,7 +596,7 @@ cpu_is_eligible(const cpu_family_t *cpu_family, int cpu, int machine)
         return 0;
 
     /* Partial override. */
-    if (cpu_override)
+    if (allow_override && cpu_override)
         return 1;
 
     /* Cyrix 6x86MX on the NuPRO 592. */
@@ -570,10 +714,10 @@ void
 SF_FPU_reset(void)
 {
     if (fpu_type != FPU_NONE) {
+        fpu_state.tag = 0x5555;
         fpu_state.cwd = 0x0040;
         fpu_state.swd = 0;
         fpu_state.tos = 0;
-        fpu_state.tag = 0x5555;
         fpu_state.foo = 0;
         fpu_state.fip = 0;
         fpu_state.fcs = 0;
@@ -594,10 +738,14 @@ cpu_set(void)
     /* Register callbacks after CPU-owned reset so LAPIC sees a coherent owner. */
     lapic_set_index_source(cpu_lapic_index_source);
 
+    /* A previous machine's routing must not outlive it. */
+    fpu_int_line = NULL;
+
     cpu_effective = cpu;
     cpu_s         = (CPU *) &cpu_f->cpus[cpu_effective];
 
     soft_reset_pci    = 0;
+    soft_reset_387    = 0;
     cpu_init          = 0;
 
     cpu_alt_reset     = 0;
@@ -617,7 +765,366 @@ cpu_set(void)
     is_am486    = (cpu_s->cpu_type == CPU_ENH_Am486DX);
     is_am486dxl = (cpu_s->cpu_type == CPU_Am486DXL);
 
-    is6117 = !strcmp(cpu_f->manufacturer, "ALi");
+    is6117  = !strcmp(cpu_f->manufacturer, "ALi");
+    is386ex = (cpu_f->package == CPU_PKG_386EX);
+
+    /* Far RET tests the return EIP against the new CS limit (#GP(0)) only on
+       the processors whose own manuals state that test. The 1997 Intel
+       Architecture manual vol. 2 p. 3-409, the Pentium Pro manual vol. 2
+       p. 11-337 and the 1999 one p. 3-610 also test the 16-bit form's IP
+       against the CS limit in real and virtual 8086 mode, before CS is
+       popped. */
+    switch (cpu_s->cpu_type) {
+        case CPU_286:
+        case CPU_386DX:
+        case CPU_i486SX:
+        case CPU_Am486SX:
+        case CPU_i486DX:
+        case CPU_Am486DX:
+        case CPU_Am486DXL:
+        case CPU_i486SX_SLENH:
+        case CPU_i486DX_SLENH:
+        case CPU_ENH_Am486DX:
+        case CPU_P24T:
+        case CPU_PENTIUM:
+        case CPU_Cx6x86:
+        case CPU_Cx6x86MX:
+        case CPU_Cx6x86L:
+        case CPU_CxGX1:
+            retf_checks_eip_limit = RETF_EIP_TEST_PMODE;
+            break;
+        case CPU_PENTIUMMMX:
+        case CPU_PENTIUMPRO:
+        case CPU_PENTIUM2:
+        case CPU_PENTIUM2D:
+            retf_checks_eip_limit = RETF_EIP_TEST_ALL_MODES;
+            break;
+        case CPU_386SX:
+            retf_checks_eip_limit = is6117 ? RETF_EIP_TEST_NONE : RETF_EIP_TEST_PMODE;
+            break;
+        case CPU_486SLC:
+        case CPU_486DLC:
+            /* Not the clock-doubled Cx486SRx2 / DRx2 (DIR0 06h / 07h). */
+            retf_checks_eip_limit = (cpu_s->cyrix_id <= 0x0001) ? RETF_EIP_TEST_PMODE : RETF_EIP_TEST_NONE;
+            break;
+        default:
+            retf_checks_eip_limit = RETF_EIP_TEST_NONE;
+            break;
+    }
+
+    /* Protected mode far RET tests the stack items it pops against the SS
+       limits (#SS(0)) only on the processors whose own manuals give the
+       place of that test among the other checks. */
+    switch (cpu_s->cpu_type) {
+        case CPU_386SX:
+        case CPU_386DX:
+            /* Not the Am386 or the M6117. */
+            retf_stack_test = !strcmp(cpu_f->manufacturer, "Intel") ? RETF_STACK_TEST_FRAME_FIRST : RETF_STACK_TEST_NONE;
+            break;
+        case CPU_286:
+        case CPU_i486SX:
+        case CPU_Am486SX:
+        case CPU_i486DX:
+        case CPU_Am486DX:
+        case CPU_Am486DXL:
+        case CPU_i486SX_SLENH:
+        case CPU_i486DX_SLENH:
+        case CPU_ENH_Am486DX:
+        case CPU_P24T:
+        case CPU_PENTIUM:
+            retf_stack_test = RETF_STACK_TEST_FRAME_FIRST;
+            break;
+        case CPU_PENTIUMMMX:
+        case CPU_PENTIUMPRO:
+        case CPU_PENTIUM2:
+        case CPU_PENTIUM2D:
+            retf_stack_test = RETF_STACK_TEST_CS_FIRST;
+            break;
+        default:
+            retf_stack_test = RETF_STACK_TEST_NONE;
+            break;
+    }
+
+    /* Far CALL to a code segment tests the room for the whole return
+       address (#SS(0)) before anything is written, only on the processors
+       whose own manuals list that test: 80286 PRM p. B-24, 386DX PRM
+       p. 17-42, i486 PRM p. 26-46, Am486 Software User's Manual p. 2-21 and
+       Pentium manual (1995) p. 25-52 in protected mode; the 1997 Intel
+       Architecture manual vol. 2 p. 3-42 and the 1999 one p. 3-57 in real
+       and virtual 8086 mode as well. */
+    switch (cpu_s->cpu_type) {
+        case CPU_386SX:
+        case CPU_386DX:
+            /* Not the Am386 or the M6117. */
+            call_far_stack_test = !strcmp(cpu_f->manufacturer, "Intel") ? CALL_FAR_TEST_PMODE : CALL_FAR_TEST_NONE;
+            break;
+        case CPU_286:
+        case CPU_i486SX:
+        case CPU_Am486SX:
+        case CPU_i486DX:
+        case CPU_Am486DX:
+        case CPU_Am486DXL:
+        case CPU_i486SX_SLENH:
+        case CPU_i486DX_SLENH:
+        case CPU_ENH_Am486DX:
+        case CPU_P24T:
+        case CPU_PENTIUM:
+            call_far_stack_test = CALL_FAR_TEST_PMODE;
+            break;
+        case CPU_PENTIUMMMX:
+        case CPU_PENTIUMPRO:
+        case CPU_PENTIUM2:
+        case CPU_PENTIUM2D:
+            call_far_stack_test = CALL_FAR_TEST_ALL_MODES;
+            break;
+        default:
+            call_far_stack_test = CALL_FAR_TEST_NONE;
+            break;
+    }
+
+    /* Far CALL to a code segment tests the target offset against the limit
+       of the new code segment (#GP(0)) before CS is loaded, only on the
+       processors whose own manuals state that fault: the pages above, and
+       note r of the instruction summary in the Am386 data book (1992), the
+       Cx486SLC and Cx486DLC data sheets, the 6x86 data book p. 6-28, the
+       6x86MX and M II data books and the MediaGX MMX data book. */
+    switch (cpu_s->cpu_type) {
+        case CPU_286:
+        case CPU_386DX:
+        case CPU_i486SX:
+        case CPU_Am486SX:
+        case CPU_i486DX:
+        case CPU_Am486DX:
+        case CPU_Am486DXL:
+        case CPU_i486SX_SLENH:
+        case CPU_i486DX_SLENH:
+        case CPU_ENH_Am486DX:
+        case CPU_P24T:
+        case CPU_PENTIUM:
+        case CPU_Cx6x86:
+        case CPU_Cx6x86MX:
+        case CPU_Cx6x86L:
+        case CPU_CxGX1:
+            call_far_checks_eip_limit = CALL_FAR_TEST_PMODE;
+            break;
+        case CPU_386SX:
+            call_far_checks_eip_limit = is6117 ? CALL_FAR_TEST_NONE : CALL_FAR_TEST_PMODE;
+            break;
+        case CPU_486SLC:
+        case CPU_486DLC:
+            /* Not the clock-doubled Cx486SRx2 / DRx2 (DIR0 06h / 07h). */
+            call_far_checks_eip_limit = (cpu_s->cyrix_id <= 0x0001) ? CALL_FAR_TEST_PMODE : CALL_FAR_TEST_NONE;
+            break;
+        case CPU_PENTIUMMMX:
+        case CPU_PENTIUMPRO:
+        case CPU_PENTIUM2:
+        case CPU_PENTIUM2D:
+            call_far_checks_eip_limit = CALL_FAR_TEST_ALL_MODES;
+            break;
+        default:
+            call_far_checks_eip_limit = CALL_FAR_TEST_NONE;
+            break;
+    }
+
+    /* A faulting push of an inner-level interrupt frame puts the stack of
+       the interrupted program back, and a virtual 8086 mode program keeps
+       DS, ES, FS and GS, only on the processors whose own manuals state
+       that a fault leaves the state from before the faulting instruction:
+       386DX PRM p. 9-2, 386SX PRM chapter 9 (the 386EX manual refers to
+       it), i486 PRM p. 9-2, Pentium manual (1995) vol. 3 p. 14-2 (the
+       P24T manual refers to it), the 1997 Intel Architecture manual vol. 3
+       section 5.3 and the 1999 one p. 5-4, Am386 data book (1992) p. 33,
+       Am486 Software User's Manual p. A-4, AMD-K5 Technical Reference
+       Manual p. 5-12, Cx486SLC and Cx486DLC data sheets p. 2-39, and the
+       instruction restart text of the 6x86, 6x86MX, M II and MediaGX MMX
+       data books. */
+    switch (cpu_s->cpu_type) {
+        case CPU_386DX:
+        case CPU_i486SX:
+        case CPU_Am486SX:
+        case CPU_i486DX:
+        case CPU_Am486DX:
+        case CPU_Am486DXL:
+        case CPU_i486SX_SLENH:
+        case CPU_i486DX_SLENH:
+        case CPU_ENH_Am486DX:
+        case CPU_P24T:
+        case CPU_PENTIUM:
+        case CPU_PENTIUMMMX:
+        case CPU_Cx6x86:
+        case CPU_Cx6x86MX:
+        case CPU_Cx6x86L:
+        case CPU_CxGX1:
+        case CPU_K5:
+        case CPU_5K86:
+        case CPU_PENTIUMPRO:
+        case CPU_PENTIUM2:
+        case CPU_PENTIUM2D:
+            int_frame_fault_restores = 1;
+            break;
+        case CPU_386SX:
+            /* Not the M6117. */
+            int_frame_fault_restores = !is6117;
+            break;
+        case CPU_486SLC:
+        case CPU_486DLC:
+            /* Not the clock-doubled Cx486SRx2 / DRx2 (DIR0 06h / 07h). */
+            int_frame_fault_restores = (cpu_s->cyrix_id <= 0x0001);
+            break;
+        default:
+            int_frame_fault_restores = 0;
+            break;
+    }
+
+    /* A fault in a CALL through a call gate to a more privileged level, after
+       the new CS, stack and CPL are loaded (the parameter copy or a push),
+       puts back the caller's CS, stack and CPL, only on the Intel processors
+       whose own manuals give both the order and that a fault leaves the
+       state from before the instruction: the 80286 PRM (pp. 9-9, 9-10, B-24,
+       7-20), the 386DX PRM (pp. 9-2, 17-43), the i486 PRM (pp. 9-2, 26-47),
+       the Pentium manual (1995) vol. 3 (pp. 14-2, 25-53), the Pentium Pro
+       manual vol. 3 p. 5-4 and the 1999 Intel Architecture manual vol. 2
+       (pp. 3-59, 3-60). Every other processor puts back the selectors
+       alone. */
+    switch (cpu_s->cpu_type) {
+        case CPU_286:
+        case CPU_386SX:
+        case CPU_386DX:
+        case CPU_i486SX:
+        case CPU_i486DX:
+        case CPU_i486SX_SLENH:
+        case CPU_i486DX_SLENH:
+        case CPU_P24T:
+        case CPU_PENTIUM:
+        case CPU_PENTIUMMMX:
+        case CPU_PENTIUMPRO:
+        case CPU_PENTIUM2:
+        case CPU_PENTIUM2D:
+            /* Not the Am386, the M6117 or another maker's 286. */
+            call_gate_fault_restores = !strcmp(cpu_f->manufacturer, "Intel");
+            break;
+        default:
+            call_gate_fault_restores = 0;
+            break;
+    }
+
+    /* Where a far transfer loads the new CS and SS descriptors (and so sets
+       their Accessed bits) among its other steps, only on the processors
+       whose own manuals give the order. The 80286 PRM (pp. B-24, B-49, B-52,
+       B-95), the 386DX PRM (pp. 17-42, 17-74, 17-80, 17-148), the i486 PRM
+       (pp. 26-46, 26-167, 26-175, 26-248), the Am486 Software User's Manual
+       (CALL, INT, IRET, RET) and the Pentium manual (1995, pp. 25-52,
+       25-174, 25-187, 25-272): CS, then SS, both before the pushes of a
+       call gate or an interrupt to an inner level and on RET and IRET to an
+       outer level; a call gate to the same level pushes the return address
+       first. The 1997 Intel Architecture manual vol. 2 (pp. 3-43, 3-223,
+       3-409) and the 1999 one (pp. 3-57, 3-59, 3-60, 3-311, 3-611): SS,
+       then CS, both before the pushes to an inner level; CS, then SS on RET
+       to an outer level; a far CALL to a code segment pushes the return
+       address first. */
+    switch (cpu_s->cpu_type) {
+        case CPU_386SX:
+        case CPU_386DX:
+            /* Not the Am386 or the M6117. */
+            far_load_order = !strcmp(cpu_f->manufacturer, "Intel") ? FAR_LOAD_ORDER_PRM : FAR_LOAD_ORDER_NONE;
+            break;
+        case CPU_286:
+        case CPU_i486SX:
+        case CPU_Am486SX:
+        case CPU_i486DX:
+        case CPU_Am486DX:
+        case CPU_Am486DXL:
+        case CPU_i486SX_SLENH:
+        case CPU_i486DX_SLENH:
+        case CPU_ENH_Am486DX:
+        case CPU_P24T:
+        case CPU_PENTIUM:
+            far_load_order = FAR_LOAD_ORDER_PRM;
+            break;
+        case CPU_PENTIUMMMX:
+        case CPU_PENTIUMPRO:
+        case CPU_PENTIUM2:
+        case CPU_PENTIUM2D:
+            far_load_order = FAR_LOAD_ORDER_IA;
+            break;
+        default:
+            far_load_order = FAR_LOAD_ORDER_NONE;
+            break;
+    }
+#ifdef USE_DYNAREC
+    /* Their entries hold loads made under the previous CPU class and bus */
+    seg_load_cache_flush();
+    cs_load_cache_flush();
+#endif
+
+    /* Whether a task switch that faults after marking the new TSS busy
+       (clearing the old task's Busy bit for a JMP, writing the new TSS's
+       link field for a CALL or an interrupt) marks the new TSS available
+       again. The Pentium Pro manual (1996, vol. 3, 6.3, p. 6-11), the 1997
+       Intel Architecture manual (vol. 3, 6.3, pp. 6-11 and 6-12) and the
+       1999 one (vol. 3, 6.3, pp. 6-11 and 6-12) set the new task's Busy flag
+       only after the point from which the switch completes, and an error
+       before it leaves the processor as it was before the instruction. */
+    switch (cpu_s->cpu_type) {
+        case CPU_PENTIUMMMX:
+        case CPU_PENTIUMPRO:
+        case CPU_PENTIUM2:
+        case CPU_PENTIUM2D:
+            task_busy_undo = 1;
+            break;
+        default:
+            task_busy_undo = 0;
+            break;
+    }
+
+    /* Which kinds of cpl_override write skip the CR0.WP test. The i486 PRM
+       (6.8.3, p. 6-24), the Pentium manual (1995, vol. 3, 12.8.3, p. 12-26)
+       and the Am486 Software User's Manual (A.2.3.8.3, p. A-42) check the
+       descriptor tables, the TSS and the inner stack as accesses at
+       privilege level 0, which WP=1 keeps out of read-only pages; the P24T
+       and Am5x86 sheets defer to those books. The Pentium Pro manual (1996,
+       vol. 3, 4.11.5, p. 4-28) and the 1999 Intel Architecture manual (vol.
+       3, 4.11.5, p. 4-32) list the descriptor tables and the inner stack
+       but not the TSS; the Cx486SLC and Cx486DLC data sheets, the 6x86,
+       6x86MX and M II data books (p. 2-14) and the MediaGX MMX data book
+       (1998, p. 49) have WP=1 fault a write to a read-only page from any
+       privilege level, with nothing on a task switch. On those a task
+       switch's writes, its Busy bits included, keep the exemption. Every
+       other processor keeps every kind exempt. */
+    switch (cpu_s->cpu_type) {
+        case CPU_i486SX:
+        case CPU_Am486SX:
+        case CPU_i486DX:
+        case CPU_Am486DX:
+        case CPU_Am486DXL:
+        case CPU_i486SX_SLENH:
+        case CPU_i486DX_SLENH:
+        case CPU_ENH_Am486DX:
+        case CPU_P24T:
+        case CPU_PENTIUM:
+            cpl_override_wp_exempt = 0;
+            break;
+        case CPU_486SLC:
+        case CPU_486DLC:
+            /* Not the clock-doubled Cx486SRx2 / DRx2 (DIR0 06h / 07h). */
+            cpl_override_wp_exempt = CPL_OVERRIDE_TSS_WRITE | CPL_OVERRIDE_TSS_BUSY;
+            if (cpu_s->cyrix_id > 0x0001)
+                cpl_override_wp_exempt |= CPL_OVERRIDE_ON;
+            break;
+        case CPU_PENTIUMMMX:
+        case CPU_Cx6x86:
+        case CPU_Cx6x86MX:
+        case CPU_Cx6x86L:
+        case CPU_CxGX1:
+        case CPU_PENTIUMPRO:
+        case CPU_PENTIUM2:
+        case CPU_PENTIUM2D:
+            cpl_override_wp_exempt = CPL_OVERRIDE_TSS_WRITE | CPL_OVERRIDE_TSS_BUSY;
+            break;
+        default:
+            cpl_override_wp_exempt = CPL_OVERRIDE_ON | CPL_OVERRIDE_TSS_WRITE | CPL_OVERRIDE_TSS_BUSY;
+            break;
+    }
 
     cpu_isintel = !strcmp(cpu_f->manufacturer, "Intel");
     cpu_iscyrix = !strcmp(cpu_f->manufacturer, "Cyrix") || !strcmp(cpu_f->manufacturer, "ST");
@@ -631,6 +1138,7 @@ cpu_set(void)
     is_p6     = (cpu_isintel && (cpu_s->cpu_type >= CPU_PENTIUMPRO)) || !strcmp(cpu_f->manufacturer, "VIA");
     is_cxsmm  = (!strcmp(cpu_f->manufacturer, "Cyrix") || !strcmp(cpu_f->manufacturer, "ST")) && (cpu_s->cpu_type >= CPU_Cx486S);
     is_cx6x86 = (cpu_s->cpu_type >= CPU_Cx6x86) && (cpu_s->cpu_type <= CPU_Cx6x86L);
+    is_gxm    = (cpu_s->cpu_type == CPU_CxGX1);
 
     /* When an unmasked x87 exception asserts FERR# with CR0.NE clear. A
        coprocessor's ERROR# and the P6 family's FERR#: at the end of the
@@ -682,8 +1190,25 @@ cpu_set(void)
 
     if (cpu_s->rspeed <= 8000000)
         cpu_rom_prefetch_cycles = cpu_mem_prefetch_cycles;
+    else if (is586)
+        cpu_rom_prefetch_cycles = (int) (6.0 * ((double) cpu_s->rspeed / (double) cpu_isa_speed));
     else
-        cpu_rom_prefetch_cycles = cpu_s->rspeed / 1000000;
+        cpu_rom_prefetch_cycles = (int) (8.0 * ((double) cpu_s->rspeed / (double) cpu_isa_speed));
+
+    /* MCA PS/2 boards copy the BIOS ROM to RAM after POST and disable the
+       ROM (PS/2 Model 70 Technical Reference, May 1988, p. 39 of the PDF),
+       so prefetch_run() does not stretch their ROM fetches. */
+    cpu_mca_bus = !!machine_has_bus(machine, MACHINE_BUS_MCA | MACHINE_BUS_MCA32);
+
+    io_delay_multi = 0;
+    if ((machines[machine].init == machine_xt_ibm5550_init) ||
+        (machines[machine].init == machine_xt_ibm5535_init))
+        io_delay = 8;
+    else if (is286) {
+        io_delay = cpu_rom_prefetch_cycles;
+        io_delay_multi = 1;
+    } else
+        io_delay = (int) round(((double) cpu_s->rspeed) / 3000000.0);
 
     cpu_set_isa_pci_div(0);
     cpu_set_pci_speed(0);
@@ -1283,6 +1808,10 @@ cpu_set(void)
         case CPU_i486DX_SLENH:
             cpu_features = CPU_FEATURE_CR4 | CPU_FEATURE_VME;
             cpu_CR4_mask = CR4_VME | CR4_PVI | CR4_VME;
+            /* The Intel486 data books give CR4 only VME and PVI and no #GP for
+               its other bits, so a write to them is dropped: Windows XP sets
+               DE on any processor with VME. */
+            cpu_CR4_ignore = ~cpu_CR4_mask & 0xffffffff;
             fallthrough;
         case CPU_RAPIDCAD:
         case CPU_i486SX:
@@ -1604,11 +2133,27 @@ cpu_set(void)
                     x86_opcodes_df_a16 = ops_fpu_cyrix_686_df_a16;
                     x86_opcodes_df_a32 = ops_fpu_cyrix_686_df_a32;
                 }
+            } else if (cpu_s->cpu_type == CPU_CxGX1) {
+                /* The MediaGX has the Cyrix FTSTP and FNSTSG forms, but no
+                   FCMOVcc or FCOMI (CPUID 8000_0001h, EDX[16] = 0). */
+                if (fpu_softfloat) {
+                    x86_opcodes_d9_a16 = ops_sf_fpu_cyrix_d9_a16;
+                    x86_opcodes_d9_a32 = ops_sf_fpu_cyrix_d9_a32;
+                    x86_opcodes_dd_a16 = ops_sf_fpu_cyrix_dd_a16;
+                    x86_opcodes_dd_a32 = ops_sf_fpu_cyrix_dd_a32;
+                } else {
+                    x86_opcodes_d9_a16 = ops_fpu_cyrix_d9_a16;
+                    x86_opcodes_d9_a32 = ops_fpu_cyrix_d9_a32;
+                    x86_opcodes_dd_a16 = ops_fpu_cyrix_dd_a16;
+                    x86_opcodes_dd_a32 = ops_fpu_cyrix_dd_a32;
+                }
             }
 
 #    ifdef USE_DYNAREC
             if (cpu_s->cpu_type == CPU_Cx6x86MX)
                 x86_setopcodes(ops_386, ops_c6x86mx_0f, dynarec_ops_386, dynarec_ops_c6x86mx_0f);
+            else if (cpu_s->cpu_type == CPU_CxGX1)
+                x86_setopcodes(ops_386, ops_gxm_0f, dynarec_ops_386, dynarec_ops_gxm_0f);
             else if (cpu_s->cpu_type == CPU_Cx6x86L)
                 x86_setopcodes(ops_386, ops_c6x86l_0f, dynarec_ops_386, dynarec_ops_c6x86l_0f);
             else
@@ -1616,6 +2161,8 @@ cpu_set(void)
 #    else
             if (cpu_s->cpu_type == CPU_Cx6x86MX)
                 x86_setopcodes(ops_386, ops_c6x86mx_0f);
+            else if (cpu_s->cpu_type == CPU_CxGX1)
+                x86_setopcodes(ops_386, ops_gxm_0f);
             else if (cpu_s->cpu_type == CPU_Cx6x86L)
                 x86_setopcodes(ops_386, ops_c6x86l_0f);
             else
@@ -1663,12 +2210,15 @@ cpu_set(void)
             cpu_cyrix_alignment = 1;
 
             cpu_features = CPU_FEATURE_RDTSC;
-            if (cpu_s->cpu_type >= CPU_CxGX1)
-                cpu_features |= CPU_FEATURE_MSR | CPU_FEATURE_CR4;
             if (cpu_s->cpu_type == CPU_Cx6x86MX)
-                cpu_features |= CPU_FEATURE_MMX | CPU_FEATURE_CR4;
-            if ((cpu_s->cpu_type >= CPU_CxGX1) || (cpu_s->cpu_type == CPU_Cx6x86MX))
+                cpu_features |= CPU_FEATURE_MSR | CPU_FEATURE_MMX | CPU_FEATURE_CR4;
+            if (cpu_s->cpu_type == CPU_Cx6x86MX)
                 cpu_CR4_mask = CR4_TSD | CR4_DE | CR4_PCE | CR4_PGE;
+            /* The MediaGX MMX's CR4 has TSC (bit 2) alone (Table 3-7). */
+            if (cpu_s->cpu_type == CPU_CxGX1) {
+                cpu_features |= CPU_FEATURE_MSR | CPU_FEATURE_MMX | CPU_FEATURE_CR4;
+                cpu_CR4_mask = CR4_TSD;
+            }
             /* The 6x86L has MOV CR4, with DE its only bit (AN106) */
             if (cpu_s->cpu_type == CPU_Cx6x86L) {
                 cpu_features |= CPU_FEATURE_CR4;
@@ -2035,6 +2585,23 @@ cpu_set_isa_speed(int speed)
     else
         cpu_isa_speed = cpu_busspeed;
 
+    if (cpu_s->rspeed <= 8000000)
+        cpu_rom_prefetch_cycles = cpu_mem_prefetch_cycles;
+    else if (is586)
+        cpu_rom_prefetch_cycles = (int) (6.0 * ((double) cpu_s->rspeed / (double) cpu_isa_speed));
+    else
+        cpu_rom_prefetch_cycles = (int) (8.0 * ((double) cpu_s->rspeed / (double) cpu_isa_speed));
+
+    io_delay_multi = 0;
+    if ((machines[machine].init == machine_xt_ibm5550_init) ||
+        (machines[machine].init == machine_xt_ibm5535_init))
+        io_delay = 8;
+    else if (is286) {
+        io_delay = cpu_rom_prefetch_cycles;
+        io_delay_multi = 1;
+    } else
+        io_delay = (int) round(((double) cpu_s->rspeed) / 3000000.0);
+
     pc_speed_changed();
 
     cpu_log("cpu_set_isa_speed(%d) = %d\n", speed, cpu_isa_speed);
@@ -2126,6 +2693,22 @@ cpu_current_pc(char *bufp)
     return bufp;
 }
 
+/* Part (0-2) of a 48-byte processor name string, NUL padded, as CPUID
+   8000_0002h-8000_0004h return it in EAX, EBX, ECX and EDX. */
+static void
+cpu_cpuid_name(const char *name, int part)
+{
+    char     str[48] = { 0 };
+    uint32_t regs[4];
+
+    strncpy(str, name, sizeof(str));
+    memcpy(regs, &str[part << 4], sizeof(regs));
+    EAX = regs[0];
+    EBX = regs[1];
+    ECX = regs[2];
+    EDX = regs[3];
+}
+
 void
 cpu_CPUID(void)
 {
@@ -2140,6 +2723,8 @@ cpu_CPUID(void)
                 EAX = CPUID;
                 EBX = ECX = 0;
                 EDX       = CPUID_VME;
+                if (fpu_type == FPU_487SX)
+                    EDX |= CPUID_FPU;
             } else
                 EAX = EBX = ECX = EDX = 0;
             break;
@@ -2609,17 +3194,49 @@ cpu_CPUID(void)
             break;
 
         case CPU_CxGX1:
-            if (!EAX) {
-                EAX = 0x00000001;
-                EBX = 0x69727943; /* CyrixInstead */
-                EDX = 0x736e4978;
-                ECX = 0x64616574;
-            } else if (EAX == 1) {
-                EAX = CPUID;
-                EBX = ECX = 0;
-                EDX       = CPUID_FPU | CPUID_DE | CPUID_TSC | CPUID_MSR | CPUID_CMPXCHG8B | CPUID_PGE;
-            } else
-                EAX = EBX = ECX = EDX = 0;
+            /* MediaGX MMX data book, 9.2: two standard levels and five
+               extended ones. */
+            switch (EAX) {
+                case 0x00000000:
+                    EAX = 0x00000002;
+                    EBX = 0x69727943; /* CyrixInstead */
+                    EDX = 0x736e4978;
+                    ECX = 0x64616574;
+                    break;
+                case 0x00000001:
+                    EAX = CPUID;
+                    EBX = ECX = 0;
+                    EDX       = CPUID_FPU | CPUID_TSC | CPUID_MSR | CPUID_CMPXCHG8B | CPUID_CMOV | CPUID_MMX;
+                    break;
+                case 0x00000002:
+                    /* A 32-entry 4-way TLB of 4 KB pages, and a 16 KB 4-way
+                       L1 cache of 16-byte lines; one execution is enough. */
+                    EAX = 0x00007001;
+                    EBX = ECX = 0;
+                    EDX       = 0x00000080;
+                    break;
+                case 0x80000000:
+                    EAX = 0x80000005;
+                    EBX = ECX = EDX = 0;
+                    break;
+                case 0x80000001:
+                    EAX = CPUID;
+                    EBX = ECX = 0;
+                    /* Bit 24: the 6x86MX multimedia extensions. */
+                    EDX = CPUID_FPU | CPUID_TSC | CPUID_MSR | CPUID_CMPXCHG8B | CPUID_CMOV | CPUID_MMX | (1 << 24);
+                    break;
+                case 0x80000002 ... 0x80000004:
+                    cpu_cpuid_name("Cyrix MediaGXtm MMXtm Enhanced", EAX - 0x80000002);
+                    break;
+                case 0x80000005:
+                    EAX = EDX = 0;
+                    EBX       = 0x00007001;
+                    ECX       = 0x00000080;
+                    break;
+                default:
+                    EAX = EBX = ECX = EDX = 0;
+                    break;
+            }
             break;
 
         case CPU_Cx6x86MX:
@@ -2880,6 +3497,22 @@ cpu_ven_reset(void)
     }
 }
 
+/* A read of the TSC through an MSR counts the compiled block's cycles so
+   far, as RDTSC does: they reach the counter only through update_tsc().
+   A due timer run there can reset the CPU; the registers then hold the
+   reset state and the read returns nothing (nonzero). */
+static int
+tsc_msr_sync(void)
+{
+#ifdef USE_DYNAREC
+    if (cpu_use_dynarec) {
+        update_tsc();
+        return x86_was_reset;
+    }
+#endif
+    return 0;
+}
+
 void
 cpu_RDMSR(void)
 {
@@ -2936,6 +3569,8 @@ cpu_RDMSR(void)
                     break;
                 /* Time Stamp Counter */
                 case 0x10:
+                    if (tsc_msr_sync())
+                        break;
                     EAX = tsc & 0xffffffff;
                     EDX = tsc >> 32;
                     break;
@@ -2990,6 +3625,8 @@ cpu_RDMSR(void)
                     break;
                 /* Time Stamp Counter */
                 case 0x10:
+                    if (tsc_msr_sync())
+                        break;
                     EAX = tsc & 0xffffffff;
                     EDX = tsc >> 32;
                     break;
@@ -3022,6 +3659,8 @@ cpu_RDMSR(void)
                     break;
                 /* PERFCTR0 - Performance Counter Register 0 - aliased to TSC */
                 case 0xc1:
+                    if (tsc_msr_sync())
+                        break;
                     EAX = tsc & 0xffffffff;
                     EDX = (tsc >> 32) & 0xff;
                     break;
@@ -3124,6 +3763,8 @@ cpu_RDMSR(void)
                     break;
                 /* Time Stamp Counter */
                 case 0x00000010:
+                    if (tsc_msr_sync())
+                        break;
                     EAX = tsc & 0xffffffff;
                     EDX = tsc >> 32;
                     break;
@@ -3309,6 +3950,8 @@ amd_k_invalid_rdmsr:
                 /* Time Stamp Counter */
                 case 0x00000010:
                 case 0x80000010:
+                    if (tsc_msr_sync())
+                        break;
                     EAX = tsc & 0xffffffff;
                     EDX = tsc >> 32;
                     break;
@@ -3387,9 +4030,24 @@ pentium_invalid_rdmsr:
             cpu_log("RDMSR: ECX = %08X, val = %08X%08X\n", ECX, EDX, EAX);
             break;
 
+        case CPU_CxGX1:
+            /* The MediaGX MMX has the Time Stamp Counter (3.3.3). The AEWIN
+               AW-H602's Award BIOS reads 70000001h at POST with no #GP
+               handler, looking for "Geod": National's GX1 keeps its CPUID
+               vendor string in 70000001h-70000003h, and the BIOS then writes
+               "CyrixInstead" there. Other MSRs do not fault. */
+            if (ECX == 0x10) {
+                EAX = tsc & 0xffffffff;
+                EDX = tsc >> 32;
+            } else if ((ECX >= 0x70000001) && (ECX <= 0x70000003)) {
+                EAX = gxm.vendor_msr[ECX - 0x70000001];
+                EDX = 0x00000000;
+            } else
+                EAX = EDX = 0x00000000;
+            break;
+
         case CPU_Cx6x86:
         case CPU_Cx6x86L:
-        case CPU_CxGX1:
         case CPU_Cx6x86MX:
             switch (ECX) {
                 /* Test Data */
@@ -3406,6 +4064,8 @@ pentium_invalid_rdmsr:
                     break;
                 /* Time Stamp Counter */
                 case 0x10:
+                    if (tsc_msr_sync())
+                        break;
                     EAX = tsc & 0xffffffff;
                     EDX = tsc >> 32;
                     break;
@@ -3441,6 +4101,8 @@ pentium_invalid_rdmsr:
                     break;
                 /* Time Stamp Counter */
                 case 0x10:
+                    if (tsc_msr_sync())
+                        break;
                     EAX = tsc & 0xffffffff;
                     EDX = tsc >> 32;
                     break;
@@ -4263,9 +4925,16 @@ pentium_invalid_wrmsr:
             }
             break;
 
+        case CPU_CxGX1:
+            cpu_log("WRMSR: ECX = %08X, val = %08X%08X\n", ECX, EDX, EAX);
+            if (ECX == 0x10)
+                timer_set_new_tsc(EAX | ((uint64_t) EDX << 32));
+            else if ((ECX >= 0x70000001) && (ECX <= 0x70000003))
+                gxm.vendor_msr[ECX - 0x70000001] = EAX;
+            break;
+
         case CPU_Cx6x86:
         case CPU_Cx6x86L:
-        case CPU_CxGX1:
         case CPU_Cx6x86MX:
             cpu_log("WRMSR: ECX = %08X, val = %08X%08X\n", ECX, EDX, EAX);
             switch (ECX) {
@@ -4566,6 +5235,213 @@ i686_invalid_wrmsr:
     }
 }
 
+/* The MediaGX's configuration registers (MediaGX MMX data book, Table 3-9,
+   with the corrections of its addendum). With MAPEN clear only C1h-CFh, FEh
+   and FFh can be reached; the other indexes go off-chip and read as the bus
+   floats. */
+static void
+gxm_smar_update(void)
+{
+    uint8_t code = arr[0xcf - 0xc4] & 0x0f;
+
+    cyrix.arr[3].base = (arr[0xcd - 0xc4] << 24) | (arr[0xce - 0xc4] << 16) | ((arr[0xcf - 0xc4] & 0xf0) << 8);
+    /* 1111b is 4 KB, as 0001b is. */
+    if (code == 0x0f)
+        code = 0x01;
+    cyrix.arr[3].size = code ? (2048 << code) : 0;
+
+    /* A write to SMAR also sets the header address, at the top of the region
+       (3.11.4). */
+    cyrix.smhr = (uint32_t) (cyrix.arr[3].base + cyrix.arr[3].size) | SMHR_VALID;
+}
+
+/* SMAR, GCR and VGACTL are 00h out of RESET (Table 3-9): no SMM region, and
+   the integrated functions unmapped. The scratchpad and the BLT buffer
+   registers have no defined value. */
+void
+cpu_gxm_reset(void)
+{
+    arr[0xcd - 0xc4] = arr[0xce - 0xc4] = arr[0xcf - 0xc4] = 0x00;
+    cyrix.arr[3].base = 0x00000000;
+    cyrix.arr[3].size = 0;
+    cyrix.smhr        = 0x00000000;
+    gxm.gcr           = 0x00;
+    gxm.vgactl        = 0x00;
+    gxm.pcr           = 0x07;
+    gxm.nested        = 0;
+    gxm.smi_int       = GXM_SMI_NONE;
+    gxm.smi_ext       = 0;
+    gxm.vendor_msr[0] = 0x69727943; /* "Cyri" */
+    gxm.vendor_msr[1] = 0x736e4978; /* "xIns" */
+    gxm.vendor_msr[2] = 0x64616574; /* "tead" */
+    if (gxm.reset)
+        gxm.reset(gxm.priv);
+    if (gxm.gcr_write)
+        gxm.gcr_write(gxm.priv);
+}
+
+static void
+gxm_cfg_write(uint8_t index, uint8_t val)
+{
+    const int mapen   = !!(ccr3 & CCR3_MAPEN);
+    const int smi_ok  = !(ccr3 & CCR3_SMI_LOCK) || in_smm;
+    const int smi_was = cyrix_smi_enabled();
+    uint8_t   old;
+
+
+    switch (index) {
+        case 0x20: /* PCR */
+            if (mapen)
+                gxm.pcr = val & 0x80;
+            break;
+
+        case 0xb0 ... 0xb3: /* SMHR */
+            if (mapen) {
+                const int shift = (index - 0xb0) << 3;
+
+                cyrix.smhr = (cyrix.smhr & ~(0xff << shift)) | (val << shift);
+                cyrix.smhr |= SMHR_VALID;
+            }
+            break;
+
+        case 0xb8: /* GCR */
+            if (mapen) {
+                gxm.gcr = val & 0x0f;
+                if (gxm.gcr_write)
+                    gxm.gcr_write(gxm.priv);
+            }
+            break;
+        case 0xb9: /* VGACTL */
+            if (mapen)
+                gxm.vgactl = val & 0x07;
+            break;
+        case 0xba ... 0xbd: /* VGAM */
+            if (mapen) {
+                const int shift = (index - 0xba) << 3;
+
+                gxm.vgam = (gxm.vgam & ~(0xff << shift)) | (val << shift);
+            }
+            break;
+
+        case 0xc1: /* CCR1 */
+            old = ccr1;
+            if (!smi_ok)
+                val = (val & ~(CCR1_USE_SMI | CCR1_SMAC)) | (ccr1 & (CCR1_USE_SMI | CCR1_SMAC));
+            ccr1 = val & (CCR1_USE_SMI | CCR1_SMAC);
+            if ((old ^ ccr1) & CCR1_SMAC) {
+                if (ccr1 & CCR1_SMAC)
+                    smram_backup_all();
+                smram_recalc_all(!(ccr1 & CCR1_SMAC));
+            }
+            break;
+        case 0xc2: /* CCR2 */
+            ccr2 = val & 0xdc;
+            break;
+        case 0xc3: /* CCR3 */
+            /* SMI_LOCK, once set, is cleared by RESET alone. */
+            if (!smi_ok)
+                val = (val & ~CCR3_NMI_EN) | (ccr3 & CCR3_NMI_EN);
+            ccr3 = (val & 0xfb) | (ccr3 & CCR3_SMI_LOCK);
+            break;
+
+        case 0xcd ... 0xcf: /* SMAR */
+            if (smi_ok) {
+                arr[index - 0xc4] = val;
+                gxm_smar_update();
+            }
+            break;
+
+        case 0xe8: /* CCR4 */
+            if (mapen) {
+                ccr4 = val;
+                CPUID = (val & 0x80) ? cpu_s->cpuid_model : 0;
+                /* An SMI# held off in SMM is taken, nested, once the
+                   handler sets SMI_NEST. */
+                if (in_smm && (ccr4 & CCR4_SMI_NEST) && smi_latched)
+                    smi_line = 1;
+            }
+            break;
+        case 0xeb: /* CCR7 */
+            old  = ccr7;
+            ccr7 = val & 0x05;
+            /* NMI: an NMI on each 0 to 1 (addendum, item 11). */
+            if ((ccr7 & ~old) & 0x04)
+                nmi_raise();
+            break;
+
+        default:
+            break;
+    }
+
+    cpu_gxm_smi_pin_check(smi_was);
+}
+
+static uint8_t
+gxm_cfg_read(uint8_t index)
+{
+    const int mapen = !!(ccr3 & CCR3_MAPEN);
+    uint8_t   ret   = 0xff;
+
+    switch (index) {
+        case 0x20:
+            if (mapen)
+                ret = gxm.pcr;
+            break;
+
+        case 0xb0 ... 0xb3:
+            if (mapen)
+                ret = (cyrix.smhr & SMHR_ADDR_MASK) >> ((index - 0xb0) << 3);
+            break;
+
+        case 0xb8:
+            if (mapen)
+                ret = gxm.gcr;
+            break;
+        case 0xb9:
+            if (mapen)
+                ret = gxm.vgactl;
+            break;
+        case 0xba ... 0xbd:
+            if (mapen)
+                ret = gxm.vgam >> ((index - 0xba) << 3);
+            break;
+
+        case 0xc1:
+            ret = ccr1;
+            break;
+        case 0xc2:
+            ret = ccr2;
+            break;
+        case 0xc3:
+            ret = ccr3;
+            break;
+
+        case 0xcd ... 0xcf:
+            ret = arr[index - 0xc4];
+            break;
+
+        case 0xe8:
+            if (mapen)
+                ret = ccr4;
+            break;
+        case 0xeb:
+            ret = ccr7;
+            break;
+
+        case 0xfe:
+            ret = cpu_s->cyrix_id & 0xff;
+            break;
+        case 0xff:
+            ret = cpu_s->cyrix_id >> 8;
+            break;
+
+        default:
+            break;
+    }
+
+    return ret;
+}
+
 static void
 cpu_write(uint16_t addr, uint8_t val, UNUSED(void *priv))
 {
@@ -4581,6 +5457,8 @@ cpu_write(uint16_t addr, uint8_t val, UNUSED(void *priv))
             nmi = 0;
     } else if ((addr < 0xf1) && !(addr & 1))
         cyrix_addr = val;
+    else if ((addr < 0xf1) && is_gxm)
+        gxm_cfg_write(cyrix_addr, val);
     else if (addr < 0xf1)  switch (cyrix_addr) {
         default:
             /* An index this model doesn't have: ignored, as below C0h (a guest
@@ -4693,6 +5571,8 @@ cpu_read(uint16_t addr, UNUSED(void *priv))
 
     if (addr == 0xf007)
         ret = 0x7f;
+    else if ((addr < 0xf0) && (addr & 1) && is_gxm)
+        ret = gxm_cfg_read(cyrix_addr);
     else if ((addr < 0xf0) && (addr & 1))  switch (cyrix_addr) {
         default:
             /* An index this model doesn't have: FFh, as below C0h (a guest can
@@ -4852,7 +5732,8 @@ cpu_tr_reset(void)
 static uint32_t
 cpu_tr_cache_set_mask(void)
 {
-    return strcmp(cpu_f->internal_name, "idx4") ? 0x7f0 : 0xff0;
+    /* 256 lines on the MediaGX (TR5[11:4], Table 3-16), as on the IDT's. */
+    return (is_gxm || !strcmp(cpu_f->internal_name, "idx4")) ? 0xff0 : 0x7f0;
 }
 
 uint32_t
@@ -4900,7 +5781,9 @@ cpu_tr_write(int reg, uint32_t val)
 
                 case 1:
                     /* Cache write: fill buffer and TR4 tag/valid into the entry. */
-                    tr_cache_tag[set][ent] = _tr[4] & 0xfffffc00;
+                    /* The MediaGX keeps the four dirty bits too (TR4[6:3]),
+                       written as they are given. */
+                    tr_cache_tag[set][ent] = _tr[4] & (is_gxm ? 0xfffff478 : 0xfffffc00);
                     memcpy(tr_cache_data[set][ent], tr_cache_fill_buf, sizeof(tr_cache_fill_buf));
 
                     /* A valid line is returned on reads of its address, which
@@ -4919,9 +5802,15 @@ cpu_tr_write(int reg, uint32_t val)
                      /* Cache read: the entry into the read buffer, and its tag, its0
                        valid bit, and the valid bits of the whole set into TR4.
                        The LRU bits (9-7) are not modelled and read as 0. */
-                    for (int i = 0; i < 4; i++)
-                        valid |= ((tr_cache_tag[set][i] >> 10) & 1) << i;
-                    _tr[4] = tr_cache_tag[set][ent] | (valid << 3);
+                    if (is_gxm)
+                        /* Tag, valid and dirty bits of the entry; the LRU
+                           bits (9-7) read as 0, as above. */
+                        _tr[4] = tr_cache_tag[set][ent];
+                    else {
+                        for (int i = 0; i < 4; i++)
+                            valid |= ((tr_cache_tag[set][i] >> 10) & 1) << i;
+                        _tr[4] = tr_cache_tag[set][ent] | (valid << 3);
+                    }
                     memcpy(tr_cache_read_buf, tr_cache_data[set][ent], sizeof(tr_cache_read_buf));
                     break;
 

@@ -45,6 +45,7 @@
 #include <86box/hdc.h>
 #include <86box/hdc_ide.h>
 #include <86box/hdd.h>
+#include <86box/lpt.h>
 #include <86box/sound.h>
 #include <86box/rdisk.h>
 #include <86box/thread.h>
@@ -70,6 +71,9 @@
 #define MC_ERR    0x20 /* Media change */
 #define UNC_ERR   0x40 /* Uncorrectable data error */
 #define BBK_ERR   0x80 /* Bad block mark detected */
+/* Removable media (ATA-4 names), sharing bits with the ones above. */
+#define NM_ERR    0x02 /* No media */
+#define WP_ERR    0x40 /* Write protected */
 
 /* ATA Commands */
 #define WIN_NOP                        0x00
@@ -85,6 +89,11 @@
 #define WIN_SEEK                       0x70
 #define WIN_DRIVE_DIAGNOSTICS          0x90 /* Execute Drive Diagnostics */
 #define WIN_SPECIFY                    0x91 /* Initialize Drive Parameters */
+#define WIN_CFA_STANDBYNOW             0x94
+#define WIN_CFA_IDLENOW                0x95
+#define WIN_CFA_STANDBY                0x96
+#define WIN_CFA_IDLE                   0x97
+#define WIN_CFA_CHECKPOWERMODE         0x98
 #define WIN_PACKETCMD                  0xa0 /* Send a packet command. */
 #define WIN_PIDENTIFY                  0xa1 /* Identify ATAPI device */
 #define WIN_READ_MULTIPLE              0xc4
@@ -96,13 +105,22 @@
 #define WIN_WRITE_DMA_ALT              0xcb
 #define WIN_STANDBYNOW1                0xe0
 #define WIN_IDLENOW1                   0xe1
+#define WIN_CFA_SETSTANDBY             0xe2
 #define WIN_SETIDLE1                   0xe3
 #define WIN_CHECKPOWERMODE1            0xe5
 #define WIN_SLEEP1                     0xe6
+#define WIN_GET_MEDIA_STATUS           0xda
+#define WIN_ACK_MEDIA_CHANGE           0xdb /* ATA-1 */
+#define WIN_POST_BOOT                  0xdc /* ATA-1 */
+#define WIN_PRE_BOOT                   0xdd /* ATA-1 */
+#define WIN_DOOR_LOCK                  0xde
+#define WIN_DOOR_UNLOCK                0xdf
+#define WIN_MEDIA_EJECT                0xed
 #define WIN_FLUSH_CACHE                0xe7
 #define WIN_IDENTIFY                   0xec /* Ask drive to identify itself */
 #define WIN_SET_FEATURES               0xef
 #define WIN_READ_NATIVE_MAX            0xf8
+#define WIN_SYQUEST_WRITE_PROTECT      0xc0 /* SyQuest; CFA ERASE elsewhere */
 #define WIN_INVALID                    0xff
 
 #define FEATURE_SET_TRANSFER_MODE      0x03
@@ -115,7 +133,8 @@
 
 #define IDE_TIME                       10.0
 #define IDE_TURBO_SPEED                10000.0
-#define IDE_TURBO_DMA_MIN              10.0
+#define IDE_TURBO_MIN_TIME             10.0
+#define IDE_CF_MAX_MULTIPLE            16
 
 #define IDE_ATAPI_IS_EARLY             ide->sc->pad0
 
@@ -139,11 +158,33 @@ typedef struct ide_board_t {
     int        force_ata3;
     int        turbo_mapped;
 
+    /* Optional controller-local PIO data-port wait, in nanoseconds per 16-bit word. */
+    double     pio_wait_ns;
+
+    /* Optional controller-local gap for ordinary single-sector PIO commands. */
+    double     single_sector_gap_ns;
+
     pc_timer_t timer;
 
     ide_t     *ide[2];
     ide_bm_t  *bm;
+
+    /* A parallel port bridge: INTRQ goes to it instead of the PIC. */
+    void     (*lpt_irq)(int set, void *priv);
+    void      *lpt_priv;
 } ide_board_t;
+
+struct ide_cf_t {
+    ide_board_t board;
+    ide_t       drive[2];
+    ide_tf_t    taskfile[2];
+    FILE       *image;
+    uint32_t    sectors;
+    int         wp;
+    char        serial[13];
+    void      (*irq)(int level, void *priv);
+    void       *priv;
+};
 
 typedef struct mcide_t {
     uint8_t    pos_regs[8];
@@ -152,6 +193,62 @@ typedef struct mcide_t {
 } mcide_t;
 
 ide_board_t *ide_boards[IDE_BUS_MAX] = { 0 };
+static int   ide_lpt_port[IDE_BUS_MAX]; /* LPT port + 1 of a parallel port bridge's board */
+
+static inline ide_board_t *
+ide_drive_board(const ide_t *ide)
+{
+    return ide->cf ? &ide->cf->board : ide_boards[ide->board];
+}
+
+/* CPU clock in Hz, maintained by the core. */
+extern double cpuclock;
+
+/* Convert controller-local nanosecond delays to CPU cycles, preserving
+ * the rounding used by the calibrated QD6500A transfer timing. */
+static inline void
+ide_controller_wait_ns(double duration_ns)
+{
+    if ((duration_ns <= 0.0) || (cpuclock <= 0.0))
+        return;
+
+    const int wait_cycles = (int) (((duration_ns * cpuclock) / 1000000000.0) + 0.5);
+    if (wait_cycles > 0)
+        cycles -= wait_cycles;
+}
+
+static inline void
+ide_controller_pio_wait(const ide_board_t *dev, int words)
+{
+    if ((dev == NULL) || (dev->pio_wait_ns <= 0.0) || (words <= 0))
+        return;
+
+    ide_controller_wait_ns(dev->pio_wait_ns * (double) words);
+}
+
+static inline void
+ide_controller_single_sector_gap(const ide_t *ide)
+{
+    const ide_board_t *dev;
+
+    if ((ide == NULL) || (ide->board < 0) || (ide->board >= IDE_BUS_MAX))
+        return;
+
+    dev = ide_drive_board(ide);
+    if ((dev == NULL) || (dev->single_sector_gap_ns <= 0.0))
+        return;
+
+    /* READ/WRITE MULTIPLE amortise this controller setup over a block. */
+    if ((ide->command == WIN_READ_MULTIPLE) || (ide->command == WIN_WRITE_MULTIPLE))
+        return;
+
+    if ((ide->command != WIN_READ) && (ide->command != WIN_READ_NORETRY) &&
+        (ide->command != WIN_WRITE) && (ide->command != WIN_WRITE_NORETRY))
+        return;
+
+    ide_controller_wait_ns(dev->single_sector_gap_ns);
+}
+
 
 static uint8_t ide_ter_pnp_rom[] = {
     /* BOX0001, serial 0, dummy checksum (filled in by isapnp_add_card) */
@@ -289,7 +386,7 @@ ide_async_read_init(ide_t *ide)
 {
     ide_async_read_t *state;
 
-    if ((ide == NULL) || (ide->channel < 0) || (ide->channel >= IDE_NUM))
+    if ((ide == NULL) || ide->cf || (ide->channel < 0) || (ide->channel >= IDE_NUM))
         return;
 
     state = &ide_async_reads[ide->channel];
@@ -309,7 +406,7 @@ ide_async_read_start(ide_t *ide, uint32_t sector, uint32_t count)
 {
     ide_async_read_t *state;
 
-    if ((ide == NULL) || (ide->channel < 0) || (ide->channel >= IDE_NUM))
+    if ((ide == NULL) || ide->cf || (ide->channel < 0) || (ide->channel >= IDE_NUM))
         return;
 
     state = &ide_async_reads[ide->channel];
@@ -330,7 +427,7 @@ ide_async_read_finish(ide_t *ide, int *result)
 {
     ide_async_read_t *state;
 
-    if ((ide == NULL) || (ide->channel < 0) || (ide->channel >= IDE_NUM))
+    if ((ide == NULL) || ide->cf || (ide->channel < 0) || (ide->channel >= IDE_NUM))
         return 0;
 
     state = &ide_async_reads[ide->channel];
@@ -386,6 +483,8 @@ ide_wait_for_async_reads(void)
 
 static void ide_atapi_callback(ide_t *ide);
 static void ide_callback(void *priv);
+static void ide_board_callback(void *priv);
+static void ide_drive_setup(ide_t *dev);
 
 #ifdef ENABLE_IDE_LOG
 int ide_do_log = ENABLE_IDE_LOG;
@@ -548,8 +647,8 @@ ide_dma_wait_time(double seek_time, double xfer_time)
     double wait_time = (seek_time > xfer_time) ? seek_time : xfer_time;
 
     /* Leaves the guest some idle time, otherwise back-to-back commands slow down emulation. */
-    if (ide_turbo && (wait_time < IDE_TURBO_DMA_MIN))
-        wait_time = IDE_TURBO_DMA_MIN;
+    if (ide_turbo && (wait_time < IDE_TURBO_MIN_TIME))
+        wait_time = IDE_TURBO_MIN_TIME;
 
     return wait_time;
 }
@@ -583,19 +682,25 @@ ide_irq_update(ide_board_t *dev, UNUSED(int log))
         ide_log("IDE %i: IRQ update (%i)\n", dev->cur_dev >> 1, dev->irq);
 #endif
 
-    ide = ide_drives[dev->cur_dev];
-    set = !(ide_boards[ide->board]->devctl & 2) && ide->irqstat;
+    ide = dev->ide[dev->cur_dev & 1];
+    set = !(dev->devctl & 2) && ide->irqstat;
 
-    if (!dev->force_ata3 && dev->bm && dev->bm->set_irq)
+    if (ide->cf)
+        ide->cf->irq(set, ide->cf->priv);
+    else if (!dev->force_ata3 && dev->bm && dev->bm->set_irq)
         dev->bm->set_irq(set << 2, dev->bm->priv);
-    else if (ide_boards[ide->board]->irq != -1)
+    else if (dev->lpt_irq != NULL)
+        dev->lpt_irq(set, dev->lpt_priv);
+    else if (dev->irq != -1)
         picint_common(1 << dev->irq, PIC_IRQ_EDGE, set, NULL);
 }
 
 void
 ide_irq(ide_t *ide, int set, int log)
 {
-    if (ide_boards[ide->board] == NULL)
+    ide_board_t *board = ide_drive_board(ide);
+
+    if (board == NULL)
         return;
 
 #if defined(ENABLE_IDE_LOG) && (ENABLE_IDE_LOG == 2)
@@ -608,7 +713,7 @@ ide_irq(ide_t *ide, int set, int log)
         ide->service = 1;
 
     if (ide->selected)
-        ide_irq_update(ide_boards[ide->board], log);
+        ide_irq_update(board, log);
 }
 
 /**
@@ -665,7 +770,7 @@ ide_is_ata4(const ide_board_t *board)
 static int
 ide_get_max(const ide_t *ide, const int type)
 {
-    const int       ata_4     = ide_is_ata4(ide_boards[ide->board]);
+    const int       ata_4     = ide_is_ata4(ide_drive_board(ide));
     const int       max[2][4] =
     // clang-format off
     {
@@ -696,7 +801,7 @@ ide_get_max(const ide_t *ide, const int type)
 static int
 ide_get_timings(const ide_t *ide, const int type)
 {
-    const int       ata_4         = ide_is_ata4(ide_boards[ide->board]);
+    const int       ata_4         = ide_is_ata4(ide_drive_board(ide));
     const int       timings[2][3] = { { 0, 240, 180 }, { 120, 120, 120 } };
     int             ret;
 
@@ -772,8 +877,8 @@ ide_hd_identify(const ide_t *ide)
         ide_padstr((char *) (ide->buffer + 27), model, 40);
     } else
         ide_padstr((char *) (ide->buffer + 27), device_identify, 40);
-    /* Fixed drive */
-    ide->buffer[0]  = (1 << 6);
+    /* Fixed drive, or removable cartridge drive */
+    ide->buffer[0]  = ide->removable ? (1 << 7) : (1 << 6);
     /* Buffer type */
     ide->buffer[20] = 3;
     /* Buffer size */
@@ -849,6 +954,33 @@ ide_hd_identify(const ide_t *ide)
 }
 
 static void
+ide_cf_identify(const ide_t *ide)
+{
+    const uint32_t sectors = ide->cf->sectors;
+    const uint32_t cyl = sectors / (ide->cfg_hpc * ide->cfg_spt);
+    const uint32_t chs = (cyl > 16383 ? 16383 : cyl) * ide->cfg_hpc * ide->cfg_spt;
+
+    ide->buffer[0]  = 0x848a;
+    ide->buffer[1]  = ide->tracks;
+    ide->buffer[3]  = ide->hpc;
+    ide->buffer[6]  = ide->spt;
+    ide_padstr((char *) (ide->buffer + 10), ide->cf->serial, 20);
+    ide_padstr((char *) (ide->buffer + 23), "1.0", 8);
+    ide_padstr((char *) (ide->buffer + 27), "86Box CompactFlash", 40);
+    ide->buffer[47] = 0x8000 | IDE_CF_MAX_MULTIPLE;
+    ide->buffer[49] = 0x0200; /* LBA */
+    ide->buffer[53] = 1;      /* current CHS is valid */
+    ide->buffer[54] = cyl > 16383 ? 16383 : cyl;
+    ide->buffer[55] = ide->cfg_hpc;
+    ide->buffer[56] = ide->cfg_spt;
+    ide->buffer[57] = chs & 0xffff;
+    ide->buffer[58] = chs >> 16;
+    ide->buffer[59] = ide->blocksize | 0x100;
+    ide->buffer[60] = sectors & 0xffff;
+    ide->buffer[61] = sectors >> 16;
+}
+
+static void
 ide_identify(ide_t *ide)
 {
     int          d;
@@ -857,15 +989,18 @@ ide_identify(ide_t *ide)
     int          max_sdma;
     int          max_mdma;
     int          max_udma;
-    const ide_t *ide_other = ide_drives[ide->channel ^ 1];
-    ide_bm_t *bm = ide_boards[ide->board]->bm;
+    const ide_board_t *board = ide_drive_board(ide);
+    const ide_t *ide_other = board->ide[(ide->channel ^ 1) & 1];
+    ide_bm_t *bm = board->bm;
 
     ide_log("IDE IDENTIFY or IDENTIFY PACKET DEVICE on board %i (channel %i)\n", ide->board, ide->channel);
 
     memset(ide->buffer, 0, 512);
 
     if (ide->type == IDE_ATAPI)
-        ide->identify((const ide_t *) ide, !IDE_ATAPI_IS_EARLY && !ide_boards[ide->board]->force_ata3 && (bm != NULL));
+        ide->identify((const ide_t *) ide, !IDE_ATAPI_IS_EARLY && !board->force_ata3 && (bm != NULL));
+    else if (ide->cf)
+        ide_cf_identify(ide);
     else if (ide->type == IDE_HDD)
         ide_hd_identify(ide);
     else {
@@ -884,7 +1019,7 @@ ide_identify(ide_t *ide)
     ide_log("IDE %i: max_pio = %i, max_sdma = %i, max_mdma = %i, max_udma = %i\n",
             ide->channel, max_pio, max_sdma, max_mdma, max_udma);
 
-    if (ide_boards[ide->board]->bit32)
+    if (board->bit32)
         ide->buffer[48] |= 1; /*Dword transfers supported*/
     ide->buffer[51] = ((max_pio > 2) ? 2 : max_pio) << 8;
     ide->buffer[53] &= 0xfff9;
@@ -995,13 +1130,63 @@ ide_get_last_sector(ide_t *ide)
     }
 }
 
+static int
+ide_sector_range_invalid(ide_t *ide)
+{
+    if (ide->cf && !ide->tf->lba &&
+        (!ide->tf->sector || (ide->tf->sector > ide->cfg_spt) || (ide->tf->head >= ide->cfg_hpc)))
+        return 1;
+
+    if (!ide->tf->lba && (ide->cfg_spt == 0))
+        return 1;
+
+    if (!ide->cf)
+        return (ide_get_sector(ide) > hdd_image_get_last_sector(ide->hdd_num)) ||
+               (ide_get_last_sector(ide) > hdd_image_get_last_sector(ide->hdd_num));
+
+    return (ide_get_sector(ide) >= ide->cf->sectors) || (ide_get_last_sector(ide) >= ide->cf->sectors);
+}
+
+static int
+ide_read_sectors(ide_t *ide, uint32_t sector, uint32_t count, uint8_t *buffer)
+{
+    if (!ide->cf)
+        return hdd_image_read(ide->hdd_num, sector, count, buffer);
+
+    FILE *image = ide->cf->image;
+    return (fseeko64(image, (off64_t) sector * 512, SEEK_SET) == 0 &&
+            fread(buffer, 512, count, image) == count) ? 0 : -1;
+}
+
+static int
+ide_write_sectors(ide_t *ide, uint32_t sector, uint32_t count, uint8_t *buffer)
+{
+    if (!ide->cf)
+        return hdd_image_write(ide->hdd_num, sector, count, buffer);
+
+    FILE *image = ide->cf->image;
+    return (!ide->cf->wp && fseeko64(image, (off64_t) sector * 512, SEEK_SET) == 0 &&
+            fwrite(buffer, 512, count, image) == count && fflush(image) == 0) ? 0 : -1;
+}
+
+static void
+ide_disk_activity(const ide_t *ide, int write, int active)
+{
+    if (ide->cf)
+        return;
+    if (write)
+        ui_sb_update_icon_write(SB_HDD | hdd[ide->hdd_num].bus_type, active);
+    else
+        ui_sb_update_icon(SB_HDD | hdd[ide->hdd_num].bus_type, active);
+}
+
 static void
 ide_async_read_start_current(ide_t *ide)
 {
     uint32_t count;
     off64_t  sector;
 
-    if ((ide == NULL) || (ide->type != IDE_HDD) ||
+    if ((ide == NULL) || ide->cf || (ide->type != IDE_HDD) ||
         ((!ide->tf->lba) && (ide->cfg_spt == 0)) ||
         ((ide->command == WIN_READ_MULTIPLE) && (ide->blocksize == 0)))
         return;
@@ -1103,6 +1288,11 @@ ide_set_features(ide_t *ide)
     features_data = ide->tf->secount;
 
     ide_log("IDE %02X: Set features: %02X, %02X\n", ide->channel, features, features_data);
+
+    /* CF accepts byte-wide PIO and always writes through to the image. */
+    if (ide->cf && ((features == 0x01) || (features == 0x81) ||
+                    (features == 0x02) || (features == 0x82)))
+        return 1;
 
     switch (features) {
         case FEATURE_SET_TRANSFER_MODE: /* Set transfer mode. */
@@ -1216,6 +1406,7 @@ ide_zero(int d)
     dev->type                          = IDE_NONE;
     dev->hdd_num                       = -1;
     dev->is_jride                      = 0;
+    dev->removable                     = 0;
     dev->tf->atastat                   = DRDY_STAT | DSC_STAT;
     dev->service                       = 0;
     dev->board                         = d >> 1;
@@ -1250,6 +1441,32 @@ ide_atapi_attach(ide_t *ide)
         ide->tf->atastat = 0;
 }
 
+/*
+   Attach an ATA removable cartridge drive (see rdisk.c) to channel ch, using
+   the reserved hard disk slot hdd_num for its geometry. Returns 0 if the
+   channel does not exist or is taken.
+ */
+int
+ide_ata_removable_attach(int ch, int hdd_num)
+{
+    ide_t *ide = ide_get_drive(ch);
+
+    if ((ide == NULL) || (ide->type != IDE_NONE) || !HDD_IS_RDISK_SLOT(hdd_num))
+        return 0;
+
+    ide->spt       = ide->cfg_spt = hdd[hdd_num].spt;
+    ide->hpc       = ide->cfg_hpc = hdd[hdd_num].hpc;
+    ide->tracks    = hdd[hdd_num].tracks;
+    ide->type      = IDE_HDD;
+    ide->hdd_num   = hdd_num;
+    ide->removable = 1;
+    if (ide->sector_buffer == NULL)
+        ide->sector_buffer = (uint8_t *) calloc(1, 256 * 512);
+
+    ide_drive_setup(ide);
+    return 1;
+}
+
 void
 ide_set_callback(ide_t *ide, double callback)
 {
@@ -1262,17 +1479,18 @@ ide_set_callback(ide_t *ide, double callback)
 
     if (callback == 0.0)
         timer_stop(&ide->timer);
-    else
+    else {
+        /* Turbo can shrink delays to a fraction of a microsecond, which raises the
+           IRQ before the guest has finished issuing the command or its handler. */
+        if (ide_turbo && (callback < IDE_TURBO_MIN_TIME))
+            callback = IDE_TURBO_MIN_TIME;
         timer_on_auto(&ide->timer, callback);
+    }
 }
 
-void
-ide_set_board_callback(uint8_t board, double callback)
+static void
+ide_board_schedule(ide_board_t *dev, double callback)
 {
-    ide_board_t *dev = ide_boards[board];
-
-    ide_log("ide_set_board_callback(%i)\n", board);
-
     if (dev == NULL) {
         ide_log("Set board callback failed\n");
         return;
@@ -1282,6 +1500,12 @@ ide_set_board_callback(uint8_t board, double callback)
         timer_stop(&dev->timer);
     else
         timer_on_auto(&dev->timer, callback);
+}
+
+void
+ide_set_board_callback(uint8_t board, double callback)
+{
+    ide_board_schedule(ide_boards[board], callback);
 }
 
 static void
@@ -1424,6 +1648,8 @@ ide_atapi_callback(ide_t *ide)
                                   ide->sc->block_len,
                                   ide->sc->sector_len * ide->sc->block_len,
                                   1, bm->priv);
+
+                    ide_log("PHASE_DATA_OUT_DMA: ret = %i (%08X, %i, %i)\n", ret, ide->sc->buffer_pos, ide->sc->block_len, ide->sc->sector_len);
 
                     if (ret & 1) {
                         if (ide->write != NULL)
@@ -1635,9 +1861,14 @@ ide_atapi_packet_write(ide_t *ide, const uint16_t val)
 }
 
 static void
-ide_write_data(ide_t *ide, const uint16_t val)
+ide_write_data_width(ide_t *ide, const uint16_t val, unsigned width)
 {
     uint16_t *idebufferw = ide->buffer;
+
+    if (ide->cf && (!(ide->tf->atastat & DRQ_STAT) ||
+        ((ide->command != WIN_WRITE) && (ide->command != WIN_WRITE_NORETRY) &&
+         (ide->command != WIN_WRITE_MULTIPLE))))
+        return;
 
     if ((ide->type != IDE_NONE) && !(ide->type & IDE_SHADOW) &&
         ide->buffer && (ide->command != WIN_INVALID)) {
@@ -1647,12 +1878,23 @@ ide_write_data(ide_t *ide, const uint16_t val)
             else
                 ide->tf->pos = 0;
         } else {
-            idebufferw[ide->tf->pos >> 1] = val & 0xffff;
-            ide->tf->pos += 2;
+            if (width == 1) {
+                const unsigned shift = (ide->tf->pos & 1) * 8;
+                const uint16_t mask  = 0xff << shift;
+                uint16_t      *word  = &idebufferw[ide->tf->pos >> 1];
+                *word = (*word & ~mask) | ((val << shift) & mask);
+            } else
+                idebufferw[ide->tf->pos >> 1] = val;
+            ide->tf->pos += width;
 
             if (ide->tf->pos >= 512) {
+                ide_controller_single_sector_gap(ide);
                 ide->tf->pos     = 0;
                 ide->tf->atastat = BSY_STAT;
+                if (ide->cf) {
+                    ide_callback(ide);
+                    return;
+                }
                 const double seek_time = ide_timing_write(&hdd[ide->hdd_num], ide_get_sector(ide), 1);
                 const double xfer_time = ide_get_xfer_time(ide, 512);
                 const double wait_time = seek_time + xfer_time;
@@ -1674,6 +1916,16 @@ ide_write_data(ide_t *ide, const uint16_t val)
     }
 }
 
+static void
+ide_write_data(ide_t *ide, uint16_t val)
+{
+    if (ide->cf && (ide->tf->pos & 1)) {
+        ide_write_data_width(ide, val, 1);
+        ide_write_data_width(ide, val >> 8, 1);
+    } else
+        ide_write_data_width(ide, val, 2);
+}
+
 static ide_t *
 ide_get_current_device(void *priv)
 {
@@ -1682,7 +1934,7 @@ ide_get_current_device(void *priv)
     if (dev == NULL)
         return NULL;
 
-    return ide_drives[dev->cur_dev];
+    return dev->ide[dev->cur_dev & 1];
 }
 
 uint8_t *
@@ -1721,7 +1973,7 @@ ide_writew(uint16_t addr, uint16_t val, void *priv)
     int    ch;
 
     ch  = dev->cur_dev;
-    ide = ide_drives[ch];
+    ide = dev->ide[ch & 1];
 
 #if defined(ENABLE_IDE_LOG) && (ENABLE_IDE_LOG == 2)
     ide_log("[%04X:%08X] ide_writew(%04X, %04X, %08X)\n", CS, cpu_state.pc, addr, val, priv);
@@ -1734,6 +1986,7 @@ ide_writew(uint16_t addr, uint16_t val, void *priv)
 
     switch (addr) {
         case 0x0: /* Data */
+            ide_controller_pio_wait(dev, 1);
             ide_write_data(ide, val);
             break;
         case 0x7:
@@ -1755,7 +2008,7 @@ ide_writel(uint16_t addr, uint32_t val, void *priv)
     int    ch;
 
     ch  = dev->cur_dev;
-    ide = ide_drives[ch];
+    ide = dev->ide[ch & 1];
 
 #if defined(ENABLE_IDE_LOG) && (ENABLE_IDE_LOG == 2)
     ide_log("[%04X:%08X] ide_writel(%04X, %08X, %08X)\n", CS, cpu_state.pc, addr, val, priv);
@@ -1768,6 +2021,7 @@ ide_writel(uint16_t addr, uint32_t val, void *priv)
 
     switch (addr) {
         case 0x0: /* Data */
+            ide_controller_pio_wait(dev, dev->bit32 ? 2 : 1);
             ide_write_data(ide, val & 0xffff);
             if (dev->bit32)
                 ide_write_data(ide, val >> 16);
@@ -1791,6 +2045,14 @@ dev_reset(ide_t *ide)
     ide_async_read_discard(ide);
     ide_set_signature(ide);
 
+    if (ide->cf) {
+        ide->tf->pos = 0;
+        ide->tf->drvsel = 0;
+        ide->lba_addr = 0;
+        ide->command = WIN_INVALID;
+        ide_irq_lower(ide);
+    }
+
     if ((ide->type == IDE_ATAPI) && ide->stop)
         ide->stop(ide->sc);
 }
@@ -1806,8 +2068,8 @@ ide_write_devctl(UNUSED(uint16_t addr), uint8_t val, void *priv)
     uint8_t old;
 
     ch        = dev->cur_dev;
-    ide       = ide_drives[ch];
-    ide_other = ide_drives[ch ^ 1];
+    ide       = dev->ide[ch & 1];
+    ide_other = dev->ide[(ch ^ 1) & 1];
 
     ide_log("[%04X:%08X] ide_write_devctl(%04X, %02X, %08X)\n", CS, cpu_state.pc, addr, val, priv);
 
@@ -1858,22 +2120,25 @@ ide_write_devctl(UNUSED(uint16_t addr), uint8_t val, void *priv)
         ide_set_callback(ide, 0.0);
         ide_set_callback(ide_other, 0.0);
 
-        ide_set_board_callback(ide->board, 1000.4); /* 1 ms + 400 ns, per the specification */
+        if (ide->cf)
+            ide_board_callback(dev);
+        else
+            ide_board_schedule(dev, 1000.4); /* 1 ms + 400 ns, per the specification */
 
         dev->cur_dev &= ~1;
         ch = dev->cur_dev;
 
-        ide           = ide_drives[ch];
+        ide           = dev->ide[ch & 1];
         ide->selected = 1;
 
-        ide_other           = ide_drives[ch ^ 1];
+        ide_other           = dev->ide[(ch ^ 1) & 1];
         ide_other->selected = 0;
     }
 
     old         = dev->devctl;
     dev->devctl = val;
-    if (!(val & 0x02) && (old & 0x02))
-        ide_irq_update(ide_boards[ide->board], 1);
+    if ((dev->ide[0]->cf && ((val ^ old) & 0x02)) || (!(val & 0x02) && (old & 0x02)))
+        ide_irq_update(dev, 1);
 }
 
 static void
@@ -1896,6 +2161,98 @@ ide_reset_registers(ide_t *ide)
     ide_set_callback(ide, 0.0);
 }
 
+/*
+   The removable-media part of an ATA cartridge drive (SyQuest EZ135,
+   EZFlyer): the ATA-1 door lock, unlock, media change acknowledge and boot
+   hints, the later media eject and media status, and the errors of the
+   commands that touch the medium. Returns 1 when the command is complete
+   here.
+ */
+static int
+ide_ata_removable_command(ide_t *ide, const uint8_t val)
+{
+    const int slot  = ide->hdd_num - HDD_NUM;
+    uint8_t   err   = 0x00;
+    int       write = 0;
+
+    switch (val) {
+        case WIN_DOOR_LOCK:
+        case WIN_DOOR_UNLOCK:
+            if (!rdisk_ata_media_present(slot))
+                err = NM_ERR;
+            else
+                rdisk_ata_lock(slot, val == WIN_DOOR_LOCK);
+            break;
+
+        case WIN_MEDIA_EJECT:
+            if (rdisk_ata_eject(slot) < 0)
+                err = ABRT_ERR;
+            break;
+
+        case WIN_GET_MEDIA_STATUS:
+            if (!rdisk_ata_media_present(slot))
+                err = NM_ERR;
+            else {
+                if (rdisk_ata_take_media_change(slot))
+                    err |= MC_ERR;
+                if (rdisk_ata_write_protected(slot))
+                    err |= WP_ERR;
+            }
+            break;
+
+        case WIN_ACK_MEDIA_CHANGE:
+            (void) rdisk_ata_take_media_change(slot);
+            break;
+
+        case WIN_SYQUEST_WRITE_PROTECT:
+            if (!rdisk_ata_media_present(slot))
+                err = NM_ERR;
+            else if (rdisk_ata_soft_protect(slot, ide->tf->cylprecomp) < 0)
+                err = ABRT_ERR;
+            break;
+
+        /* ATA-1 boot hints; SQATDRVR.SYS sends post-boot once it is loaded. */
+        case WIN_POST_BOOT:
+        case WIN_PRE_BOOT:
+            break;
+
+        case WIN_WRITE:
+        case WIN_WRITE_NORETRY:
+        case WIN_WRITE_MULTIPLE:
+        case WIN_WRITE_DMA:
+        case WIN_WRITE_DMA_ALT:
+        case WIN_FORMAT:
+            write = 1;
+            fallthrough;
+        case WIN_RECAL ... 0x1f:
+        case WIN_READ:
+        case WIN_READ_NORETRY:
+        case WIN_READ_MULTIPLE:
+        case WIN_READ_DMA:
+        case WIN_READ_DMA_ALT:
+        case WIN_VERIFY:
+        case WIN_VERIFY_ONCE:
+        case WIN_SEEK ... 0x7f:
+            if (!rdisk_ata_media_present(slot))
+                err = NM_ERR;
+            else if (rdisk_ata_take_media_change(slot))
+                err = MC_ERR;
+            else if (write && rdisk_ata_write_protected(slot))
+                err = WP_ERR | ABRT_ERR;
+            else
+                return 0;
+            break;
+
+        default:
+            return 0;
+    }
+
+    ide->tf->atastat = DRDY_STAT | DSC_STAT | (err ? ERR_STAT : 0x00);
+    ide->tf->error   = err;
+    ide_irq_raise(ide);
+    return 1;
+}
+
 void
 ide_writeb(uint16_t addr, uint8_t val, void *priv)
 {
@@ -1908,8 +2265,8 @@ ide_writeb(uint16_t addr, uint8_t val, void *priv)
     int    prev;
 
     ch        = dev->cur_dev;
-    ide       = ide_drives[ch];
-    ide_other = ide_drives[ch ^ 1];
+    ide       = dev->ide[ch & 1];
+    ide_other = dev->ide[(ch ^ 1) & 1];
     prev      = ide->command;
 
     ide_log("[%04X:%08X] ide_writeb(%04X, %02X, %08X)\n", CS, cpu_state.pc, addr, val, priv);
@@ -1918,7 +2275,10 @@ ide_writeb(uint16_t addr, uint8_t val, void *priv)
 
     if ((ide->type != IDE_NONE) || ((addr != 0x0) && (addr != 0x7)))  switch (addr) {
         case 0x0: /* Data */
-            ide_write_data(ide, val | (val << 8));
+            if (ide->cf)
+                ide_write_data_width(ide, val, 1);
+            else
+                ide_write_data(ide, val | (val << 8));
             break;
 
         /* Note to self: for ATAPI, bit 0 of this is DMA if set, PIO if clear. */
@@ -1983,23 +2343,23 @@ ide_writeb(uint16_t addr, uint8_t val, void *priv)
                     ide->irqstat = 1;
                 }
 
-                ide_boards[ide->board]->cur_dev = ((val >> 4) & 1) + (ide->board << 1);
-                ch                              = ide_boards[ide->board]->cur_dev;
+                dev->cur_dev = ((val >> 4) & 1) + (ide->board << 1);
+                ch           = dev->cur_dev;
 
-                ide           = ide_drives[ch];
+                ide           = dev->ide[ch & 1];
                 ide->selected = 1;
 
-                ide_other           = ide_drives[ch ^ 1];
+                ide_other           = dev->ide[(ch ^ 1) & 1];
                 ide_other->selected = 0;
 
                 if (ide->reset || ide_other->reset) {
                     ide_reset_registers(ide);
                     ide_reset_registers(ide_other);
 
-                    ide_set_board_callback(ide->board, 0.0);
+                    ide_board_schedule(dev, 0.0);
                     reset = 1;
                 } else
-                    ide_irq_update(ide_boards[ide->board], 1);
+                    ide_irq_update(dev, 1);
             }
 
             if (!reset) {
@@ -2040,6 +2400,9 @@ ide_writeb(uint16_t addr, uint8_t val, void *priv)
 
             ide->tf->error = 0;
 
+            if (ide->removable && ide_ata_removable_command(ide, val))
+                break;
+
             switch (val) {
                 case WIN_RECAL ... 0x1f:
                 case WIN_SEEK ... 0x7f:
@@ -2051,7 +2414,9 @@ ide_writeb(uint16_t addr, uint8_t val, void *priv)
                     if (ide->type == IDE_ATAPI) {
                         ide->sc->callback = 100.0 * IDE_TIME;
                         ide_set_callback(ide, 100.0 * IDE_TIME);
-                    } else {
+                    } else if (ide->cf)
+                        ide_callback(ide);
+                    else {
                         if (hdd[ide->hdd_num].speed_preset == 0)
                             ide_set_callback(ide, 100.0 * IDE_TIME);
                         else {
@@ -2063,6 +2428,10 @@ ide_writeb(uint16_t addr, uint8_t val, void *priv)
                     break;
 
                 case WIN_SRST: /* ATAPI Device Reset */
+                    if (ide->cf) {
+                        ide_callback(ide);
+                        break;
+                    }
                     if (ide->type == IDE_ATAPI) {
                         ide->tf->atastat  = BSY_STAT;
                         ide->sc->callback = 100.0 * IDE_TIME;
@@ -2090,8 +2459,13 @@ ide_writeb(uint16_t addr, uint8_t val, void *priv)
                     if (ide->type == IDE_ATAPI)
                         ide->sc->callback = 200.0 * IDE_TIME;
 
+                    if (ide->cf) {
+                        ide->do_initial_read = 1;
+                        ide_callback(ide);
+                        break;
+                    }
                     if (ide->type == IDE_HDD) {
-                        ui_sb_update_icon(SB_HDD | hdd[ide->hdd_num].bus_type, 1);
+                        ide_disk_activity(ide, 0, 1);
                         uint32_t sec_count;
                         double   wait_time;
                         if ((val == WIN_READ) && (prev == WIN_SETIDLE1)) {
@@ -2141,11 +2515,23 @@ ide_writeb(uint16_t addr, uint8_t val, void *priv)
                     ide->blockcount = 0;
                     /* Turn on the activity indicator *here* so that it gets turned on
                        less times. */
-                    ui_sb_update_icon_write(SB_HDD | hdd[ide->hdd_num].bus_type, 1);
+                    ide_disk_activity(ide, 1, 1);
                     fallthrough;
 
                 case WIN_WRITE:
                 case WIN_WRITE_NORETRY:
+                    if (ide->cf) {
+                        if (ide->cf->wp || ((val == WIN_WRITE_MULTIPLE) && !ide->blocksize)) {
+                            bad = 1;
+                            break;
+                        }
+                        if (ide_sector_range_invalid(ide)) {
+                            ide->tf->atastat = DRDY_STAT | ERR_STAT | DSC_STAT;
+                            ide->tf->error   = IDNF_ERR;
+                            ide_irq_raise(ide);
+                            break;
+                        }
+                    }
                     ide->tf->atastat = DRQ_STAT | DSC_STAT | DRDY_STAT;
                     ide->tf->pos    = 0;
                     break;
@@ -2162,7 +2548,9 @@ ide_writeb(uint16_t addr, uint8_t val, void *priv)
                     if (ide->type == IDE_ATAPI)
                         ide->sc->callback = 200.0 * IDE_TIME;
 
-                    if ((ide->type == IDE_HDD) && ((val == WIN_WRITE_DMA) || (val == WIN_WRITE_DMA_ALT))) {
+                    if (ide->cf)
+                        ide_callback(ide);
+                    else if ((ide->type == IDE_HDD) && ((val == WIN_WRITE_DMA) || (val == WIN_WRITE_DMA_ALT))) {
                         uint32_t sec_count = ide->tf->secount ? ide->tf->secount : 256;
                         double   seek_time = ide_timing_read(&hdd[ide->hdd_num],
                                                              ide_get_sector(ide), sec_count);
@@ -2181,7 +2569,7 @@ ide_writeb(uint16_t addr, uint8_t val, void *priv)
                     break;
 
                 case WIN_FORMAT:
-                    if (ide->type == IDE_ATAPI)
+                    if ((ide->type == IDE_ATAPI) || ide->cf)
                         bad = 1;
                     else {
                         ide->tf->atastat = DRQ_STAT;
@@ -2195,14 +2583,17 @@ ide_writeb(uint16_t addr, uint8_t val, void *priv)
                     if (ide->type == IDE_ATAPI)
                         ide->sc->callback = 30.0 * IDE_TIME;
 
-                    ide_set_callback(ide, 30.0 * IDE_TIME);
+                    if (ide->cf)
+                        ide_callback(ide);
+                    else
+                        ide_set_callback(ide, 30.0 * IDE_TIME);
                     break;
 
                 case WIN_DRIVE_DIAGNOSTICS: /* Execute Drive Diagnostics */
                     dev->cur_dev &= ~1;
-                    ide                 = ide_drives[ch & ~1];
+                    ide                 = dev->ide[0];
                     ide->selected       = 1;
-                    ide_other           = ide_drives[ch | 1];
+                    ide_other           = dev->ide[1];
                     ide_other->selected = 0;
 
                     /* Device 0. */
@@ -2220,9 +2611,24 @@ ide_writeb(uint16_t addr, uint8_t val, void *priv)
                     ide->reset = 1;
                     ide_set_callback(ide, 0.0);
                     ide_set_callback(ide_other, 0.0);
-                    ide_set_board_callback(ide->board, 200.0 * IDE_TIME);
+                    if (ide->cf)
+                        ide_board_callback(dev);
+                    else
+                        ide_board_schedule(dev, 200.0 * IDE_TIME);
                     break;
 
+                case WIN_CFA_STANDBYNOW:
+                case WIN_CFA_IDLENOW:
+                case WIN_CFA_STANDBY:
+                case WIN_CFA_IDLE:
+                case WIN_CFA_CHECKPOWERMODE:
+                case WIN_CFA_SETSTANDBY:
+                    if (!ide->cf) {
+                        bad = 1;
+                        break;
+                    }
+                    ide->command = (val == WIN_CFA_CHECKPOWERMODE) ? WIN_CHECKPOWERMODE1 : WIN_STANDBYNOW1;
+                    fallthrough;
                 case WIN_PIDENTIFY:         /* Identify Packet Device */
                 case WIN_SET_MULTIPLE_MODE: /* Set Multiple Mode */
                 case WIN_NOP:
@@ -2247,7 +2653,10 @@ ide_writeb(uint16_t addr, uint8_t val, void *priv)
                             ide_irq_raise(ide); /* Interrupt DRQ, requires IRQ on any DRQ. */
                     } else {
                         ide->tf->atastat       = BSY_STAT;
-                        ide_set_callback(ide, 200.0 * IDE_TIME);
+                        if (ide->cf)
+                            ide_callback(ide);
+                        else
+                            ide_set_callback(ide, 200.0 * IDE_TIME);
                     }
                     break;
 
@@ -2270,7 +2679,7 @@ ide_writeb(uint16_t addr, uint8_t val, void *priv)
 }
 
 static uint16_t
-ide_read_data(ide_t *ide)
+ide_read_data_width(ide_t *ide, unsigned width)
 {
     const uint16_t *idebufferw = ide->buffer;
     uint16_t ret = 0x0000;
@@ -2279,6 +2688,11 @@ ide_read_data(ide_t *ide)
     ide_log("ide_read_data(): ch = %i, board = %i, type = %i\n", ide->channel,
             ide->board, ide->type);
 #endif
+
+    if (ide->cf && (!(ide->tf->atastat & DRQ_STAT) ||
+        ((ide->command != WIN_IDENTIFY) && (ide->command != WIN_READ) &&
+         (ide->command != WIN_READ_NORETRY) && (ide->command != WIN_READ_MULTIPLE))))
+        return 0xffff;
 
     if ((ide->type == IDE_NONE) || (ide->type & IDE_SHADOW) || (ide->buffer == NULL))
         ret = 0xff7f;
@@ -2293,9 +2707,12 @@ ide_read_data(ide_t *ide)
         }
     } else {
         ret = idebufferw[ide->tf->pos >> 1];
-        ide->tf->pos += 2;
+        if (width == 1)
+            ret = (ret >> ((ide->tf->pos & 1) * 8)) & 0xff;
+        ide->tf->pos += width;
 
         if (ide->tf->pos >= 512) {
+            ide_controller_single_sector_gap(ide);
             ide->tf->pos     = 0;
             ide->tf->atastat = DRDY_STAT | DSC_STAT;
             if (ide->type == IDE_ATAPI)
@@ -2310,7 +2727,9 @@ ide_read_data(ide_t *ide)
                 if (ide->tf->secount) {
                     ide_next_sector(ide);
                     ide->tf->atastat = BSY_STAT | READY_STAT | DSC_STAT;
-                    if (ide->command == WIN_READ_MULTIPLE) {
+                    if (ide->cf)
+                        ide_callback(ide);
+                    else if (ide->command == WIN_READ_MULTIPLE) {
                         if (hdd[ide->hdd_num].speed_preset == 0)
                             ide_callback(ide);
                         else if (!ide->blockcount) {
@@ -2331,7 +2750,7 @@ ide_read_data(ide_t *ide)
                         ide_set_callback(ide, seek_us + xfer_us);
                     }
                 } else {
-                    ui_sb_update_icon(SB_HDD | hdd[ide->hdd_num].bus_type, 0);
+                    ide_disk_activity(ide, 0, 0);
                     ide->command = WIN_INVALID;
                 }
             } else
@@ -2340,6 +2759,16 @@ ide_read_data(ide_t *ide)
     }
 
     return ret;
+}
+
+static uint16_t
+ide_read_data(ide_t *ide)
+{
+    if (ide->cf && (ide->tf->pos & 1)) {
+        const uint8_t lo = ide_read_data_width(ide, 1);
+        return lo | ((ide_read_data_width(ide, 1) & 0xff) << 8);
+    }
+    return ide_read_data_width(ide, 2);
 }
 
 void
@@ -2387,11 +2816,11 @@ ide_readb(uint16_t addr, void *priv)
     uint8_t  ret = 0xff;
 
     ch  = dev->cur_dev;
-    ide = ide_drives[ch];
+    ide = dev->ide[ch & 1];
 
     switch (addr & 0x7) {
         case 0x0: /* Data */
-            ret = ide_read_data(ide) & 0xff;
+            ret = ide_read_data_width(ide, ide->cf ? 1 : 2) & 0xff;
             break;
 
         /* For ATAPI: Bits 7-4 = sense key, bit 3 = MCR (media change requested),
@@ -2468,7 +2897,7 @@ ide_readb(uint16_t addr, void *priv)
                       DF (drive fault). */
         case 0x7: /* Status */
             ide_irq(ide, 0, 0);
-            ret = ide_status(ide, ide_drives[ch ^ 1], ch);
+            ret = ide_status(ide, dev->ide[(ch ^ 1) & 1], ch);
             break;
 
         default:
@@ -2486,13 +2915,13 @@ ide_read_alt_status(UNUSED(const uint16_t addr), void *priv)
     const ide_board_t *dev = (ide_board_t *) priv;
 
     const int     ch  = dev->cur_dev;
-    ide_t *       ide = ide_drives[ch];
+    ide_t *       ide = dev->ide[ch & 1];
     uint8_t       ret = 0xff;
 
     /* Per the Seagate ATA-3 specification:
        Reading the alternate status does *NOT* clear the IRQ. */
     if (!(addr & 0x0001))
-        ret = ide_status(ide, ide_drives[ch ^ 1], ch);
+        ret = ide_status(ide, dev->ide[(ch ^ 1) & 1], ch);
 
     // ide_log("[%04X:%08X] ide_read_alt_status(%04X, %08X) = %02X\n", CS, cpu_state.pc, addr, priv, ret);
     // ide_log("ide_read_alt_status(%04X, %08X) = %02X\n", CS, cpu_state.pc, addr, priv, ret);
@@ -2505,7 +2934,7 @@ ide_readw(uint16_t addr, void *priv)
 {
     const ide_board_t *dev = (ide_board_t *) priv;
     const int          ch  = dev->cur_dev;
-    ide_t *            ide = ide_drives[ch];
+    ide_t *            ide = dev->ide[ch & 1];
     uint16_t           ret;
 
     switch (addr & 0x7) {
@@ -2513,6 +2942,7 @@ ide_readw(uint16_t addr, void *priv)
             ret = ide_readb(addr, priv) | (ide_readb(addr + 1, priv) << 8);
             break;
         case 0x0: /* Data */
+            ide_controller_pio_wait(dev, 1);
             ret = ide_read_data(ide);
             break;
         case 0x7:
@@ -2531,11 +2961,12 @@ ide_readl(uint16_t addr, void *priv)
 {
     const ide_board_t *dev = (ide_board_t *) priv;
     const int          ch  = dev->cur_dev;
-    ide_t *            ide = ide_drives[ch];
+    ide_t *            ide = dev->ide[ch & 1];
     uint32_t           ret;
 
     switch (addr & 0x7) {
         case 0x0: /* Data */
+            ide_controller_pio_wait(dev, dev->bit32 ? 2 : 1);
             ret = ide_read_data(ide);
             if (dev->bit32)
                 ret |= (ide_read_data(ide) << 16);
@@ -2604,7 +3035,7 @@ static void
 ide_callback(void *priv)
 {
     ide_t *         ide = (ide_t *) priv;
-    const ide_bm_t *bm  = ide_boards[ide->board]->bm;
+    const ide_bm_t *bm  = ide_drive_board(ide)->bm;
     int             chk_chs;
     int             ret;
     uint8_t         err = 0x00;
@@ -2698,16 +3129,14 @@ ide_callback(void *priv)
             if (ide->type == IDE_ATAPI) {
                 ide_set_signature(ide);
                 err = ABRT_ERR;
-            } else if ((!ide->tf->lba && (ide->cfg_spt == 0)) ||
-                       (ide_get_sector(ide) > hdd_image_get_last_sector(ide->hdd_num)) ||
-                       (ide_get_last_sector(ide) > hdd_image_get_last_sector(ide->hdd_num)))
+            } else if (ide_sector_range_invalid(ide))
                 err = IDNF_ERR;
             else {
                 if (ide->do_initial_read) {
                     ide->do_initial_read = 0;
                     ide->sector_pos      = 0;
                     if (!ide_async_read_finish(ide, &ret))
-                        ret = hdd_image_read(ide->hdd_num, ide_get_sector(ide),
+                        ret = ide_read_sectors(ide, ide_get_sector(ide),
                                              ide->tf->secount ? ide->tf->secount : 256, ide->sector_buffer);
                 } else
                     ret = 0;
@@ -2725,18 +3154,16 @@ ide_callback(void *priv)
 
                 ide_irq_raise(ide);
 
-                ui_sb_update_icon(SB_HDD | hdd[ide->hdd_num].bus_type, 1);
+                ide_disk_activity(ide, 0, 1);
             }
             break;
 
         case WIN_READ_DMA:
         case WIN_READ_DMA_ALT:
-            if ((ide->type == IDE_ATAPI) || ide_boards[ide->board]->force_ata3 || (bm == NULL)) {
+            if ((ide->type == IDE_ATAPI) || ide_drive_board(ide)->force_ata3 || (bm == NULL)) {
                 ide_log("IDE %i: DMA read aborted (bad device or board)\n", ide->channel);
                 err = ABRT_ERR;
-            } else if ((!ide->tf->lba && (ide->cfg_spt == 0)) ||
-                       (ide_get_sector(ide) > hdd_image_get_last_sector(ide->hdd_num)) ||
-                       (ide_get_last_sector(ide) > hdd_image_get_last_sector(ide->hdd_num))) {
+            } else if (ide_sector_range_invalid(ide)) {
                 ide_log("IDE %i: DMA read aborted (SPECIFY failed)\n", ide->channel);
                 err = IDNF_ERR;
             } else {
@@ -2751,14 +3178,14 @@ ide_callback(void *priv)
                 if (ide->do_initial_read) {
                     ide->do_initial_read = 0;
                     if (!ide_async_read_finish(ide, &ret))
-                        ret = hdd_image_read(ide->hdd_num, ide_get_sector(ide), ide->sector_pos, ide->sector_buffer);
+                        ret = ide_read_sectors(ide, ide_get_sector(ide), ide->sector_pos, ide->sector_buffer);
                 } else
                     ret = 0;
 
                 if (ret < 0) {
                     ide_log("IDE %i: DMA read aborted (image read error)\n", ide->channel);
                     err = UNC_ERR;
-                } else if (!ide_boards[ide->board]->force_ata3 && bm->dma) {
+                } else if (!ide_drive_board(ide)->force_ata3 && bm->dma) {
                     /* We should not abort - we should simply wait for the host to start DMA. */
                     ret = bm->dma(ide->sector_buffer, ide->sector_pos * 512, 0, 0, bm->priv);
                     if (ret == 2) {
@@ -2773,7 +3200,7 @@ ide_callback(void *priv)
                         ide->tf->atastat = DRDY_STAT | DSC_STAT;
 
                         ide_irq_raise(ide);
-                        ui_sb_update_icon(SB_HDD | hdd[ide->hdd_num].bus_type, 0);
+                        ide_disk_activity(ide, 0, 0);
                     } else {
                         /* Bus master DMAS error, abort the command. */
                         ide_log("IDE %i: DMA read aborted (failed)\n", ide->channel);
@@ -2795,16 +3222,14 @@ ide_callback(void *priv)
                mand error. */
             if ((ide->type == IDE_ATAPI) || !ide->blocksize)
                 err = ABRT_ERR;
-            else if ((!ide->tf->lba && (ide->cfg_spt == 0)) ||
-                     (ide_get_sector(ide) > hdd_image_get_last_sector(ide->hdd_num)) ||
-                     (ide_get_last_sector(ide) > hdd_image_get_last_sector(ide->hdd_num)))
+            else if (ide_sector_range_invalid(ide))
                 err = IDNF_ERR;
             else {
                 if (ide->do_initial_read) {
                     ide->do_initial_read = 0;
                     ide->sector_pos      = 0;
                     if (!ide_async_read_finish(ide, &ret))
-                        ret = hdd_image_read(ide->hdd_num, ide_get_sector(ide),
+                        ret = ide_read_sectors(ide, ide_get_sector(ide),
                                              ide->tf->secount ? ide->tf->secount : 256, ide->sector_buffer);
                 } else {
                     ret = 0;
@@ -2835,13 +3260,11 @@ ide_callback(void *priv)
 #endif
             if (ide->type == IDE_ATAPI)
                 err = ABRT_ERR;
-            else if ((!ide->tf->lba && (ide->cfg_spt == 0)) ||
-                     (ide_get_sector(ide) > hdd_image_get_last_sector(ide->hdd_num)) ||
-                     (ide_get_last_sector(ide) > hdd_image_get_last_sector(ide->hdd_num)))
+            else if (ide_sector_range_invalid(ide))
                 err = IDNF_ERR;
             else {
-                ui_sb_update_icon_write(SB_HDD | hdd[ide->hdd_num].bus_type, 1);
-                ret = hdd_image_write(ide->hdd_num, ide_get_sector(ide), 1, (uint8_t *) ide->buffer);
+                ide_disk_activity(ide, 1, 1);
+                ret = ide_write_sectors(ide, ide_get_sector(ide), 1, (uint8_t *) ide->buffer);
                 ide_irq_raise(ide);
                 ide->tf->secount--;
                 if (ide->tf->secount) {
@@ -2850,7 +3273,7 @@ ide_callback(void *priv)
                     ide_next_sector(ide);
                 } else {
                     ide->tf->atastat = DRDY_STAT | DSC_STAT;
-                    ui_sb_update_icon_write(SB_HDD | hdd[ide->hdd_num].bus_type, 0);
+                    ide_disk_activity(ide, 1, 0);
                     ide->command = WIN_INVALID;
                 }
                 if (ret < 0)
@@ -2861,16 +3284,14 @@ ide_callback(void *priv)
 
         case WIN_WRITE_DMA:
         case WIN_WRITE_DMA_ALT:
-            if ((ide->type == IDE_ATAPI) || ide_boards[ide->board]->force_ata3 || (bm == NULL)) {
+            if ((ide->type == IDE_ATAPI) || ide_drive_board(ide)->force_ata3 || (bm == NULL)) {
                 ide_log("IDE %i: DMA write aborted (bad device type or board)\n", ide->channel);
                 err = ABRT_ERR;
-            } else if ((!ide->tf->lba && (ide->cfg_spt == 0)) ||
-                       (ide_get_sector(ide) > hdd_image_get_last_sector(ide->hdd_num)) ||
-                       (ide_get_last_sector(ide) > hdd_image_get_last_sector(ide->hdd_num))) {
+            } else if (ide_sector_range_invalid(ide)) {
                 ide_log("IDE %i: DMA write aborted (SPECIFY failed)\n", ide->channel);
                 err = IDNF_ERR;
             } else {
-                if (!ide_boards[ide->board]->force_ata3 && bm->dma) {
+                if (!ide_drive_board(ide)->force_ata3 && bm->dma) {
                     if (ide->tf->secount)
                         ide->sector_pos = ide->tf->secount;
                     else
@@ -2885,8 +3306,8 @@ ide_callback(void *priv)
                         return;
                     } else if (ret & 1) {
                         /* DMA successful */
-                        ui_sb_update_icon_write(SB_HDD | hdd[ide->hdd_num].bus_type, 1);
-                        ret = hdd_image_write(ide->hdd_num, ide_get_sector(ide),
+                        ide_disk_activity(ide, 1, 1);
+                        ret = ide_write_sectors(ide, ide_get_sector(ide),
                                               ide->sector_pos, ide->sector_buffer);
 
                         ide_log("IDE %i: DMA write %ssuccessful\n", ide->channel, (ret < 0) ? "un" : "");
@@ -2917,12 +3338,10 @@ ide_callback(void *priv)
                mand error. */
             if ((ide->type == IDE_ATAPI) || !ide->blocksize)
                 err = ABRT_ERR;
-            else if ((!ide->tf->lba && (ide->cfg_spt == 0)) ||
-                     (ide_get_sector(ide) > hdd_image_get_last_sector(ide->hdd_num)) ||
-                     (ide_get_last_sector(ide) > hdd_image_get_last_sector(ide->hdd_num)))
+            else if (ide_sector_range_invalid(ide))
                 err = IDNF_ERR;
             else {
-                ret = hdd_image_write(ide->hdd_num, ide_get_sector(ide), 1, (uint8_t *) ide->buffer);
+                ret = ide_write_sectors(ide, ide_get_sector(ide), 1, (uint8_t *) ide->buffer);
                 ide->blockcount++;
                 if (ide->blockcount >= ide->blocksize || ide->tf->secount == 1) {
                     ide->blockcount = 0;
@@ -2935,7 +3354,7 @@ ide_callback(void *priv)
                     ide_next_sector(ide);
                 } else {
                     ide->tf->atastat = DRDY_STAT | DSC_STAT;
-                    ui_sb_update_icon_write(SB_HDD | hdd[ide->hdd_num].bus_type, 0);
+                    ide_disk_activity(ide, 1, 0);
                     ide->command = WIN_INVALID;
                 }
                 if (ret < 0)
@@ -2947,18 +3366,21 @@ ide_callback(void *priv)
         case WIN_VERIFY_ONCE:
             if (ide->type == IDE_ATAPI)
                 err = ABRT_ERR;
-            else if (!ide->tf->lba && (ide->cfg_spt == 0))
+            else if (ide->cf ? ide_sector_range_invalid(ide) : (!ide->tf->lba && (ide->cfg_spt == 0)))
                 err = IDNF_ERR;
+            else if (ide->cf && (ide_read_sectors(ide, ide_get_sector(ide),
+                      ide->tf->secount ? ide->tf->secount : 256, ide->sector_buffer) < 0))
+                err = UNC_ERR;
             else {
                 ide->tf->pos     = 0;
                 ide->tf->atastat = DRDY_STAT | DSC_STAT;
                 ide_irq_raise(ide);
-                ui_sb_update_icon(SB_HDD | hdd[ide->hdd_num].bus_type, 1);
+                ide_disk_activity(ide, 0, 1);
             }
             break;
 
         case WIN_FORMAT:
-            if (ide->type == IDE_ATAPI)
+            if ((ide->type == IDE_ATAPI) || ide->cf)
                 err = ABRT_ERR;
             else if (!ide->tf->lba && (ide->cfg_spt == 0))
                 err = IDNF_ERR;
@@ -2970,12 +3392,12 @@ ide_callback(void *priv)
                     err = UNC_ERR;
                 ide_irq_raise(ide);
 
-                ui_sb_update_icon_write(SB_HDD | hdd[ide->hdd_num].bus_type, 1);
+                ide_disk_activity(ide, 1, 1);
             }
             break;
 
         case WIN_SPECIFY: /* Initialize Drive Parameters */
-            if (ide->type == IDE_ATAPI)
+            if ((ide->type == IDE_ATAPI) || (ide->cf && !ide->tf->secount))
                 err = ABRT_ERR;
             else {
                 ide->cfg_spt = (ide->tf->secount == 0) ? 256 : ide->tf->secount;
@@ -3003,8 +3425,10 @@ ide_callback(void *priv)
             break;
 
         case WIN_SET_MULTIPLE_MODE:
-            if ((ide->type == IDE_ATAPI) || (ide->tf->secount < 2) ||
-                 (ide->tf->secount > hdd[ide->hdd_num].max_multiple_block))
+            if (ide->cf ? (ide->tf->secount > IDE_CF_MAX_MULTIPLE ||
+                          (ide->tf->secount & (ide->tf->secount - 1))) :
+                         ((ide->type == IDE_ATAPI) || (ide->tf->secount < 2) ||
+                          (ide->tf->secount > hdd[ide->hdd_num].max_multiple_block)))
                 err = ABRT_ERR;
             else {
                 ide->blocksize     = ide->tf->secount;
@@ -3028,7 +3452,13 @@ ide_callback(void *priv)
             break;
 
         case WIN_READ_NATIVE_MAX:
-            if (ide->type == IDE_HDD) {
+            if (ide->cf) {
+                ide->tf->lba = 1;
+                ide->lba_addr = ide->cf->sectors - 1;
+                ide_set_sector(ide, ide->cf->sectors - 1);
+                ide->tf->atastat = DRDY_STAT | DSC_STAT;
+                ide_irq_raise(ide);
+            } else if (ide->type == IDE_HDD) {
                 int snum = hdd[ide->hdd_num].spt;
                 snum *= hdd[ide->hdd_num].hpc;
                 snum *= hdd[ide->hdd_num].tracks;
@@ -3065,6 +3495,8 @@ ide_callback(void *priv)
     }
 
     if (err != 0x00) {
+        if (ide->cf)
+            ide->command = WIN_INVALID;
         ide->tf->atastat = DRDY_STAT | ERR_STAT | DSC_STAT;
         ide->tf->error   = err;
 
@@ -3177,6 +3609,20 @@ ide_set_irq(int board, int irq)
 
     if (ide_boards[board] != NULL)
         ide_boards[board]->irq = irq;
+}
+
+void
+ide_set_pio_wait_ns(int board, double ns_per_word)
+{
+    if ((board >= 0) && (board < IDE_BUS_MAX) && (ide_boards[board] != NULL))
+        ide_boards[board]->pio_wait_ns = (ns_per_word > 0.0) ? ns_per_word : 0.0;
+}
+
+void
+ide_set_single_sector_gap_ns(int board, double ns_per_sector)
+{
+    if ((board >= 0) && (board < IDE_BUS_MAX) && (ide_boards[board] != NULL))
+        ide_boards[board]->single_sector_gap_ns = (ns_per_sector > 0.0) ? ns_per_sector : 0.0;
 }
 
 static void
@@ -3298,6 +3744,214 @@ ide_board_close(int board)
     ide_boards[board] = NULL;
 }
 
+/* Power-on state of an attached drive. */
+static void
+ide_drive_setup(ide_t *dev)
+{
+    ide_allocate_buffer(dev);
+
+    ide_set_signature(dev);
+
+    dev->mdma_mode = (1 << ide_get_max(dev, TYPE_PIO));
+    dev->tf->error = 1;
+    if (dev->type != IDE_HDD)
+        dev->cfg_spt = dev->cfg_hpc = 0;
+    if (dev->type == IDE_HDD) {
+        dev->blocksize = hdd[dev->hdd_num].max_multiple_block;
+
+        /* Calculate the default heads and sectors. */
+        uint32_t d_hpc    = dev->hpc;
+        uint32_t d_spt    = dev->spt;
+
+        if ((dev->hpc > 16) || (dev->spt > 63)) {
+            /* HPC > 16, convert to 16 HPC. */
+            if (dev->hpc > 16)
+                d_hpc = 16;
+            if (dev->spt > 63)
+                d_spt = 63;
+        }
+
+        dev->cfg_spt = d_spt;
+        dev->cfg_hpc = d_hpc;
+    }
+
+    dev->params_specified = 0;
+}
+
+static FILE *
+ide_cf_open_image(const char *fn, int *wp, uint32_t *sectors)
+{
+    FILE *image = *wp ? NULL : plat_fopen64(fn, "rb+");
+
+    if (!image) {
+        image = plat_fopen64(fn, "rb");
+        *wp = 1;
+    }
+    if (!image)
+        return NULL;
+
+    const off64_t size = fseeko64(image, 0, SEEK_END) == 0 ? ftello64(image) : -1;
+    if ((size < 512) || (size / 512 > (1u << 28))) {
+        fclose(image);
+        return NULL;
+    }
+    *sectors = (uint32_t) (size / 512);
+    return image;
+}
+
+int
+ide_cf_image_valid(const char *fn)
+{
+    uint32_t sectors;
+    int wp = 1;
+    FILE *image = ide_cf_open_image(fn, &wp, &sectors);
+
+    if (!image)
+        return 0;
+    fclose(image);
+    return 1;
+}
+
+ide_cf_t *
+ide_cf_open(const char *fn, int wp, void (*irq)(int, void *), void *priv)
+{
+    ide_cf_t *cf = calloc(1, sizeof(*cf));
+
+    if (!cf)
+        return NULL;
+    cf->image = ide_cf_open_image(fn, &wp, &cf->sectors);
+    if (!cf->image) {
+        free(cf);
+        return NULL;
+    }
+    cf->wp = wp;
+    cf->irq = irq;
+    cf->priv = priv;
+    cf->board.irq = -1;
+    cf->board.force_ata3 = 1;
+    timer_add(&cf->board.timer, ide_board_callback, &cf->board, 0);
+
+    for (int i = 0; i < 2; i++) {
+        ide_t *ide = &cf->drive[i];
+        cf->board.ide[i] = ide;
+        ide->cf = cf;
+        ide->tf = &cf->taskfile[i];
+        ide->channel = i;
+        ide->hdd_num = -1;
+        timer_add(&ide->timer, ide_callback, ide, 0);
+    }
+
+    ide_t *ide = &cf->drive[0];
+    ide->type = IDE_HDD;
+    ide->spt = cf->sectors < 63 ? cf->sectors : 63;
+    const uint32_t heads = cf->sectors / ide->spt;
+    ide->hpc = heads < 16 ? heads : 16;
+    const uint32_t cylinders = cf->sectors / (ide->spt * ide->hpc);
+    ide->tracks = cylinders > 16383 ? 16383 : cylinders;
+    ide_allocate_buffer(ide);
+    ide->sector_buffer = calloc(256, 512);
+    if (!ide->buffer || !ide->sector_buffer) {
+        ide_cf_close(cf);
+        return NULL;
+    }
+
+    uint32_t hash = 0x811c9dc5;
+    for (const char *p = fn; *p; p++)
+        hash = (hash ^ (uint8_t) *p) * 0x01000193;
+    snprintf(cf->serial, sizeof(cf->serial), "86B0%08X", hash);
+    ide_cf_reset(cf);
+    return cf;
+}
+
+void
+ide_cf_close(ide_cf_t *cf)
+{
+    timer_stop(&cf->board.timer);
+    for (int i = 0; i < 2; i++)
+        timer_stop(&cf->drive[i].timer);
+    cf->irq(0, cf->priv);
+    fclose(cf->image);
+    free(cf->drive[0].buffer);
+    free(cf->drive[0].sector_buffer);
+    free(cf);
+}
+
+void
+ide_cf_reset(ide_cf_t *cf)
+{
+    ide_board_t *board = &cf->board;
+    ide_t *ide = &cf->drive[0];
+
+    timer_stop(&board->timer);
+    board->cur_dev = board->devctl = board->diag = 0;
+    for (int i = 0; i < 2; i++) {
+        ide_t *drive = &cf->drive[i];
+        memset(drive->tf, 0, sizeof(*drive->tf));
+        drive->selected = !i;
+        dev_reset(drive);
+        ide_reset_registers(drive);
+    }
+    ide->cfg_hpc = ide->hpc;
+    ide->cfg_spt = ide->spt;
+    ide->params_specified = ide->blocksize = ide->blockcount = 0;
+    ide->mdma_mode = 1 << ide_get_max(ide, TYPE_PIO);
+}
+
+uint8_t
+ide_cf_read(ide_cf_t *cf, int reg)
+{
+    ide_board_t *board = &cf->board;
+    const ide_t *ide = board->ide[board->cur_dev];
+
+    if ((reg < 0) || (board->cur_dev != 0))
+        return 0xff;
+    if ((ide->tf->atastat & BSY_STAT) && (reg != 7) && (reg != 14))
+        return ide->tf->atastat;
+
+    switch (reg) {
+        case 8: case 9: return ide_readb(0, board);
+        case 13: return ide_readb(1, board);
+        case 14: return ide_read_alt_status(0, board);
+        case 15: return 0xc2 | ((~ide->tf->head & 0x0f) << 2);
+        default: return reg < 8 ? ide_readb(reg, board) : 0xff;
+    }
+}
+
+void
+ide_cf_write(ide_cf_t *cf, int reg, uint8_t val)
+{
+    ide_board_t *board = &cf->board;
+    const ide_t *ide = board->ide[board->cur_dev];
+
+    if (reg == 14) {
+        if (val & 4)
+            ide_irq_lower(&cf->drive[0]);
+        ide_write_devctl(0, val, board);
+    } else if (!(ide->tf->atastat & BSY_STAT) && (reg >= 0)) {
+        switch (reg) {
+            case 8: case 9: ide_writeb(0, val, board); break;
+            case 13: ide_writeb(1, val, board); break;
+            default:
+                if (reg < 8)
+                    ide_writeb(reg, val, board);
+                break;
+        }
+    }
+}
+
+uint16_t
+ide_cf_read_data(ide_cf_t *cf)
+{
+    return cf->board.cur_dev ? 0xffff : ide_readw(0, &cf->board);
+}
+
+void
+ide_cf_write_data(ide_cf_t *cf, uint16_t val)
+{
+    if (!cf->board.cur_dev)
+        ide_writew(0, val, &cf->board);
+}
+
 static void
 ide_board_setup(const int board)
 {
@@ -3314,10 +3968,11 @@ ide_board_setup(const int board)
 
     c = 0;
     for (d = 0; d < HDD_NUM; d++) {
-        const int is_ide   = (hdd[d].bus_type == HDD_BUS_IDE);
-        const int ch       = hdd[d].ide_channel;
+        const int lpt      = ide_lpt_port[board];
+        const int is_ide   = lpt ? (hdd[d].bus_type == HDD_BUS_LPT) : (hdd[d].bus_type == HDD_BUS_IDE);
+        const int ch       = lpt ? min_ch : hdd[d].ide_channel;
 
-        const int valid_ch = ((ch >= min_ch) && (ch <= max_ch));
+        const int valid_ch = lpt ? (hdd[d].channel == (lpt - 1)) : ((ch >= min_ch) && (ch <= max_ch));
 
         if (is_ide && valid_ch) {
             ide_log("Found IDE hard disk on channel %i\n", ch);
@@ -3339,34 +3994,7 @@ ide_board_setup(const int board)
         if (dev->type == IDE_NONE)
             continue;
 
-        ide_allocate_buffer(dev);
-
-        ide_set_signature(dev);
-
-        dev->mdma_mode = (1 << ide_get_max(dev, TYPE_PIO));
-        dev->tf->error = 1;
-        if (dev->type != IDE_HDD)
-            dev->cfg_spt = dev->cfg_hpc = 0;
-        if (dev->type == IDE_HDD) {
-            dev->blocksize = hdd[dev->hdd_num].max_multiple_block;
-
-            /* Calculate the default heads and sectors. */
-            uint32_t d_hpc    = dev->hpc;
-            uint32_t d_spt    = dev->spt;
-
-            if ((dev->hpc > 16) || (dev->spt > 63)) {
-                /* HPC > 16, convert to 16 HPC. */
-                if (dev->hpc > 16)
-                    d_hpc = 16;
-                if (dev->spt > 63)
-                    d_spt = 63;
-            }
-
-            dev->cfg_spt = d_spt;
-            dev->cfg_hpc = d_hpc;
-        }
-
-        dev->params_specified = 0;
+        ide_drive_setup(dev);
     }
 }
 
@@ -3607,6 +4235,81 @@ void
 ide_xtide_close(void)
 {
     ide_board_close(0);
+}
+
+/* The board of the parallel port to IDE bridge on LPT port (0-based),
+   counted down from the last: no I/O ports and no IRQ, and the bridge calls
+   ide_readb() and the others on it. Its master is the hard disk the user
+   put on that port (bus LPT). */
+static int
+ide_lpt_board(int port)
+{
+    return IDE_BUS_MAX - 1 - port;
+}
+
+void *
+ide_lpt_init(int port)
+{
+    const int board = ide_lpt_board(port);
+
+    if ((port < 0) || (port >= PARALLEL_MAX) || ide_board_claimed(board))
+        return NULL;
+
+    ide_lpt_port[board] = port + 1;
+    ide_board_init(board, -1, 0, 0, 0, 0);
+
+    return ide_boards[board];
+}
+
+/* The IDE channel of the master on the LPT board of the port: where an
+   ATAPI CD-ROM drive behind a bridge on that port attaches. */
+int
+ide_lpt_channel(int port)
+{
+    return ide_lpt_board(port) << 1;
+}
+
+/* The bridge's handler of INTRQ changes on the LPT board of the port. */
+void
+ide_lpt_set_irq(int port, void (*lpt_irq)(int set, void *priv), void *priv)
+{
+    ide_board_t *dev;
+
+    if ((port < 0) || (port >= PARALLEL_MAX))
+        return;
+
+    dev = ide_boards[ide_lpt_board(port)];
+    if (dev != NULL) {
+        dev->lpt_irq  = lpt_irq;
+        dev->lpt_priv = priv;
+    }
+}
+
+/* The INTRQ line of the drive selected on the LPT board, as nIEN gates it. */
+int
+ide_lpt_intrq(int port)
+{
+    const ide_board_t *dev;
+    const ide_t       *ide;
+
+    if ((port < 0) || (port >= PARALLEL_MAX))
+        return 0;
+
+    dev = ide_boards[ide_lpt_board(port)];
+    if (dev == NULL)
+        return 0;
+
+    ide = ide_drives[dev->cur_dev];
+    return (ide != NULL) && !(dev->devctl & 2) && ide->irqstat;
+}
+
+void
+ide_lpt_close(int port)
+{
+    if ((port >= 0) && (port < PARALLEL_MAX)) {
+        ide_board_close(ide_lpt_board(port));
+        ide_lpt_port[ide_lpt_board(port)] = 0;
+    }
 }
 
 void
@@ -3974,6 +4677,38 @@ ide_plan(ide_owner_t owners[IDE_BUS_MAX], int mach, const int hdc[], const int s
     for (int board = 0; board < IDE_BUS_MAX; board++) {
         if (plan.taken[board] && (board >= shown))
             shown = board + 1;
+    }
+
+    /* Last, the bridge of each hard disk on a parallel port, on a board of
+       its own that is not offered for IDE drives. */
+    for (int i = 0; i < PARALLEL_MAX; i++) {
+        for (int c = 0; c < HDD_NUM; c++) {
+            if (lpt_ports[i].enabled && hdd_is_valid(c) &&
+                (hdd[c].bus_type == HDD_BUS_LPT) && (hdd[c].channel == i)) {
+                ide_plan_claim(&plan, 1 << ide_lpt_board(i),
+                               hdd_lpt_bridge_device(hdd[c].lpt_bridge),
+                               i + 1, 0);
+                break;
+            }
+        }
+        for (int c = 0; c < RDISK_NUM; c++) {
+            if (lpt_ports[i].enabled && (rdisk_drives[c].bus_type == RDISK_BUS_LPT) &&
+                (rdisk_drives[c].res == i) && (rdisk_drives[c].lpt_bridge != HDD_LPT_EPAT)) {
+                ide_plan_claim(&plan, 1 << ide_lpt_board(i),
+                               hdd_lpt_bridge_device(rdisk_drives[c].lpt_bridge),
+                               i + 1, 0);
+                break;
+            }
+        }
+        for (int c = 0; c < CDROM_NUM; c++) {
+            if (lpt_ports[i].enabled && (cdrom[c].bus_type == CDROM_BUS_LPT) &&
+                (cdrom[c].res == i) && (cdrom[c].lpt_bridge != HDD_LPT_BPCK)) {
+                ide_plan_claim(&plan, 1 << ide_lpt_board(i),
+                               hdd_lpt_bridge_device(cdrom[c].lpt_bridge),
+                               i + 1, 0);
+                break;
+            }
+        }
     }
 
     return shown;

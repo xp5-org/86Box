@@ -108,12 +108,15 @@ extern const device_t i440bx_no_agp_device;
 extern const device_t i440gx_device;
 extern const device_t i440zx_device;
 extern const device_t i450kx_device;
+extern const device_t i450gx_device;
 
 extern const device_t pceb_device;
 extern const device_t esc_device;
 
 extern const device_t sio_device;
 extern const device_t sio_zb_device;
+extern const device_t sio_a_device;
+extern void           sio_a_set_ioapic(void *priv, void *ioapic);
 
 #define PIIX4_NVR_AMI_1995  0x0000000100000000
 #define PIIX4_NVR_AMI_1995J 0x0000000200000000
@@ -139,6 +142,7 @@ extern void           ioapic_set_mmio_base(void *ioapic, uint32_t base);
 extern int            ioapic_apic_path_active(const void *ioapic);
 extern void           ioapic_set_intr_masked(void *ioapic, int masked);
 extern void           ioapic_set_window_enabled(void *ioapic, int enabled);
+extern void           ioapic_chip_irq(void *ioapic, uint8_t pin, int set);
 extern const device_t ioapic_validated_up_device;
 extern const device_t validated_up_apic_board_device;
 extern const device_t integrated_cpu_lapic_device;
@@ -150,6 +154,10 @@ typedef struct ioapic_legacy_irq_routing_t {
     /* The input PIRQ A-D are wired to, where the board wires them to the
        I/O APIC; 0 where it does not (INTIN0 is the 8259's INTR). */
     uint8_t pirq_to_intin[4];
+    /* Whether a steered PIRQ also reaches the input of the IRQ it is
+       steered to, as on an I/O APIC inside the south bridge, where the ISA
+       inputs are the IRQ lines past the steering. */
+    uint8_t pirq_steered_isa;
 } ioapic_legacy_irq_routing_t;
 
 #define IOAPIC_TOPOLOGY_UP_APIC_DEFAULT   0x00000200
@@ -158,17 +166,20 @@ typedef struct ioapic_legacy_irq_routing_t {
 #define IOAPIC_POST_TRIGGER_AMI           0x00000400
 /* The I/O APIC inside the 82374 ESC rather than an 82093AA: sixteen pins,
    version 11h with MRE 0Fh, no SMI# input, and a window the ESC moves with
-   its APICBASE register (ioapic_set_mmio_base). */
+   its APICBASE register (ioapic_set_mmio_base). The 82379AB SIO.A's is the
+   same: version 000F0011h, the same sixteen inputs, and an APICBASE of its
+   own (82378ZB/82379AB data sheet 3.1.27, 3.7.4, Figure 8). */
 #define IOAPIC_VARIANT_ESC                0x00000800
 /* No I/O APIC at all: the processor's own local APIC on a board without
    one, with no inputs and no register window of its own. */
 #define IOAPIC_VARIANT_NONE               0x00002000
-/* The I/O APIC inside the VIA VT82C686B: twenty-four pins with no SMI#
-   input, an Arbitration ID that always reads 0, and two registers past
-   the 82093AA's window, the IRQ Pin Assertion register at FEC00020h and the
-   EOI register at FEC00040h (VT82C686B data sheet 1.8, p. 116). Its window
-   is decoded while the southbridge's Internal APIC Enable says so
-   (ioapic_set_window_enabled). */
+/* The I/O APIC inside the VIA VT82C686B, and in the VT82C686A's CG silicon
+   with the same registers (VT82C686A data sheet 1.82, p. 116): twenty-four
+   pins with no SMI# input, an Arbitration ID that always reads 0, and two
+   registers past the 82093AA's window, the IRQ Pin Assertion register at
+   FEC00020h and the EOI register at FEC00040h (VT82C686B data sheet 1.8,
+   p. 116). Its window is decoded while the southbridge's Internal APIC
+   Enable says so (ioapic_set_window_enabled). */
 #define IOAPIC_VARIANT_VIA                0x00004000
 
 /* Append-only save ABI: loaders gate each later field by version. */
@@ -278,10 +289,13 @@ extern void           ioapic_retry_deliveries(void);
 extern void           ioapic_pic_intr(int active);
 extern int            ioapic_pci_intin_own_wire(uint8_t intin, uint8_t irq_line);
 extern uint8_t        ioapic_pirq_intin(uint8_t pirq);
+extern int            ioapic_pirq_steered_isa(void);
 extern void           ioapic_set_pin0_smi(void *ioapic, int smi);
 extern void           ioapic_intin_irq(uint8_t pin, int level, int set);
 extern void           ioapic_legacy_irq(uint16_t mask, int level, int set);
 extern int            ioapic_legacy_irq_enabled(void);
+extern uint8_t        ioapic_legacy_irq_intin(uint8_t irq);
+extern int            ioapic_intins_unmasked(uint32_t intins);
 extern void           ioapic_set_legacy_irq_routing(void *ioapic, const ioapic_legacy_irq_routing_t *routing);
 extern int            ioapic_state_save(ioapic_state_t *state);
 extern int            ioapic_state_load(const ioapic_state_t *state);
@@ -425,6 +439,9 @@ extern const device_t phoenix_486_jumper_pb430_device;
 
 extern const device_t ast_readout_device;
 extern const device_t ast_nvr_device;
+
+extern const device_t ibm_pc700_readout_device;
+extern const device_t ibm_pc700_power_device;
 
 extern const device_t radisys_config_device;
 

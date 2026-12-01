@@ -48,6 +48,10 @@ extern int isa_bridge_launch_server(int inst);
    previous launch of it is still running. Returns 1 if it was started. */
 extern int isa_bridge_launch_monitor(int inst);
 
+/* BUS_PROG_* state (bus_bridge.h) of the slot's server (prog 0) or
+   monitor (prog 1) running `cmd`. */
+extern int isa_bridge_prog_status(int inst, int prog, const char *cmd);
+
 #ifdef __cplusplus
 }
 #endif

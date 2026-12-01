@@ -179,7 +179,10 @@ machine_at_cubx_init(const machine_t *model)
 
     device_add(&i440bx_device);
     device_add(&piix4e_device);
-    device_add_params(&w83977_device, (void *) (W83977EF | W83977_AMI | W83977_NO_NVR));
+    /* PANSWOUT# goes to the PIIX4 LID input (PANSWIN# is not connected), where
+       the DSDT has the keyboard and mouse wake on GPE 0Bh; the BIOS sets
+       LID_POL for the active low pulse. */
+    device_add_params(&w83977_device, (void *) (W83977EF | W83977_AMI | W83977_NO_NVR | W83977_PANSWOUT_LID));
     device_add(machine_get_ide_device(machine));
     device_add(ics9xxx_get(ICS9250_08));
     device_add(&sst_flash_39sf020_device);
@@ -314,6 +317,10 @@ machine_at_acerv66ma_init(const machine_t *model)
     if (sound_card_current[0] == SOUND_INTERNAL)
         machine_snd = device_add(machine_get_snd_device(machine));
 
+    /* The on-board video; its BIOS is in the system BIOS. */
+    if ((gfxcard[0] == VID_INTERNAL) && machine_get_vid_device(machine))
+        device_add(machine_get_vid_device(machine));
+
     return ret;
 }
 
@@ -350,6 +357,11 @@ machine_at_bl440zx_init(const machine_t *model)
     /* TODO: Implement Intel E28F200 flash */
     device_add(&intel_flash_bxt_device);
     spd_register(SPD_TYPE_SDRAM, 0x3, 256);
+
+    /* The on-board ATI Rage Pro Turbo AGP, bus 1 behind the
+       82443ZX's AGP bridge (TPS Table 30); its BIOS is in the system BIOS. */
+    if ((gfxcard[0] == VID_INTERNAL) && machine_get_vid_device(machine))
+        device_add(machine_get_vid_device(machine));
 
     if ((net_cards_conf[0].device_num == NET_INTERNAL) && machine_get_net_device(machine))
         device_add(machine_get_net_device(machine));
@@ -523,6 +535,107 @@ machine_at_me99_init(const machine_t *model)
     hwm_values.voltages[2] = 1952; /* 3.3V, BIOS displays it as 3.54V */
     hwm_values.voltages[3] = 1984; /* 5V */
     hwm_values.voltages[4] = 2784; /* CPU temperature */
+
+    if ((gfxcard[0] == VID_INTERNAL) && machine_get_vid_device(machine))
+        device_add(machine_get_vid_device(machine));
+
+    if (sound_card_current[0] == SOUND_INTERNAL)
+        device_add(machine_get_snd_device(machine));
+
+    return ret;
+}
+
+static const device_config_t in620_config[] = {
+    // clang-format off
+    {
+        .name           = "bios",
+        .description    = "BIOS Version",
+        .type           = CONFIG_BIOS,
+        .default_string = "in620_108",
+        .default_int    = 0,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = { { 0 } },
+        .bios           = {
+            {
+                .name          = "AwardBIOS v4.51PG - Revision 1.00",
+                .internal_name = "in620_100",
+                .bios_type     = BIOS_NORMAL,
+                .files_no      = 1,
+                .local         = 0,
+                .size          = 262144,
+                .files         = { "roms/machines/in620/102100.BIN", "" }
+            },
+            {
+                .name          = "AwardBIOS v4.51PG - Revision 1.08 (Packard Bell)",
+                .internal_name = "in620_108",
+                .bios_type     = BIOS_NORMAL,
+                .files_no      = 1,
+                .local         = 0,
+                .size          = 262144,
+                .files         = { "roms/machines/in620/724108.bin", "" }
+            },
+            {
+                .name          = "AwardBIOS v4.51PG - Revision 1.20 (Monorail)",
+                .internal_name = "in620_120",
+                .bios_type     = BIOS_NORMAL,
+                .files_no      = 1,
+                .local         = 0,
+                .size          = 262144,
+                .files         = { "roms/machines/in620/b620370.120", "" }
+            },
+            { .files_no = 0 }
+        }
+    },
+    { .name = "", .description = "", .type = CONFIG_END }
+    // clang-format on
+};
+
+const device_t in620_device = {
+    .name          = "BCM IN620",
+    .internal_name = "in620",
+    .flags         = 0,
+    .local         = 0,
+    .init          = NULL,
+    .close         = NULL,
+    .reset         = NULL,
+    .available     = NULL,
+    .speed_changed = NULL,
+    .force_redraw  = NULL,
+    .config        = in620_config
+};
+
+int
+machine_at_in620_init(const machine_t *model)
+{
+    int         ret = 0;
+    const char *fn;
+
+    /* No ROMs available */
+    if (!device_available(model->device))
+        return ret;
+
+    device_context(model->device);
+    fn  = device_get_bios_file(machine_get_device(machine), device_get_config_bios("bios"), 0);
+    ret = bios_load_linear(fn, 0x000c0000, 262144, 0);
+    device_context_restore();
+
+    machine_at_common_init(model);
+
+    pci_init(PCI_CONFIG_TYPE_1 | FLAG_TRC_CONTROLS_CPURST);
+    pci_register_slot(0x00, PCI_CARD_NORTHBRIDGE, 0, 0, 0, 0);
+    pci_register_slot(0x01, PCI_CARD_SOUTHBRIDGE, 0, 0, 0, 0);
+    pci_register_slot(0x02, PCI_CARD_AGPBRIDGE,   1, 2, 3, 4);
+    pci_register_slot(0x09, PCI_CARD_SOUND,       1, 2, 3, 4);
+    pci_register_slot(0x0B, PCI_CARD_NORMAL,      2, 3, 4, 1);
+    pci_register_slot(0x0D, PCI_CARD_NORMAL,      3, 4, 1, 2);
+    pci_register_slot(0x0F, PCI_CARD_NORMAL,      4, 1, 2, 3);
+    pci_register_slot(0x11, PCI_CARD_NORMAL,      3, 4, 1, 2);
+
+    device_add(&sis_620_device);
+    device_add_params(&w83877_device, (void *) (W83877TF | W83877_3F0));
+    device_add(&amd_flash_29f002nbt_device);
+    spd_register(SPD_TYPE_SDRAM, 0x3, 512);
 
     if ((gfxcard[0] == VID_INTERNAL) && machine_get_vid_device(machine))
         device_add(machine_get_vid_device(machine));
@@ -760,6 +873,127 @@ machine_at_cuv4xls_init(const machine_t *model)
     return ret;
 }
 
+static const device_config_t cairo5_config[] = {
+    // clang-format off
+    {
+        .name           = "bios",
+        .description    = "BIOS Version",
+        .type           = CONFIG_BIOS,
+        .default_string = "ms6309",
+        .default_int    = 0,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = { { 0 } },
+        .bios           = {
+            {
+                .name          = "AMIBIOS 6 (071595) - Revision 1.5",
+                .internal_name = "ms6309_15",
+                .bios_type     = BIOS_NORMAL,
+                .files_no      = 1,
+                .local         = 0,
+                .size          = 262144,
+                .files         = { "roms/machines/cairo5/a6309vms.150", "" }
+            },
+            {
+                .name          = "AMIBIOS 6 (071595) - Revision 1.9",
+                .internal_name = "ms6309",
+                .bios_type     = BIOS_NORMAL,
+                .files_no      = 1,
+                .local         = 0,
+                .size          = 262144,
+                .files         = { "roms/machines/cairo5/a6309vms.190", "" }
+            },
+            {
+                .name          = "PhoenixBIOS 4.0 Release 6.0 - Revision 08BV (Samsung)",
+                .internal_name = "cairo5",
+                .bios_type     = BIOS_NORMAL,
+                .files_no      = 1,
+                .local         = 0,
+                .size          = 262144,
+                .files         = { "roms/machines/cairo5/08BV.BIN", "" }
+            },
+            { .files_no = 0 }
+        }
+    },
+    {
+        .name           = "disable_apic",
+        .description    = "Disable APIC",
+        .type           = CONFIG_BINARY,
+        .default_int    = 0,
+        .default_string = NULL,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = { { 0 } },
+        .bios           = { { 0 } }
+    },
+    { .name = "", .description = "", .type = CONFIG_END }
+    // clang-format on
+};
+
+const device_t cairo5_device = {
+    .name          = "MSI MS-6309",
+    .internal_name = "cairo5",
+    .flags         = 0,
+    .local         = 0,
+    .init          = NULL,
+    .close         = NULL,
+    .reset         = NULL,
+    .available     = NULL,
+    .speed_changed = NULL,
+    .force_redraw  = NULL,
+    .config        = cairo5_config
+};
+
+int
+machine_at_cairo5_init(const machine_t *model)
+{
+    /* The 686A's I/O APIC has the ISA IRQs on their own inputs and PIRQA-D#
+       on 16-19. */
+    static const ioapic_legacy_irq_routing_t cairo5_irq_routing = {
+        .irq_to_intin  = IOAPIC_LEGACY_IRQ_ROUTE_ISA,
+        .pirq_to_intin = IOAPIC_PIRQ_ROUTE_82093AA
+    };
+    int         ret = 0;
+    const char *fn;
+    void *pipc;
+    void *ioapic;
+
+    /* No ROMs available */
+    if (!device_available(model->device))
+        return ret;
+
+    device_context(model->device);
+    fn  = device_get_bios_file(machine_get_device(machine), device_get_config_bios("bios"), 0);
+    ret = bios_load_linear(fn, 0x000c0000, 262144, 0);
+    device_context_restore();
+
+    machine_at_common_init(model);
+
+    pci_init(PCI_CONFIG_TYPE_1);
+    pci_register_slot(0x00, PCI_CARD_NORTHBRIDGE, 0, 0, 0, 0);
+    pci_register_slot(0x07, PCI_CARD_SOUTHBRIDGE, 1, 2, 3, 4);
+    pci_register_slot(0x0E, PCI_CARD_NORMAL,      1, 2, 3, 0);
+    pci_register_slot(0x0F, PCI_CARD_NORMAL,      2, 3, 0, 1);
+    pci_register_slot(0x10, PCI_CARD_NORMAL,      3, 0, 1, 2);
+    pci_register_slot(0x11, PCI_CARD_NORMAL,      0, 1, 2, 3);
+    pci_register_slot(0x12, PCI_CARD_NORMAL,      2, 3, 4, 1);
+    pci_register_slot(0x01, PCI_CARD_AGPBRIDGE,   1, 2, 3, 4);
+
+    device_add(&via_apro133a_device);
+    pipc = device_add(&via_vt82c686a_device);
+    device_add(&winbond_flash_w29c020_device);
+    spd_register(SPD_TYPE_SDRAM, 0x7, 1024);
+
+    /* The 686A's internal I/O APIC. The board's BIOSes build no MP table
+       and turn the APIC off through Rx77[4] late in POST. */
+    ioapic = device_add_params(&ioapic_validated_up_device,
+                               (void *) (IOAPIC_TOPOLOGY_UP_APIC_DEFAULT | IOAPIC_VARIANT_VIA));
+    ioapic_set_legacy_irq_routing(ioapic, &cairo5_irq_routing);
+    via_pipc_set_ioapic(pipc, ioapic);
+
+    return ret;
+}
+
 static const device_config_t ms6318_config[] = {
     // clang-format off
     {
@@ -943,19 +1177,24 @@ machine_at_ms6318_init(const machine_t *model)
 }
 
 int
-machine_at_cairo5_init(const machine_t *model)
+machine_at_m790mr_init(const machine_t *model)
 {
-    /* The 686B's I/O APIC has the ISA IRQs on their own inputs and PIRQA-D#
-       on 16-19. */
-    static const ioapic_legacy_irq_routing_t cairo5_irq_routing = {
-        .irq_to_intin  = IOAPIC_LEGACY_IRQ_ROUTE_ISA,
-        .pirq_to_intin = IOAPIC_PIRQ_ROUTE_82093AA
+    /* The 686A's I/O APIC has the ISA IRQs on their own inputs, and PIRQ
+       A-D on INTIN16-19. The BIOS's MP table puts each PCI interrupt on the
+       input of the IRQ it steered that PIRQ to (00:0A INTA# on INTIN5 with
+       PIRQC# at IRQ5), level and active low, while its ACPI _PRT puts it on
+       the PIRQ's own input (00:09 INTA# on GSI 17), so the steered PIRQs
+       reach the I/O APIC both ways. */
+    static const ioapic_legacy_irq_routing_t m790mr_irq_routing = {
+        .irq_to_intin     = IOAPIC_LEGACY_IRQ_ROUTE_ISA,
+        .pirq_to_intin    = IOAPIC_PIRQ_ROUTE_82093AA,
+        .pirq_steered_isa = 1
     };
     void *pipc;
     void *ioapic;
     int   ret;
 
-    ret = bios_load_linear("roms/machines/cairo5/08BV.BIN",
+    ret = bios_load_linear("roms/machines/m790mr/010914s.rom",
                            0x000c0000, 262144, 0);
 
     if (bios_only || !ret)
@@ -966,24 +1205,30 @@ machine_at_cairo5_init(const machine_t *model)
     pci_init(PCI_CONFIG_TYPE_1);
     pci_register_slot(0x00, PCI_CARD_NORTHBRIDGE, 0, 0, 0, 0);
     pci_register_slot(0x07, PCI_CARD_SOUTHBRIDGE, 1, 2, 3, 4);
-    pci_register_slot(0x0E, PCI_CARD_NORMAL,      1, 2, 3, 0);
-    pci_register_slot(0x0F, PCI_CARD_NORMAL,      2, 3, 0, 1);
-    pci_register_slot(0x10, PCI_CARD_NORMAL,      3, 0, 1, 2);
-    pci_register_slot(0x11, PCI_CARD_NORMAL,      0, 1, 2, 3);
-    pci_register_slot(0x12, PCI_CARD_NORMAL,      2, 3, 4, 1);
+    pci_register_slot(0x09, PCI_CARD_NORMAL,      2, 3, 4, 1);
+    pci_register_slot(0x0A, PCI_CARD_NORMAL,      3, 4, 1, 2);
+    pci_register_slot(0x0B, PCI_CARD_NORMAL,      4, 1, 2, 3);
+    pci_register_slot(0x0C, PCI_CARD_NORMAL,      1, 2, 3, 4);
     pci_register_slot(0x01, PCI_CARD_AGPBRIDGE,   1, 2, 3, 4);
 
     device_add(&via_apro133a_device);
-    pipc = device_add(&via_vt82c686b_device);
-    device_add(&winbond_flash_w29c020_device);
+    pipc = device_add(&via_vt82c686a_device);
+    device_add(&sst_flash_39sf020_device); /* assumed */
     spd_register(SPD_TYPE_SDRAM, 0x7, 1024);
 
-    /* The 686B's internal I/O APIC. The board's BIOSes build no MP table
-       and turn the APIC off through Rx77[4] late in POST. */
+    /* The 686A's internal I/O APIC. The BIOS is AMI, so the MP table is in
+       place by POST code 00h (IOAPIC_POST_TRIGGER_AMI). */
     ioapic = device_add_params(&ioapic_validated_up_device,
-                               (void *) (IOAPIC_TOPOLOGY_UP_APIC_DEFAULT | IOAPIC_VARIANT_VIA));
-    ioapic_set_legacy_irq_routing(ioapic, &cairo5_irq_routing);
+                               (void *) (IOAPIC_TOPOLOGY_UP_APIC_DEFAULT | IOAPIC_POST_TRIGGER_AMI | IOAPIC_VARIANT_VIA));
+    ioapic_set_legacy_irq_routing(ioapic, &m790mr_irq_routing);
     via_pipc_set_ioapic(pipc, ioapic);
+
+    hwm_values.temperatures[0] += 2; /* CPU offset */
+    hwm_values.temperatures[1] += 2; /* System offset */
+    hwm_values.temperatures[2] = 0;  /* unused */
+
+    if (sound_card_current[0] == SOUND_INTERNAL)
+        device_add(machine_get_snd_device(machine));
 
     return ret;
 }

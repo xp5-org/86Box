@@ -5,6 +5,7 @@
 #endif
 
 #include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -23,6 +24,7 @@
 #include <86box/hdd.h>
 #include <86box/path.h>
 #include <86box/plat.h>
+#include <86box/runctl.h>
 #include <86box/ui.h>
 #include <86box/version.h>
 #include "cpu.h"
@@ -191,6 +193,8 @@ plat_get_string(int i)
             return "Unable to load image \"%s\": libaaruformat.so is missing, which is required for Aaru format image support.";
         case STRING_CDROM_DVD_IN_CD_DRIVE:
             return "The DVD image \"%s\" has been inserted into a drive that does not support DVD media and will be ignored.";
+        case STRING_CDROM_IMAGE_TOO_LARGE:
+            return "The image \"%s\" exceeds the maximum capacity of this drive and will be ignored.";
         case STRING_CHARDEV_CONNECT_ERROR:
             return "%s: Could not connect to %s: %s";
         case STRING_CHARDEV_CREATE_ERROR:
@@ -201,6 +205,10 @@ plat_get_string(int i)
             return "%s: Virtual console already in use by %s";
         case STRING_CHARDEV_TERMINAL_ERROR:
             return "%s: Could not create terminal: %s";
+        case STRING_USB_NO_PORT:
+            return "%s was not connected: every USB port of this machine is in use.";
+        case STRING_USB_NO_CONTROLLER:
+            return "%s was not connected: this machine has no USB controller that can take devices.";
 #ifdef USE_VFIO
         case STRING_VFIO_NO_CONTAINER:
             return "VFIO: Could not open /dev/vfio/vfio: %s. Make sure the vfio-pci module is loaded.";
@@ -255,6 +263,21 @@ plat_language_code_r(UNUSED(int id), UNUSED(char *outbuf), UNUSED(int len))
 {
     /* or maybe not */
     return;
+}
+
+/* The SDL UI isn't translated; the host's language is what the locale says. */
+void
+plat_ui_language(char *outbuf, int len)
+{
+    static const char *vars[] = { "LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG" };
+    outbuf[0]                 = '\0';
+    for (size_t i = 0; i < (sizeof(vars) / sizeof(vars[0])); i++) {
+        const char *v = getenv(vars[i]);
+        if (v && v[0]) {
+            snprintf(outbuf, len, "%s", v);
+            return;
+        }
+    }
 }
 
 /*
@@ -418,6 +441,23 @@ plat_get_ticks(void)
     return (uint32_t) (plat_get_ticks_common() / 1000);
 }
 
+uint64_t
+plat_get_ns(void)
+{
+    static uint64_t start;
+    static uint64_t freq;
+
+    if (!freq) {
+        start = SDL_GetPerformanceCounter();
+        freq  = SDL_GetPerformanceFrequency();
+    }
+
+    const uint64_t t = SDL_GetPerformanceCounter() - start;
+
+    /* Split, so t * 1e9 can't overflow. */
+    return ((t / freq) * 1000000000ULL) + (((t % freq) * 1000000000ULL) / freq);
+}
+
 void
 plat_delay_ms(uint32_t count)
 {
@@ -441,31 +481,30 @@ plat_power_off(void)
        run before the main thread is terminated */
     cycles -= 99999999;
 
-    cpu_thread_run = 0;
+    runctl_request_stop();
 }
 
-extern bool fast_forward; /* sdl_main.c */
-
+/* Run state changes (runctl.h): mark the title while paused. */
 void
-plat_fast_forward(int on)
-{
-    fast_forward = !!on;
-}
-
-void
-plat_pause(int p)
+ui_notify(int what)
 {
     static char oldtitle[512];
+    static int  was_paused = 0;
     char        title[512];
 
-    if ((!!p) == dopause)
+    if (what == UI_NOTIFY_SPEED) {
+        ui_emu_status(runctl_speed());
+        return;
+    }
+    if (what != UI_NOTIFY_RUN_STATE)
         return;
 
-    if ((p == 0) && (time_sync & TIME_SYNC_ENABLED))
-        nvr_time_sync();
+    const int paused = (runctl_state() == RUN_PAUSED);
+    if (paused == was_paused)
+        return;
+    was_paused = paused;
 
-    do_pause(p);
-    if (p) {
+    if (paused) {
         strncpy(oldtitle, ui_window_title(NULL), sizeof(oldtitle) - 1);
         strcpy(title, oldtitle);
         strcat(title, " - PAUSED");

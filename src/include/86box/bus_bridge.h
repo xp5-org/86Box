@@ -48,6 +48,13 @@ typedef struct bus_bridge_ops_t {
     /* After a response, outside any other service call: do work the
        response asked for (DMA). May call bus_bridge_xfer(). Optional. */
     void (*service)(struct bus_bridge_t *br);
+    /* ISAB_CAP_EVENTS: apply one event's pins at its virtual time and run
+       the DMA cycles it asks for. Optional; without it the device's events
+       capability is not used. */
+    void (*event)(struct bus_bridge_t *br, uint32_t irq, uint32_t drq, uint32_t burst);
+    /* ISAB_CAP_EVENTS: called at every look at the ring, after the due
+       events, to retry DMA a masked channel could not give. Optional. */
+    void (*tick)(struct bus_bridge_t *br);
 } bus_bridge_ops_t;
 
 typedef struct bus_bridge_t {
@@ -69,6 +76,9 @@ typedef struct bus_bridge_t {
     double               retry_left_us;
     int                  warned;
     int                  in_service;
+    int                  in_sync_cb; /* bb_sync_cb sets the next SYNC itself */
+    volatile isab_events_t *ev; /* the device's event ring, NULL unless ISAB_CAP_EVENTS */
+    uint32_t                ev_tail;
 } bus_bridge_t;
 
 /* Start the sync timer and try to connect. Returns 1 if connected now. */
@@ -82,7 +92,21 @@ extern uint32_t bus_bridge_xfer(bus_bridge_t *br, uint32_t type, uint32_t region
                                 uint32_t data, uint32_t width, uint32_t flags);
 
 /* Run the program stored under `<prog>_cmd` in config section `sec`
-   unless an earlier launch for `slot` is still running. 1 if started. */
-extern int bus_bridge_launch(int slot, const char *sec, int prog);
+   unless an earlier launch for `slot` is still running, the same command
+   line runs elsewhere, or (servers) `shm_path` already has a live device.
+   1 if started. */
+extern int bus_bridge_launch(int slot, const char *sec, int prog, const char *shm_path);
+
+/* What bus_bridge_prog_status() reports for a companion program. */
+enum {
+    BUS_PROG_STOPPED = 0,
+    BUS_PROG_OURS,      /* started by this 86Box and still running */
+    BUS_PROG_ELSEWHERE, /* the same command line is running, started by someone else */
+    BUS_PROG_DEVICE     /* servers: another command is already serving shm_path */
+};
+
+/* Live state of the program running `cmd` (the edited command, which need
+   not be saved yet). Safe to poll. */
+extern int bus_bridge_prog_status(int slot, int prog, const char *cmd, const char *shm_path);
 
 #endif /*EMU_BUS_BRIDGE_H*/

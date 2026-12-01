@@ -24,6 +24,8 @@
 #include <stdlib.h>
 #include <string.h>
 #ifndef _WIN32
+#    include <dirent.h>
+#    include <errno.h>
 #    include <fcntl.h>
 #    include <sched.h>
 #    include <signal.h>
@@ -35,6 +37,9 @@
 #    include <unistd.h>
 #else
 #    include <windows.h>
+/* Windows has no shared-memory device side, so bb_connect always fails and the spin loops never run; these only
+   let them compile. */
+#    define sched_yield() SwitchToThread()
 #endif
 #define HAVE_STDARG_H
 #include <86box/86box.h>
@@ -47,6 +52,7 @@
 
 #define BB_TIMEOUT_MS 3000
 #define BB_RETRY_US   250000.0
+#define BB_EV_MIN_US  0.25 /* shortest wait between looks at the event ring */
 
 static void
 bb_disconnect(bus_bridge_t *br)
@@ -61,6 +67,7 @@ bb_disconnect(bus_bridge_t *br)
     br->fd = -1;
 #endif
     br->shm = NULL;
+    br->ev  = NULL;
 }
 
 static int
@@ -121,6 +128,11 @@ bb_connect(bus_bridge_t *br)
     /* Resume from wherever the device's sequence counter is, so a
        restarted 86Box can talk to a still-running device. */
     br->seq    = __atomic_load_n(&br->shm->resp_seq, __ATOMIC_ACQUIRE);
+    if ((br->desc.caps & ISAB_CAP_EVENTS) && (br->ops->event != NULL)) {
+        br->ev      = (volatile isab_events_t *) ((volatile uint8_t *) m + ISAB_EV_OFF);
+        br->ev_tail = __atomic_load_n(&br->ev->tail, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&br->ev->host_time_ps, (uint64_t) br->vtime_ps, __ATOMIC_RELEASE);
+    }
     br->warned = 0;
     pclog("%s bridge #%i: connected to %s (device pid %u)\n", br->ops->name, br->inst,
           br->shm_path, br->shm->server_pid);
@@ -149,16 +161,18 @@ bb_update_vtime(bus_bridge_t *br)
     br->last_tsc = now;
 }
 
-#ifndef _WIN32
 static uint64_t
 bb_now_ms(void)
 {
+#ifdef _WIN32
+    return (uint64_t) GetTickCount64();
+#else
     struct timespec ts;
 
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return ((uint64_t) ts.tv_sec * 1000ULL) + (ts.tv_nsec / 1000000);
-}
 #endif
+}
 
 uint32_t
 bus_bridge_xfer(bus_bridge_t *br, uint32_t type, uint32_t region, uint32_t addr,
@@ -186,6 +200,8 @@ bus_bridge_xfer(bus_bridge_t *br, uint32_t type, uint32_t region, uint32_t addr,
     shm->req_width    = width;
     shm->req_flags    = flags;
     shm->req_vtime_ps = (uint64_t) br->vtime_ps;
+    if (br->ev != NULL)
+        __atomic_store_n(&br->ev->host_time_ps, (uint64_t) br->vtime_ps, __ATOMIC_RELEASE);
     __atomic_store_n(&shm->req_seq, ++br->seq, __ATOMIC_RELEASE);
 
     /* The guest CPU is stalled on this access, exactly as it would be on
@@ -208,6 +224,28 @@ bus_bridge_xfer(bus_bridge_t *br, uint32_t type, uint32_t region, uint32_t addr,
     }
 
     ret = shm->resp_data;
+
+    /* With events, pins and DMA come from the ring at their own times; this
+       response is from the device's clock, which may be ahead of the guest. */
+    if (br->ev != NULL)
+        return ret;
+
+    /* The device may want its next SYNC sooner than the idle period (a timer
+       it has just been told to start): pull the sync timer in. Inside
+       bb_sync_cb, DMA cycles serviced during the SYNC included, the callback
+       reads the last reply and advances the timer itself; setting it here too
+       would add the delay twice. */
+    if ((type != ISAB_SYNC) && !br->in_sync_cb && shm->resp_next_ps) {
+        double want_us = ((double) shm->resp_next_ps - br->vtime_ps) / 1000000.0;
+
+        if (want_us < 1.0)
+            want_us = 1.0;
+        uint64_t want = (uint64_t) (want_us * TIMER_USEC);
+
+        if ((want_us < br->sync_us) && (!timer_is_enabled(&br->sync_timer) || (want < timer_get_remaining_u64(&br->sync_timer))))
+            timer_set_delay_u64(&br->sync_timer, want);
+    }
+
     if (br->ops->pins != NULL)
         br->ops->pins(br);
     if (!br->in_service && (br->ops->service != NULL)) {
@@ -219,11 +257,103 @@ bus_bridge_xfer(bus_bridge_t *br, uint32_t type, uint32_t region, uint32_t addr,
 #endif
 }
 
+/* Apply, in order, every event the device has written up to `now`. */
+static void
+bb_apply_events(bus_bridge_t *br, uint64_t now)
+{
+    while (br->ev != NULL) {
+        uint32_t                head = __atomic_load_n(&br->ev->head, __ATOMIC_ACQUIRE);
+        volatile isab_event_t *e;
+        uint32_t                irq;
+        uint32_t                drq;
+        uint32_t                burst;
+
+        if (br->ev_tail == head)
+            break;
+        e = &br->ev->ev[br->ev_tail % ISAB_EV_SLOTS];
+        if (e->vtime_ps > now)
+            break;
+        irq   = e->irq;
+        drq   = e->drq;
+        burst = e->burst;
+        br->ev_tail++;
+        __atomic_store_n(&br->ev->tail, br->ev_tail, __ATOMIC_RELEASE);
+        br->ops->event(br, irq, drq, burst);
+    }
+}
+
+/* Event mode: publish the guest's time, apply what is due, wait while the
+   guest is past the device's time, then come back at the next event or at
+   the device's time, whichever is first. */
+static void
+bb_events_cb(bus_bridge_t *br)
+{
+    uint64_t now;
+    uint64_t dev;
+    uint64_t next;
+    uint64_t start = 0;
+    uint32_t spins = 0;
+    uint32_t head;
+    double   delay;
+
+    bb_update_vtime(br);
+    now = (uint64_t) br->vtime_ps;
+    __atomic_store_n(&br->ev->host_time_ps, now, __ATOMIC_RELEASE);
+    for (;;) {
+        dev = __atomic_load_n(&br->ev->dev_time_ps, __ATOMIC_ACQUIRE);
+        bb_apply_events(br, now);
+        if ((br->ev != NULL) && (br->ops->tick != NULL))
+            br->ops->tick(br);
+        if (br->ev == NULL)
+            return;
+        if (dev >= now)
+            break;
+        /* The guest stands still here, as it would on a card that holds the
+           bus, until the device has simulated up to it. */
+        if (++spins < 4096)
+            continue;
+        if (start == 0)
+            start = bb_now_ms();
+        else if ((bb_now_ms() - start) > BB_TIMEOUT_MS) {
+            if (!br->warned)
+                pclog("%s bridge #%i: device time stuck at %llu ps, guest at %llu ps, disconnecting\n",
+                      br->ops->name, br->inst, (unsigned long long) dev, (unsigned long long) now);
+            br->warned = 1;
+            bb_disconnect(br);
+            return;
+        }
+        sched_yield();
+    }
+    /* Come back halfway to the device's time, so the device gets the guest's
+       new time while the guest still has half its lead to run: both sides
+       then run at once instead of taking turns. */
+    next = __atomic_load_n(&br->ev->dev_time_ps, __ATOMIC_ACQUIRE);
+    next = now + (next - now) / 2;
+    head = __atomic_load_n(&br->ev->head, __ATOMIC_ACQUIRE);
+    if ((br->ev_tail != head) && (br->ev->ev[br->ev_tail % ISAB_EV_SLOTS].vtime_ps < next))
+        next = br->ev->ev[br->ev_tail % ISAB_EV_SLOTS].vtime_ps;
+    delay = (next > now) ? ((double) (next - now) / 1000000.0) : 0.0;
+    if (delay < BB_EV_MIN_US)
+        delay = BB_EV_MIN_US;
+    if (delay > br->sync_us)
+        delay = br->sync_us;
+    timer_advance_u64(&br->sync_timer, (uint64_t) (delay * TIMER_USEC));
+}
+
 static void
 bb_sync_cb(void *priv)
 {
     bus_bridge_t *br    = (bus_bridge_t *) priv;
     double        delay = br->sync_us;
+
+    if (br->ev != NULL) {
+        bb_events_cb(br);
+        if (br->ev != NULL)
+            return;
+        delay = BB_EV_MIN_US;
+        timer_advance_u64(&br->sync_timer, (uint64_t) (delay * TIMER_USEC));
+        return;
+    }
 
     if (br->shm == NULL) {
         /* Not connected: only probe for the device every so often. */
@@ -235,7 +365,9 @@ bb_sync_cb(void *priv)
         br->retry_left_us = BB_RETRY_US;
     }
 
+    br->in_sync_cb = 1;
     bus_bridge_xfer(br, ISAB_SYNC, 0, 0, 0, 0, 0);
+    br->in_sync_cb = 0;
 
     /* Let the device pull the next SYNC in (e.g. its next sample or
        scanline) rather than waiting out the whole default period. */
@@ -289,8 +421,67 @@ static pid_t bb_prog_pid[BUS_PROG_COUNT][BUS_BRIDGE_SLOTS];
 static HANDLE bb_prog_proc[BUS_PROG_COUNT][BUS_BRIDGE_SLOTS];
 #endif
 
+#ifdef __linux__
+/* True if some other process's argv, joined by spaces, is exactly `cmd`
+   (a plain command line the shell exec'd straight into). */
+static int
+bb_cmd_running(const char *cmd)
+{
+    DIR           *d = opendir("/proc");
+    struct dirent *de;
+    int            found = 0;
+    size_t         len  = strlen(cmd);
+
+    if (d == NULL)
+        return 0;
+    while (!found && ((de = readdir(d)) != NULL)) {
+        char    path[64];
+        char    buf[4096];
+        FILE   *f;
+        size_t  n;
+        int     pid = atoi(de->d_name);
+
+        if ((pid <= 0) || (pid == (int) getpid()))
+            continue;
+        snprintf(path, sizeof(path), "/proc/%i/cmdline", pid);
+        if ((f = fopen(path, "rb")) == NULL)
+            continue;
+        n = fread(buf, 1, sizeof(buf) - 1, f);
+        fclose(f);
+        if (n == 0)
+            continue;
+        for (size_t i = 0; i + 1 < n; i++)
+            if (buf[i] == '\0')
+                buf[i] = ' ';
+        buf[n] = '\0';
+        if ((n > 0) && (buf[n - 1] == ' '))
+            buf[n - 1] = '\0';
+        found = (strlen(buf) == len) && (memcmp(buf, cmd, len) == 0);
+    }
+    closedir(d);
+    return found;
+}
+
+/* True if the device behind `shm_path` has a live server process. */
+static int
+bb_device_alive(const char *shm_path)
+{
+    isab_shm_t hdr;
+    int        fd = open(shm_path, O_RDONLY);
+    int        ok = 0;
+
+    if (fd < 0)
+        return 0;
+    if ((pread(fd, &hdr, sizeof(hdr), 0) == (ssize_t) sizeof(hdr)) && (hdr.magic == ISAB_MAGIC)
+        && (hdr.server_pid > 0))
+        ok = (kill((pid_t) hdr.server_pid, 0) == 0) || (errno == EPERM);
+    close(fd);
+    return ok;
+}
+#endif
+
 int
-bus_bridge_launch(int slot, const char *sec, int prog)
+bus_bridge_launch(int slot, const char *sec, int prog, const char *shm_path)
 {
     const char *cmd;
 
@@ -300,6 +491,20 @@ bus_bridge_launch(int slot, const char *sec, int prog)
     if ((cmd == NULL) || (*cmd == '\0'))
         return 0;
 
+#ifdef __linux__
+    /* Not just our own children: the testlist or a previous 86Box may have
+       started the same program, and two servers on one live sink make the
+       viewer flash between their frames. */
+    if ((prog == BUS_PROG_SERVER) && (shm_path != NULL) && bb_device_alive(shm_path)) {
+        pclog("bridge slot %i: %s not started, a device is already serving %s\n", slot,
+              bb_prog_name[prog], shm_path);
+        return 0;
+    }
+    if (bb_cmd_running(cmd)) {
+        pclog("bridge slot %i: %s not started, already running: %s\n", slot, bb_prog_name[prog], cmd);
+        return 0;
+    }
+#endif
 #ifndef _WIN32
     if (bb_prog_pid[prog][slot] > 0) {
         if (waitpid(bb_prog_pid[prog][slot], NULL, WNOHANG) == 0)
@@ -338,4 +543,31 @@ bus_bridge_launch(int slot, const char *sec, int prog)
     pclog("bridge slot %i: %s started: %s\n", slot, bb_prog_name[prog], cmd);
     return 1;
 #endif
+}
+
+int
+bus_bridge_prog_status(int slot, int prog, const char *cmd, const char *shm_path)
+{
+    if ((slot < 0) || (slot >= BUS_BRIDGE_SLOTS) || (prog < 0) || (prog >= BUS_PROG_COUNT))
+        return BUS_PROG_STOPPED;
+#ifndef _WIN32
+    if (bb_prog_pid[prog][slot] > 0) {
+        if (waitpid(bb_prog_pid[prog][slot], NULL, WNOHANG) == 0)
+            return BUS_PROG_OURS;
+        bb_prog_pid[prog][slot] = 0;
+    }
+#else
+    if ((bb_prog_proc[prog][slot] != NULL) && (WaitForSingleObject(bb_prog_proc[prog][slot], 0) == WAIT_TIMEOUT))
+        return BUS_PROG_OURS;
+#endif
+#ifdef __linux__
+    if ((cmd != NULL) && (*cmd != '\0') && bb_cmd_running(cmd))
+        return BUS_PROG_ELSEWHERE;
+    if ((prog == BUS_PROG_SERVER) && (shm_path != NULL) && bb_device_alive(shm_path))
+        return BUS_PROG_DEVICE;
+#else
+    (void) cmd;
+    (void) shm_path;
+#endif
+    return BUS_PROG_STOPPED;
 }

@@ -30,7 +30,6 @@
 #include <86box/fdd_86f.h>
 #include <86box/fdd_img.h>
 #include <86box/fdd_fdi.h>
-#include <86box/fdc.h>
 #include <fdi2raw.h>
 
 typedef struct fdi_t {
@@ -148,10 +147,10 @@ fdi_density(void *priv)
 {
     fdd_drive_t *drv        = (fdd_drive_t *) priv;
 
-    if (!fdc_is_mfm(drv->fdc))
+    if (!drv->ctrl->is_mfm(drv->ctrl_priv))
         return 0;
 
-    switch (fdc_get_bit_rate(drv->fdc)) {
+    switch (drv->ctrl->get_bit_rate(drv->ctrl_priv)) {
         case 0:
             return 2;
 
@@ -181,7 +180,7 @@ extra_bit_cells(void *priv, const int side)
 
     is_300_rpm = (fdd_getrpm(drv) == 300);
 
-    switch (fdc_get_bit_rate(drv->fdc)) {
+    switch (drv->ctrl->get_bit_rate(drv->ctrl_priv)) {
         case 0:
             raw_size = is_300_rpm ? 200000 : 166666;
             break;
@@ -319,16 +318,19 @@ fdi_load(void *priv, char *fn)
     d86f_unregister(drv);
 
     dev->fp = plat_fopen(fn, "rb");
+    if (!dev->fp)
+        goto fail;
     if (fread(header, 1, 25, dev->fp) != 25)
-        fatal("fdi_load(): Error reading header\n");
+        goto fail;
     if (fseek(dev->fp, 0, SEEK_SET) == -1)
-        fatal("fdi_load(): Error seeking to the beginning of the file\n");
+        goto fail;
     header[25] = 0;
     if (strcmp(header, "Formatted Disk Image file") != 0) {
         /* This is a Japanese FDI file. */
         fdi_log("fdi_load(): Japanese FDI file detected, redirecting to IMG loader\n");
         fclose(dev->fp);
         free(dev);
+        drv->image_close = img_close;
         img_load(drv, fn);
         return;
     }
@@ -337,6 +339,8 @@ fdi_load(void *priv, char *fn)
     drv->local     = dev;
 
     dev->h         = fdi2raw_header(dev->fp);
+    if (!dev->h)
+        goto fail;
     dev->lasttrack = fdi2raw_get_last_track(dev->h);
     dev->sides     = fdi2raw_get_last_head(dev->h) + 1;
 
@@ -357,9 +361,24 @@ fdi_load(void *priv, char *fn)
 
     d86f_common_handlers(drv);
 
-    drv->seek = fdi_seek;
+    const fdd_format_t ops = {
+        .seek = fdi_seek
+    };
+
+    fdd_format_set(drv, &ops);
 
     fdi_log("Loaded as FDI\n");
+    return;
+
+fail:
+    if (dev->h)
+        fdi2raw_header_free(dev->h);
+    if (dev->fp)
+        fclose(dev->fp);
+    free(dev);
+    drv->local = NULL;
+    drv->empty = 1;
+    memset(drv->image_path, 0, sizeof(drv->image_path));
 }
 
 void
@@ -373,7 +392,7 @@ fdi_close(void *priv)
 
     d86f_unregister(drv);
 
-    drv->seek = NULL;
+    drv->fmt.seek = NULL;
 
     if (dev->h)
         fdi2raw_header_free(dev->h);

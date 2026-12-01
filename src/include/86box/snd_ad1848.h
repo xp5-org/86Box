@@ -118,6 +118,8 @@ typedef struct ad1848_t {
     int16_t buffer[SOUNDBUFLEN * 2];
     int     pos;
 
+    const int *clock; /* NULL: the shared stream clock */
+
     void   *cram_priv;
     void   (*cram_write)(uint16_t addr, uint8_t val, void *priv);
     uint8_t (*cram_read)(uint16_t addr, void *priv);
@@ -136,6 +138,7 @@ extern void ad1848_speed_changed(ad1848_t *ad1848);
 extern void ad1848_set_cd_audio_channel(void *priv, int channel);
 extern void ad1848_filter_cd_audio(int channel, double *buffer, void *priv);
 extern void ad1848_filter_channel(void* priv, int channel, double* out_l, double* out_r);
+extern void ad1848_update_cd_vol(ad1848_t *ad1848);
 
 extern void ad1848_init(ad1848_t *ad1848, uint8_t type);
 

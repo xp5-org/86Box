@@ -115,7 +115,6 @@ static mouse_t mouse_devices[] = {
 #ifdef USE_GENIBUS
     { &mouse_genibus_device            },
 #endif
-
     { &mouse_mssystems_device          },
     { &mouse_mssystems_bus_device      },
     { &mouse_msserial_device           },
@@ -125,6 +124,7 @@ static mouse_t mouse_devices[] = {
 #ifdef USE_STANDALONE_QUICKPORT
     { &mouse_upc_standalone_device     },
 #endif
+    { &mouse_usb_device                },
     { NULL                             }
     // clang-format on
 };
@@ -132,14 +132,14 @@ static mouse_t mouse_devices[] = {
 static mouse_t tablet_devices[] = {
     { &mouse_none_device                },
     { &tablet_internal_device           },
-#ifdef USE_WACOM
-    { &mouse_wacom_tablet_device        },
-    { &mouse_wacom_artpad_tablet_device },
-#endif
     { &mouse_mtouch_device              },
-    { &mouse_ibm7690_touch_device        },
     { &mouse_cga_lightpen_device        },
+    { &mouse_elo_device                 },
+    { &mouse_ibm7690_touch_device       },
     { &mouse_pxl_380_device             },
+    { &mouse_wacom_artpad_tablet_device },
+    { &mouse_wacom_tablet_device        },
+    { &tablet_usb_device                },
     { NULL                              }
 };
 
@@ -243,7 +243,7 @@ mouse_scale_coord_x(double x, int mul)
     double ratio = 1.0;
 
     if (!mouse_raw)        
-        ratio = ((double) monitors[0].mon_unscaled_size_x) / monitors[0].mon_res_x;
+        ratio = ((double) monitors[0].mon_unscaled_size_x) / monitors[0].mon_picture_x;
 
     if (mul)
         x *= ratio;
@@ -259,7 +259,7 @@ mouse_scale_coord_y(double y, int mul)
     double ratio = 1.0;
 
     if (!mouse_raw)        
-        ratio = ((double) monitors[0].mon_efscrnsz_y) / monitors[0].mon_res_y;
+        ratio = ((double) monitors[0].mon_efscrnsz_y) / monitors[0].mon_picture_y;
 
     if (mul)
         y *= ratio;
@@ -367,12 +367,12 @@ mouse_subtract_y(int *delta_y, int *o_y, int min, int max, int invert, int abs)
     if (o_y != NULL)
         *o_y = 1;
 
-    ds_y = mouse_scale_coord_x(real_y, 1);
+    ds_y = mouse_scale_coord_y(real_y, 1);
 
     if (ds_y >= 0.0)
-        scaled_y = (int) floor(mouse_scale_coord_x(real_y, 1));
+        scaled_y = (int) floor(mouse_scale_coord_y(real_y, 1));
     else
-        scaled_y = (int) ceil(mouse_scale_coord_x(real_y, 1));
+        scaled_y = (int) ceil(mouse_scale_coord_y(real_y, 1));
 
     if (real_y > smax_y) {
         if (abs) {

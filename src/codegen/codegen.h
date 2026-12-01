@@ -53,6 +53,10 @@ typedef struct codeblock_t {
 
     uint64_t  page_mask, page_mask2;
     uint64_t *dirty_mask, *dirty_mask2;
+    /*While the current code has the entry check (CODEBLOCK_CHECKED): the
+      two dirty words of its chunks, which writes still set and the link
+      routine tests with page_mask and page_mask2; otherwise NULL*/
+    uint64_t *chk_dirty;
 
     /*Previous and next pointers, for the codeblock list associated with
       each physical page. Two sets of pointers, as a codeblock can be
@@ -67,13 +71,58 @@ typedef struct codeblock_t {
     /*Run since eviction's sweep last passed it: the sweep passes it over
       once (codegen_delete_random_block).*/
     uint8_t used;
+
+    /*One bit per run from block->data still needed to pay for compiling.
+      Each dispatcher or linked entry shifts right, saturating at zero
+      without a branch. The compile pass itself does not count as a run.*/
+    uint8_t runs_left;
+
+    /*Self-modifying-code thrash tracking: each time this block is compiled
+      and then rewritten before it paid for itself (runs_left still not 0),
+      smc_strikes goes up and, past a few, arms smc_cooldown_until (a tsc
+      deadline). Until then the dynarec does not compile the block again but
+      interprets it, since compiling code that is rewritten before it can be
+      reused enough just adds cost with no payback. A compile that *did* pay
+      for itself resets smc_strikes to 0. Kept per block, so code that is
+      rewritten often does not keep other code on its page from compiling.*/
+    uint8_t  smc_strikes;
+    uint64_t smc_cooldown_until;
+
+    /*A second link for each of the two page lists: to the page's blocks
+      whose dirty test reads the dirty bits of the same 64-byte chunk
+      (chunk_key), or to the page's other blocks (chunk_key 64), so that a
+      flush visits only the blocks over dirty chunks. chunk_lists is the
+      page's entry in the table of those lists. list_stamp grows with every
+      listing: the page lists, filled at the head, are in falling list_stamp
+      order.*/
+    uint32_t chunk_prev, chunk_next;
+    uint32_t chunk_prev_2, chunk_next_2;
+    uint32_t chunk_lists, chunk_lists_2;
+    uint8_t  chunk_key, chunk_key_2;
+    uint64_t list_stamp;
 } codeblock_t;
+
+/*Keep the cutoff below the measured break-even point for fragmented SMC
+  workloads: a block that ran this often is cheaper to compile than to
+  repeatedly interpret, even if shorter blocks could benefit for longer.*/
+#define SMC_THRASH_MIN_RUNS 8
+#define SMC_THRASH_RUN_MASK ((1u << SMC_THRASH_MIN_RUNS) - 1)
+
+#if SMC_THRASH_MIN_RUNS < 1 || SMC_THRASH_MIN_RUNS > 8
+#    error SMC reuse tracking must fit in one byte
+#endif
+
+/*Most guest instructions a block is compiled from.*/
+#define MAX_INSTRUCTION_COUNT 50
 
 extern codeblock_t *codeblock;
 
 extern uint32_t *codeblock_hash;
 
 extern uint8_t *block_write_data;
+
+extern int     codegen_timing_peek;
+extern uint8_t codegen_peekb(uint32_t addr);
 
 
 /*Code block uses FPU*/
@@ -92,6 +141,12 @@ extern uint8_t *block_write_data;
 #define CODEBLOCK_IN_DIRTY_LIST 0x40
 /*Code block is not inlining immediate parameters, parameters must be fetched from memory*/
 #define CODEBLOCK_NO_IMMEDIATES 0x80
+/*Code block is on the block list of its first page*/
+#define CODEBLOCK_IN_PAGE_LIST 0x100
+/*Code block is compiled with an entry check: while its current code has one,
+  writes do not mark it and the check compares its bytes with memory on every
+  entry instead (CODEGEN_BACKEND_HAS_ENTRY_CHECK)*/
+#define CODEBLOCK_CHECKED 0x200
 
 #define BLOCK_PC_INVALID        0xffffffff
 
@@ -103,8 +158,15 @@ get_block_nr(codeblock_t *block)
     return ((uintptr_t) block - (uintptr_t) codeblock) / sizeof(codeblock_t);
 }
 
+/*Blocks are keyed by CS base and physical address, but blocks with the same
+  key can still differ in their linear address (the same physical code mapped
+  at another address in another process, such as a shared library).
+  codeblock_tree_add() puts each later one to the right of an equal key, so
+  the walk has to go on past a key that matches until the linear address
+  matches too. Stopping at the first one never found the others: every
+  lookup that missed the hash slot then compiled the code again.*/
 static inline codeblock_t *
-codeblock_tree_find(uint32_t phys, uint32_t _cs)
+codeblock_tree_find(uint32_t phys, uint32_t _cs, uint32_t pc)
 {
     codeblock_t *block;
     uint64_t     a = _cs | ((uint64_t) phys << 32);
@@ -116,7 +178,7 @@ codeblock_tree_find(uint32_t phys, uint32_t _cs)
     while (block) {
         uint64_t block_cmp = block->_cs | ((uint64_t) block->phys << 32);
         if (a == block_cmp) {
-            if (!((block->status ^ cpu_cur_status) & CPU_STATUS_FLAGS) && ((block->status & cpu_cur_status & CPU_STATUS_MASK) == (cpu_cur_status & CPU_STATUS_MASK)))
+            if ((block->pc == pc) && !((block->status ^ cpu_cur_status) & CPU_STATUS_FLAGS) && ((block->status & cpu_cur_status & CPU_STATUS_MASK) == (cpu_cur_status & CPU_STATUS_MASK)))
                 break;
         }
         if (a < block_cmp)
@@ -281,9 +343,42 @@ codeblock_tree_delete(codeblock_t *block)
 
 void codegen_mark_code_present_multibyte(codeblock_t *block, uint32_t start_pc, int len);
 
+/*The second 4 KB page's walk (dynarec_fetch_walk), emitted once per compile
+  where the interpreter's fetch first reads from that page: at the front of
+  the instruction whose own fetch reaches it, else where a handler takes a
+  byte from it (codegen_fetch_walk_mark). codegen_fetch_walk_off: the marks
+  of bytes that fetch covers, which do not walk. codegen_fetch_walk_defer:
+  the marks of an EA whose walk is made later, by a hand-over's op in its
+  fetch_ea or after a compiled x87 instruction's address is formed; the
+  address is kept in codegen_fetch_walk_deferred with bit 0 set, 0 for
+  none. Such a walk is past the instruction's front, where the bytes before
+  it are on the first page (a page-2 byte among those the front fetch reads
+  walks there), so its address is always a page's first byte, linear 0
+  included, and the low bits are free*/
+extern int      codegen_page2_walked;
+extern int      codegen_fetch_walk_off;
+extern int      codegen_fetch_walk_defer;
+extern uint32_t codegen_fetch_walk_deferred;
+extern void     codegen_fetch_walk(uint32_t addr);
+extern int      dynarec_fetch_walk(uint32_t addr);
+
+/*The walk for bytes a handler takes, where it is called. The interpreter's
+  op fetches an immediate after the EA and the segment's null and writable
+  test, before the operand (IMUL and TEST r/m,imm read the operand first),
+  so a handler that marks it after the access calls this there. In a block
+  that reads its immediates from RAM (CODEBLOCK_NO_IMMEDIATES) an immediate
+  not wholly on the first page is still marked (immediate_off_first_page)*/
+static inline void
+codegen_fetch_walk_mark(codeblock_t *block, uint32_t start_pc, int len)
+{
+    if (!codegen_page2_walked && !codegen_fetch_walk_off && (((start_pc + len - 1) ^ block->pc) & ~0xfff))
+        codegen_fetch_walk(((start_pc ^ block->pc) & ~0xfff) ? start_pc : ((start_pc + len - 1) & ~0xfff));
+}
+
 static inline void
 codegen_mark_code_present(codeblock_t *block, uint32_t start_pc, int len)
 {
+    codegen_fetch_walk_mark(block, start_pc, len);
     if (len == 1) {
         if (block->flags & CODEBLOCK_BYTE_MASK) {
             if (!((start_pc ^ block->pc) & ~0x3f)) /*Starts in second page*/
@@ -308,6 +403,8 @@ extern void codegen_block_start_recompile(codeblock_t *block);
 extern void codegen_block_end_recompile(codeblock_t *block);
 extern int  codegen_block_restore_version(codeblock_t *block);
 extern void codegen_block_version_check_ins(uint32_t addr);
+extern int  codegen_block_check(codeblock_t *block);
+extern int  codegen_block_put_back(codeblock_t *block);
 extern void codegen_block_end(void);
 extern void codegen_delete_block(codeblock_t *block);
 extern void codegen_generate_call(uint8_t opcode, OpFn op, uint32_t fetchdat, uint32_t new_pc, uint32_t old_pc);
@@ -322,6 +419,25 @@ extern void codegen_check_seg_write(codeblock_t *block, struct ir_data_t *ir, x8
 extern void codegen_check_regs(void);
 
 extern int codegen_purge_purgable_list(void);
+
+/*The entry check the backend puts in front of the block being compiled: the
+  two dirty words of the block's chunks, dirty[0] and dirty[1], tested with
+  dirty_bits[0] and dirty_bits[1] (written since: as a block marked by writes
+  and dirty, it goes to the C loop); then nr words of its two chunks, at their
+  host address in the mapping exec (as read from exec_slot) plus offset, each
+  compared as (word ^ chk[2n]) & chk[2n + 1], word[n] words from that address.
+  nr 0 is no check.*/
+typedef struct codegen_entry_check_t {
+    const uint64_t *dirty;
+    uint64_t        dirty_bits[2];
+    uint8_t       **exec_slot;
+    const uint8_t  *exec;
+    uint32_t        offset;
+    int             nr;
+    const uint8_t  *word;
+    const uint64_t *chk;
+} codegen_entry_check_t;
+extern codegen_entry_check_t codegen_entry_check;
 /*Delete a random code block to free memory. This is obviously quite expensive, and
   will only be called when the allocator is out of memory*/
 extern void codegen_delete_random_block(int required_mem_block);
@@ -341,6 +457,16 @@ extern void (*codegen_timing_block_start)(void);
 extern void (*codegen_timing_block_end)(void);
 extern int (*codegen_timing_jump_cycles)(void);
 
+/*What a model's block start keeps from the block before*/
+typedef struct codegen_timing_state_t {
+    uint32_t regmask_modified;
+    int      fpu_latency;
+    int      fpu_st_latency[8];
+} codegen_timing_state_t;
+
+extern void (*codegen_timing_save)(codegen_timing_state_t *state);
+extern void (*codegen_timing_load)(const codegen_timing_state_t *state);
+
 typedef struct codegen_timing_t {
     void (*start)(void);
     void (*prefix)(uint8_t prefix, uint32_t fetchdat);
@@ -348,6 +474,10 @@ typedef struct codegen_timing_t {
     void (*block_start)(void);
     void (*block_end)(void);
     int (*jump_cycles)(void);
+    /*save copies the kept state out, load sets it, or clears it when given
+      NULL. NULL where block start clears it all*/
+    void (*save)(codegen_timing_state_t *state);
+    void (*load)(const codegen_timing_state_t *state);
 } codegen_timing_t;
 
 extern codegen_timing_t codegen_timing_pentium;
@@ -378,8 +508,41 @@ extern uint32_t op_old_pc;
 extern int codegen_flags_changed;
 /*Forgets the block's inline flags rebuilds (codegen_ops_helpers.c)*/
 extern void codegen_flags_known_reset(void);
+/*An inline flags rebuild of the block: its uops start..end-1 and the bits of
+  flags it writes*/
+typedef struct codegen_flags_inline_t {
+    int      start;
+    int      end;
+    uint16_t written;
+} codegen_flags_inline_t;
+extern int codegen_flags_inline_sites(const codegen_flags_inline_t **sites);
+/*A flag read compiled as one uop in place of the one uop calling func: the
+  bits of flags the call reads as the dead flags pass sees it, and the uop
+  that set the flags op it was compiled for when an unrolled copy whose loop
+  starts after that uop must call func instead (-1 otherwise). pair: the uop
+  writes 16 bits of its register and the next uop, a CMP_IMM_JZ/JNZ_DEST,
+  tests them; a copy that calls func tests the whole result instead*/
+typedef struct codegen_flags_read_t {
+    int      uop;
+    uint16_t read;
+    int      producer;
+    void    *func;
+    int      pair;
+} codegen_flags_read_t;
+extern int codegen_flags_read_sites(const codegen_flags_read_t **sites);
+
+/*Set while the block being recompiled is a V86 block entered with every
+  segment limit 0..0xffff (CPU_STATUS_NOT64K clear): V86 segment loads keep
+  them so, an instruction run by the interpreter may not*/
+extern int codegen_v86_64k;
+/*The first uop of the instruction being recompiled*/
+extern int codegen_instr_first_uop;
 
 extern int codegen_fpu_entered;
+/*Set when a compiled instruction since the block's last pending exception
+  check can have set ES and gone on: the next waiting x87 instruction checks
+  again although the block has entered the FPU*/
+extern int codegen_fpu_es_check;
 extern int codegen_mmx_entered;
 
 extern int codegen_fpu_loaded_iq[8];
@@ -390,10 +553,39 @@ extern int codegen_in_recompile;
 void codegen_generate_reset(void);
 
 int  codegen_get_instruction_uop(codeblock_t *block, uint32_t pc, int *first_instruction, int *TOP);
+void codegen_get_instruction_entered(int ins, int *fpu_entered, int *fpu_es_check, int *mmx_entered);
+void codegen_get_instruction_tags(int ins, uint8_t *tag_valid, uint8_t *tag_empty);
 void codegen_set_loop_start(struct ir_data_t *ir, int first_instruction);
 
 #ifdef DEBUG_EXTRA
 extern uint32_t instr_counts[256 * 256];
 #endif
+
+/*Compiled far transfers: the x86seg routine and the globals around it
+  (386_dynarec_ops.c)*/
+extern void dynarec_iret_pm(int is32);
+extern void dynarec_iret_cs(uint16_t seg);
+extern int  dynarec_dtr(uint32_t op);
+extern void dynarec_lmsw(uint16_t tempw);
+extern int  dynarec_call_far_w(uint16_t new_cs, uint32_t ret_pc);
+extern int  dynarec_call_far_l(uint16_t new_cs, uint32_t ret_pc);
+
+/*The interpreted loop's RF handling after an instruction, with the 486
+  debug registers option (386_dynarec_ops.c)*/
+extern void dynarec_rf_after_op(void);
+
+/*Compiled MOV CRx and MOV DRx: the control register writes with what they
+  flush, and the debug register accesses (386_dynarec_ops.c)*/
+extern int  dynarec_mov_cr0(uint32_t rm);
+extern void dynarec_mov_cr2(uint32_t rm);
+extern int  dynarec_mov_cr3(uint32_t rm);
+extern int  dynarec_mov_cr4(uint32_t rm);
+extern int  dynarec_mov_drx_gd(void);
+extern int  dynarec_mov_drx(uint32_t op);
+
+/*A compiled MOV SS and the instruction after it (codegen.c)*/
+extern int      codegen_mov_ss_pair_valid;
+extern uint32_t codegen_mov_ss_pair_pc;
+extern int      codegen_instruction_room(void);
 
 #endif

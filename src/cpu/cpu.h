@@ -18,109 +18,10 @@
  *          Copyright 2016-2018 leilei.
  *          Copyright 2016-2020 Miran Grca.
  */
-#ifndef EMU_CPU_H
-#define EMU_CPU_H
+#ifndef EMU_CPU_TABLE_H
+#define EMU_CPU_TABLE_H
 
-enum {
-    FPU_NONE,
-    FPU_8087,
-    FPU_80187,
-    FPU_287,
-    FPU_287XL,
-    FPU_387,
-    FPU_487SX,
-    FPU_INTERNAL
-};
-
-enum {
-    CPU_8088 = 1, /* 808x class CPUs */
-    CPU_80C88,
-    CPU_8086,
-    CPU_8086_MAZOVIA,
-    CPU_V20, /* NEC 808x class CPUs */
-    CPU_V30,
-    CPU_188, /* 18x class CPUs */
-    CPU_186,
-    CPU_286,   /* 286 class CPUs */
-    CPU_386SX, /* 386 class CPUs */
-    CPU_IBM386SLC,
-    CPU_IBM486SLC,
-    CPU_386DX,
-    CPU_IBM486BL,
-    CPU_RAPIDCAD,
-    CPU_486SLC,
-    CPU_486DLC,
-    CPU_i486SX, /* 486 class CPUs */
-    CPU_Am486SX,
-    CPU_Cx486S,
-    CPU_i486DX,
-    CPU_Am486DX,
-    CPU_Am486DXL,
-    CPU_Cx486DX,
-    CPU_STPC,
-    CPU_i486SX_SLENH,
-    CPU_i486DX_SLENH,
-    CPU_ENH_Am486DX,
-    CPU_Cx5x86,
-    CPU_P24T,
-    CPU_WINCHIP, /* 586 class CPUs */
-    CPU_WINCHIP2,
-    CPU_PENTIUM,
-    CPU_PENTIUMMMX,
-    CPU_Cx6x86,
-    CPU_Cx6x86MX,
-    CPU_Cx6x86L,
-    CPU_CxGX1,
-    CPU_K5,
-    CPU_5K86,
-    CPU_K6,
-    CPU_K6_2,
-    CPU_K6_2C,
-    CPU_K6_3,
-    CPU_K6_2P,
-    CPU_K6_3P,
-    CPU_CYRIX3S,
-    CPU_PENTIUMPRO, /* 686 class CPUs */
-    CPU_PENTIUM2,
-    CPU_PENTIUM2D
-};
-
-enum {
-    CPU_PKG_8088             = (1 << 0),
-    CPU_PKG_80C88            = (1 << 28),
-    CPU_PKG_8088_EUROPC      = (1 << 1),
-    CPU_PKG_8088_VTECH       = (1 << 2),
-    CPU_PKG_8086             = (1 << 3),
-    CPU_PKG_8086_MAZOVIA     = (1 << 4),
-    CPU_PKG_8086_VTECH       = (1 << 5),
-    CPU_PKG_188              = (1 << 6),
-    CPU_PKG_186              = (1 << 7),
-    CPU_PKG_286              = (1 << 8),
-    CPU_PKG_386SX            = (1 << 9),
-    CPU_PKG_386DX            = (1 << 10),
-    CPU_PKG_386DX_DESKPRO386 = (1 << 11),
-    CPU_PKG_M6117            = (1 << 12),
-    CPU_PKG_386SLC_IBM       = (1 << 13),
-    CPU_PKG_486SLC           = (1 << 14),
-    CPU_PKG_486SLC_IBM       = (1 << 15),
-    CPU_PKG_486BL            = (1 << 16),
-    CPU_PKG_486DLC           = (1 << 17),
-    CPU_PKG_SOCKET1          = (1 << 18),
-    CPU_PKG_SOCKET3          = (1 << 19),
-    CPU_PKG_SOCKET3_PC330    = (1 << 20),
-    CPU_PKG_STPC             = (1 << 21),
-    CPU_PKG_SOCKET4          = (1 << 22),
-    CPU_PKG_SOCKET5_7        = (1 << 23),
-    CPU_PKG_SOCKET8          = (1 << 24),
-    CPU_PKG_SLOT1            = (1 << 25),
-    CPU_PKG_SLOT2            = (1 << 26),
-    CPU_PKG_SOCKET370        = (1 << 27)
-};
-
-#define CPU_SUPPORTS_DYNAREC 1
-#define CPU_REQUIRES_DYNAREC 2
-#define CPU_ALTERNATE_XTAL   4
-#define CPU_FIXED_MULTIPLIER 8
+#include "cpu_table.h"
 
 #define CCR1_USE_SMI  (1 << 1)
 #define CCR1_SMAC     (1 << 2)
@@ -128,44 +29,15 @@ enum {
 
 #define CCR3_SMI_LOCK (1 << 0)
 #define CCR3_NMI_EN   (1 << 1)
+#define CCR3_MAPEN    (1 << 4) /* MediaGX: MAPEN is the one bit, 7:5 are LSS_x */
+
+#define CCR4_SMI_NEST (1 << 6) /* MediaGX */
 
 #if (defined __amd64__ || defined _M_X64)
 #    define LOOKUP_INV -1LL
 #else
 #    define LOOKUP_INV -1
 #endif
-
-typedef struct fpu_t {
-    const char *name;
-    const char *internal_name;
-    const int   type;
-} FPU;
-
-typedef struct cpu_t {
-    const char *name;
-    uint64_t    cpu_type;
-    const FPU  *fpus;
-    uint32_t    rspeed;
-    double      multi;
-    uint16_t    voltage;
-    uint32_t    edx_reset;
-    uint32_t    cpuid_model;
-    uint16_t    cyrix_id;
-    uint8_t     cpu_flags;
-    int8_t      mem_read_cycles;
-    int8_t      mem_write_cycles;
-    int8_t      cache_read_cycles;
-    int8_t      cache_write_cycles;
-    int8_t      atclk_div;
-} CPU;
-
-typedef struct {
-    const uint32_t package;
-    const char    *manufacturer;
-    const char    *name;
-    const char    *internal_name;
-    const CPU     *cpus;
-} cpu_family_t;
 
 #define C_FLAG     0x0001
 #define P_FLAG     0x0004
@@ -445,6 +317,15 @@ typedef struct {
        permanent register of the recompiler, for the division helper
        (x87_dyn_fdiv, 386_dynarec.c) */
     double x87_operand;
+
+    /* The second page's walk a hand-over's op makes where its fetch_ea
+       would read the displacement (386_dynarec_ops.c), 0 for none: stored
+       by the compiled code before the call, which reaches no global
+       outside cpu_state. The page's first byte, with bit 0 set and bit 1
+       for an x87 op whose data pointer was recorded (codegen_skip); the
+       part is what the displacement's bytes on that page add to eaaddr */
+    uint32_t handover_walk;
+    uint32_t handover_walk_part;
 #endif
 } cpu_state_t;
 
@@ -458,6 +339,9 @@ typedef struct {
 #define CPU_STATUS_USE32   (1 << 0)
 #define CPU_STATUS_STACK32 (1 << 1)
 #define CPU_STATUS_PMODE   (1 << 2)
+/* EFLAGS.VM, whatever CR0.PE is (a real-mode IRETD, RSM or LOADALL can
+   set VM with PE clear, and the interpreter's ops that test VM alone then
+   act on it); V86 mode is PMODE and V86 together */
 #define CPU_STATUS_V86     (1 << 3)
 #define CPU_STATUS_SMM     (1 << 4)
 /* x87 precision control = 24-bit: the double-based FPU must round
@@ -475,6 +359,20 @@ typedef struct {
 #define CPU_STATUS_NOTFLATDS (1 << 8)
 #define CPU_STATUS_NOTFLATSS (1 << 9)
 #define CPU_STATUS_NOTFLATES (1 << 10)
+/* DS (SS) not "wide": wide is a limit_high of 0xffffffff, which an
+   expand-down segment with B set has (Win9x's Win32 DS and SS), and for DS
+   a writable data segment that is not null as well. The compiled limit check of a wide
+   segment needs only its low bound, and a wide DS needs no null or
+   writable check (CHECK_SEG_LIMITS, codegen_check_seg_read/write). */
+#define CPU_STATUS_NOTWIDEDS (1 << 11)
+#define CPU_STATUS_NOTWIDESS (1 << 12)
+/* Some segment register (CS, DS, ES, SS, FS or GS) has limits other than
+   0..0xffff. Clear, a V86 block leaves out the limit checks of accesses
+   that can't pass 0xffff (CHECK_SEG_LIMITS). Every write of other limits
+   sets it (cpu_mark_64k_status); cpu_update_64k_status clears it, and an
+   interrupt's stack switch undone after a faulting frame push puts back
+   the value from before the switch. */
+#define CPU_STATUS_NOT64K    (1 << 13)
 #define CPU_STATUS_MASK      0xff00
 
 
@@ -526,11 +424,6 @@ COMPILE_TIME_ASSERT(sizeof(cpu_state_t) <= 128)
 /* Global variables. */
 extern cpu_state_t cpu_state;
 
-extern const cpu_family_t         cpu_families[];
-extern cpu_family_t              *cpu_f;
-extern CPU                       *cpu_s;
-extern int                        cpu_override;
-
 extern int    cpu_isintel;
 extern int    cpu_iscyrix;
 extern int    cpu_16bitbus;
@@ -551,9 +444,39 @@ extern int (*cpu_clock_stop_query)(void);
 extern int is8086;
 extern int is80c88;
 extern int is186;
+#define RETF_STACK_TEST_NONE        0
+#define RETF_STACK_TEST_FRAME_FIRST 1 /* outer frame before the return CS is examined */
+#define RETF_STACK_TEST_CS_FIRST    2 /* outer frame after the return CS checks */
+
+#define RETF_EIP_TEST_NONE      0
+#define RETF_EIP_TEST_PMODE     1 /* protected mode only */
+#define RETF_EIP_TEST_ALL_MODES 2 /* the 16-bit form in real and V86 mode too */
+
+#define FAR_LOAD_ORDER_NONE 0
+#define FAR_LOAD_ORDER_PRM  1 /* the programmer's reference manuals' order */
+#define FAR_LOAD_ORDER_IA   2 /* the Intel Architecture manuals' order */
+
+/* The kinds of access cpl_override is set for, one bit each */
+#define CPL_OVERRIDE_ON        1 /* descriptor tables, inner stacks */
+#define CPL_OVERRIDE_TSS_WRITE 2 /* a task switch's writes into a TSS */
+#define CPL_OVERRIDE_TSS_BUSY  4 /* a task switch's Busy-bit writes */
+
+#define CALL_FAR_TEST_NONE      0
+#define CALL_FAR_TEST_PMODE     1 /* protected mode only */
+#define CALL_FAR_TEST_ALL_MODES 2 /* protected, real and virtual 8086 mode */
+
 extern int is286;
 extern int is386;
 extern int is6117;
+extern int is386ex;
+extern int retf_checks_eip_limit;
+extern int retf_stack_test;
+extern int call_far_stack_test;
+extern int call_far_checks_eip_limit;
+extern int int_frame_fault_restores;
+extern int call_gate_fault_restores;
+extern int far_load_order;
+extern int task_busy_undo;
 extern int is486;
 extern int is586;
 extern int is_am486;
@@ -586,19 +509,94 @@ extern uint32_t cpu_features;
 extern int smi_latched;
 extern int smm_in_hlt;
 extern int smi_block;
-/* The processor stopped in HLT, its PC on the HLT (opHLT): an interrupt
-   taken from there returns past it. */
-extern int cpu_halted;
+/* cpu_halted, cpu_init, new_ne, x86_was_reset, cpu_flush_pending,
+   cpu_force_interpreter, cpu_override_dynarec and cpu_dr_armed: the flags
+   the loop tests between two blocks, kept together in cpu_events */
+#include <86box/cpu_events.h>
+
+/* The chipset's ACPI clock control (acpi.c).  cpu_stpclk: STPCLK#
+   held by a P_LVL2/P_LVL3 read (C2/C3), no instruction runs until a break
+   event (an interrupt request, NMI or SMI).  cpu_throttle_run: STPCLK#
+   modulated (THT_EN), the processor running cpu_throttle_run parts of every
+   cpu_throttle_period, 0 = not throttled; cpu_throttle_break: a break event
+   ends the throttling (the PIIX4 before the PIIX4E).  cpu_stpclk and
+   cpu_throttle_run live in cpu_events. */
+extern int cpu_throttle_period;
+extern int cpu_throttle_break;
 extern int cpu_is_p5(void);
 extern int cpu_init_keeps_state(void);
+extern int cpu_soft_reset_keeps_fpu(void);
 
 extern uint16_t cpu_cur_status;
+
+/* The NOTWIDEDS/NOTWIDESS bit of a segment just loaded, set wherever its
+   NOTFLAT bit is: status with that bit updated */
+__attribute__((always_inline)) static inline uint16_t
+cpu_wide_status(const x86seg *s, uint16_t status)
+{
+    if (s == &cpu_state.seg_ds) {
+        /*A base of 0xffffffff is the null selector's mark, faulted on
+          every access (SEG_CHECK_READ/WRITE) whatever the descriptor*/
+        if ((s->limit_high == 0xffffffff) && ((s->access & 0x0a) == 0x02) && (s->base != 0xffffffff))
+            status &= ~CPU_STATUS_NOTWIDEDS;
+        else
+            status |= CPU_STATUS_NOTWIDEDS;
+    } else if (s == &cpu_state.seg_ss) {
+        if (s->limit_high == 0xffffffff)
+            status &= ~CPU_STATUS_NOTWIDESS;
+        else
+            status |= CPU_STATUS_NOTWIDESS;
+    }
+    return status;
+}
+
+static inline void
+cpu_set_wide_status(const x86seg *s)
+{
+    cpu_cur_status = cpu_wide_status(s, cpu_cur_status);
+}
+
+/* A segment's limits were just written: other than 0..0xffff, NOT64K is
+   set. Any descriptor may be passed; one that is not a segment register
+   only sets the bit when it needn't */
+__attribute__((always_inline)) static inline uint16_t
+cpu_64k_status(const x86seg *s, uint16_t status)
+{
+    if (s->limit_low || (s->limit_high != 0xffff))
+        status |= CPU_STATUS_NOT64K;
+    return status;
+}
+
+static inline void
+cpu_mark_64k_status(const x86seg *s)
+{
+    cpu_cur_status = cpu_64k_status(s, cpu_cur_status);
+}
+
+/* NOT64K from the six segment registers themselves */
+static inline void
+cpu_update_64k_status(void)
+{
+    if (cpu_state.seg_cs.limit_low || (cpu_state.seg_cs.limit_high != 0xffff) || cpu_state.seg_ds.limit_low || (cpu_state.seg_ds.limit_high != 0xffff) || cpu_state.seg_es.limit_low || (cpu_state.seg_es.limit_high != 0xffff) || cpu_state.seg_ss.limit_low || (cpu_state.seg_ss.limit_high != 0xffff) || cpu_state.seg_fs.limit_low || (cpu_state.seg_fs.limit_high != 0xffff) || cpu_state.seg_gs.limit_low || (cpu_state.seg_gs.limit_high != 0xffff))
+        cpu_cur_status |= CPU_STATUS_NOT64K;
+    else
+        cpu_cur_status &= ~CPU_STATUS_NOT64K;
+}
+
+/* The V86 status bit from EFLAGS.VM, after a write of VM */
+static inline void
+cpu_set_v86_status(void)
+{
+    cpu_cur_status = (cpu_cur_status & ~CPU_STATUS_V86) | ((cpu_state.eflags & VM_FLAG) ? CPU_STATUS_V86 : 0);
+}
+
 extern uint64_t cpu_CR4_mask;
 extern uint64_t cpu_CR4_ignore;
 extern uint64_t tsc;
 extern msr_t    msr;
 extern uint8_t  opcode;
 extern int      cpl_override;
+extern int      cpl_override_wp_exempt;
 extern int      CPUID;
 extern uint64_t xt_cpu_multi;
 extern int      isa_cycles;
@@ -633,15 +631,10 @@ extern uint32_t cr4;
 extern uint32_t dr[8];
 extern uint32_t _tr[8];
 
-/* Debug register operation (breakpoints, single-step DR6 status, RF) on the
-   processors run by the 486 interpreter and the recompiler; the 386
-   interpreter always has it. Set from the configuration, a change takes
-   effect on a hard reset. */
-extern int cpu_debug_regs_486;
 /* cpu_debug_regs_486 and an enabled breakpoint in DR7: the per-access checks
-   are made only while this is set. Kept by cpu_dr7_update(), which must
-   follow every write to DR7. */
-extern int cpu_dr_armed;
+   are made only while cpu_dr_armed (cpu_events) is set, an execution or data
+   breakpoint, or cpu_dr_io_armed, an I/O breakpoint. */
+extern int  cpu_dr_io_armed;
 extern void cpu_dr7_update(void);
 
 /* For the Cyrix 6x86(MX) */
@@ -687,10 +680,11 @@ extern int cpu_prefetch_cycles;
 extern int cpu_prefetch_width;
 extern int cpu_mem_prefetch_cycles;
 extern int cpu_rom_prefetch_cycles;
-extern int cpu_waitstates;
+/* The machine has an MCA bus: set by cpu_set(), which every machine change
+   reaches before an instruction runs. */
+extern int cpu_mca_bus;
 extern int io_waitstates;
 extern int reg_op_waitstates;
-extern int cpu_flush_pending;
 extern int cpu_old_paging;
 extern int cpu_cache_int_enabled;
 extern int cpu_cache_ext_enabled;
@@ -786,6 +780,19 @@ extern uint64_t cpu_apic_base_msr_read_current(void);
 extern void     cpu_apic_base_msr_write_current(uint64_t val);
 
 extern void exec386_2386(int32_t cycs);
+extern void cpu_bus_stall(int clocks);
+extern int  cpu_pc98_vx_bus_active(void);
+extern void cpu_pc98_memory_wait(uint32_t addr, unsigned size);
+extern void cpu_pc98_io_wait(uint16_t port, unsigned size);
+extern void cpu_pc98_interrupt_wait(void);
+extern int  cpu_pc98_prefetch_cycles(uint32_t addr);
+static inline void
+cpu_bus_retire(int clocks, uint64_t instruction_tsc)
+{
+    uint64_t advanced = tsc - instruction_tsc;
+    if (clocks > 0 && (uint64_t) clocks > advanced)
+        tsc += (uint64_t) clocks - advanced;
+}
 /* Intel Inboard 386/PC POST fix-ups - shared by both interpreter loops, and gated
    on the card actually being present (inboard386.c). */
 extern int  inboard386_present;
@@ -800,9 +807,11 @@ extern void refreshread(void);
 extern void refreshread_vx0(void);
 extern void resetreadlookup(void);
 extern void softresetx86(void);
+extern void softresetx86_from(int src);
 extern void x86_reset_deferred(void);
 extern void hardresetx86(void);
 extern void x86_int(int num);
+extern int  x86_int_external;
 extern void x86_int_sw(int num);
 extern int  x86_int_sw_rm(int num);
 
@@ -825,19 +834,12 @@ extern void cpu_car_reset(void);
 extern void cpu_car_enable(void);
 
 extern void update_tsc(void);
+extern void update_tsc_write(uint64_t new_tsc);
 
 extern int sysenter(uint32_t fetchdat);
 extern int sysexit(uint32_t fetchdat);
 extern int syscall_op(uint32_t fetchdat);
 extern int sysret(uint32_t fetchdat);
-
-extern cpu_family_t *cpu_get_family(const char *internal_name);
-extern uint8_t       cpu_is_eligible(const cpu_family_t *cpu_family, int cpu, int machine);
-extern uint8_t       cpu_family_is_eligible(const cpu_family_t *cpu_family, int machine);
-extern int           fpu_get_type(const cpu_family_t *cpu_family, int cpu, const char *internal_name);
-extern const char   *fpu_get_internal_name(const cpu_family_t *cpu_family, int cpu, int type);
-extern const char   *fpu_get_name_from_index(const cpu_family_t *cpu_family, int cpu, int c);
-extern int           fpu_get_type_from_index(const cpu_family_t *cpu_family, int cpu, int c);
 
 void cyrix_load_seg_descriptor(uint32_t addr, x86seg *seg);
 void cyrix_write_seg_descriptor(uint32_t addr, x86seg *seg);
@@ -859,6 +861,11 @@ typedef struct {
 } cyrix_t;
 
 #define x87_op cpu_state.x87_op
+/* Or'd into x87_op by an x87 instruction left unexecuted (#NM, a pending
+   exception reported at it, an undefined escape's #UD): its escape wrapper
+   then leaves the FPU pointers as they were. Every escape stores x87_op
+   afresh, and its readers take the low 11 bits. */
+#define X87_OP_NOT_EXECUTED 0x80000000
 
 extern uint32_t addr64;
 extern uint32_t addr64_2;
@@ -867,10 +874,75 @@ extern uint32_t addr64a_2[8];
 
 extern int soft_reset_pci;
 
+/* The sources of a soft reset, for a board whose reset logic also resets
+   the 387 on them (soft_reset_387, set by its chipset) */
+#define SOFT_RESET_KBC      0x01 /* the 8042's reset pulse */
+#define SOFT_RESET_SHUTDOWN 0x02 /* a shutdown (triple fault) */
+#define SOFT_RESET_PORT92   0x04 /* port 92h's fast reset */
+extern int soft_reset_387;
+
 extern int reset_on_hlt;
 extern int hlt_reset_pending;
 
 extern cyrix_t cyrix;
+
+/* The MediaGX's processor core extensions: the GCR, VGACTL and VGAM
+   configuration registers, the scratchpad RAM carved out of the L1 cache with
+   its BLT buffer registers, and the internal SMIs (MediaGX MMX data book,
+   3.3.2.2, 3.11, 4.1 and 5.2.3). */
+#define GCR_GX_BASE        0x03
+#define GCR_SP_SIZE        0x0c
+
+#define GXM_SMI_NONE       0
+#define GXM_SMI_IO         1 /* VGA I/O, trapped by the internal bus interface unit */
+#define GXM_SMI_MEM        2 /* VGA memory write, trapped in instruction decode */
+
+typedef struct gxm_t {
+    uint8_t  gcr;
+    uint8_t  vgactl;
+    uint8_t  pcr;
+    uint32_t vgam;
+
+    uint32_t bb_base[2]; /* L1_BBx_BASE */
+    uint32_t bb_ptr[2];  /* L1_BBx_POINTER */
+    uint32_t pm_base;
+    uint32_t pm_mask;
+
+    uint8_t  nested;     /* Nested SMI Status */
+    uint8_t  smi_int;    /* A pending internal SMI: GXM_SMI_* */
+    uint8_t  smi_ext;    /* A pending SMI# */
+    uint8_t  smi_write;
+    uint8_t  smi_size;
+    uint16_t smi_port;
+    uint32_t smi_addr;
+    uint32_t smi_data;
+
+    uint8_t  scratchpad[4096];
+
+    /* MSRs 70000001h-70000003h: the CPUID vendor string, four bytes each. */
+    uint32_t vendor_msr[3];
+
+    /* The integrated functions: the GCR moves them, CPU_READ/CPU_WRITE
+       reach the power management address decode. */
+    void   (*gcr_write)(void *priv);
+    /* RESET also resets them: they are part of the processor. */
+    void   (*reset)(void *priv);
+    void    *priv;
+    /* SMI#, as a level: an RSM with it still asserted is the next SMI
+       (3.11.3). */
+    int    (*smi_pin)(void);
+    /* PSERIAL: the serial packet, as the CS5530 receives it (6.6). */
+    void   (*serial_packet)(uint8_t packet);
+} gxm_t;
+
+extern gxm_t gxm;
+extern int   is_gxm;
+
+extern void cpu_gxm_reset(void);
+extern void cpu_gxm_smi_io(uint16_t port, int size, int write, uint32_t val);
+extern void cpu_gxm_smi_mem(uint32_t addr, int size, uint32_t val);
+extern void cpu_gxm_smi_pin_check(int was_enabled);
+extern int  cyrix_smi_enabled(void);
 
 extern int prefetch_prefixes;
 extern int cpu_use_exec;
@@ -890,9 +962,15 @@ extern uint8_t do_translate2;
 extern void SF_FPU_reset(void);
 
 extern void reset_808x(int hard);
+extern uint16_t ip_808x(void);
+extern void     flush_prefetch_808x(void);
+extern int      queue_peek_808x(uint8_t *buf, int max);
+extern int      fpu_8087_op_illegal(uint8_t op, uint8_t modrm);
+extern void     set_ip_808x(uint16_t new_ip);
 extern void interrupt_808x(uint16_t addr);
 
 extern void reset_vx0(int hard);
+extern int  vx0_i8080_state(uint16_t *pc, uint16_t *sp, uint8_t *r, uint8_t *flags);
 
 /*
  * CPU-owned LAPIC API: LAPIC/IOAPIC code routes through these helpers instead
@@ -1069,9 +1147,6 @@ extern uint16_t *MMEP[8];
 
 extern int  cpu_block_end;
 
-extern int  cpu_force_interpreter;
-extern int  cpu_override_dynarec;
-
 extern int  inrecomp;
 
 extern void mmx_init(void);
@@ -1087,7 +1162,6 @@ extern int lock_legal_80[8];
 extern int lock_legal_f6[8];
 extern int lock_legal_fe[8];
 
-extern int new_ne;
 extern int fpu_ignne;
 
 /* When an unmasked x87 exception asserts FERR# with CR0.NE clear */
@@ -1101,13 +1175,12 @@ extern int fpu_ferr_timing;
 /* FERR#, up from an unmasked exception until a new one begins (x87.c) */
 extern int fpu_ferr;
 
-extern int in_lock;
-extern int cpu_override_interpreter;
+/* Where an 8087's or 80187's error output goes: a machine whose board wires
+   it to a 8259 installs this, and NULL leaves it on the CPU's NMI input. */
+extern void (*fpu_int_line)(int level);
+extern void fpu_int_set(int level);
 
-extern int cpu_dyn_accurate_fpu_env;
-extern int cpu_dyn_block_link;
-/* 1 if this build's recompiler can link blocks (codegen_block.c). */
-extern const int codegen_has_block_link;
+extern int in_lock;
 
 extern int is_lock_legal(uint32_t fetchdat);
 
@@ -1135,4 +1208,4 @@ extern void    wait_cycs(int c, int bus);
 
 extern void    fpu_postamble(void);
 
-#endif /*EMU_CPU_H*/
+#endif /*EMU_CPU_TABLE_H*/
