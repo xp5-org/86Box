@@ -461,7 +461,7 @@ main_thread_fn()
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
     plat_set_thread_name(nullptr, "main_thread");
-    runctl_run_loop(nullptr);
+    runctl_thread_run_loop(nullptr);
 
     cpu_thread_running = false;
     for (uint8_t i = 1; i < GFXCARD_MAX; i++) {
@@ -552,7 +552,9 @@ main(int argc, char *argv[])
     util::applyStyle();
 
     bool startMaximized = window_remember && monitor_settings[0].mon_window_maximized;
+#ifndef RELEASE_BUILD
     fprintf(stderr, "Qt: version %s, platform \"%s\"\n", qVersion(), QApplication::platformName().toUtf8().data());
+#endif
     Preferences::loadTranslators(&app);
 #ifdef Q_OS_WINDOWS
     QApplication::setFont(Preferences::getUIFont());
@@ -825,9 +827,6 @@ main(int argc, char *argv[])
         if (vid_api == RENDERER_VNC)
             runctl_pause(RUN_PAUSE_REMOTE);
 #endif
-
-        if (fast_forward_on_start)
-            runctl_set_mode(RUN_MODE_FAST);
 
         cpu_thread_running = true;
         runctl_thread_starting();

@@ -97,6 +97,7 @@
 #define ROM_MIROVIDEO_VISION868        "roms/video/s3/miroVIDEO 20SD PCI (S3 Vision868).bin"
 #define ROM_SPEA_TRIO32                "roms/video/s3/SPEA V7-Mirage P-32 (S3 Trio32 PCI).bin"
 #define ROM_DIAMOND_TRIO64V            "roms/video/s3/Diamond Stealth64 Video 2001 (S3 Trio64V+ PCI).bin"
+#define ROM_ELSAWIN1K_TRIO64V          "roms/video/s3/ELSA Winner 1000 Trio-V (S3 Trio64V+ PCI).bin"
 #define ROM_HERCULES_TRIO64V           "roms/video/s3/Hercules Terminator 64 Video (S3 Trio64V+ PCI).BIN"
 #define ROM_MIROMEDIA_TV               "roms/video/s3/miroMEDIA TV (S3 Trio64V+ PCI).rom"
 #define ROM_MIRO_TRIO64V               "roms/video/s3/miroVIDEO 22SD (S3 Trio64V+ PCI).BIN"
@@ -166,6 +167,7 @@ enum {
     S3_MIRO_TRIO64V,
     S3_ACER_TRIO64V2,
     S3_ASUS_TRIO64V2,
+    S3_ELSAWIN1K_TRIO64V,
     S3_USE_CONFIG_BIOS
 };
 
@@ -636,6 +638,16 @@ s3_accel_clip_x(const s3_t *s3, int x)
         return x & 0x3ff;
 
     return x;
+}
+
+/*Scissors test. With external clipping (MULT_MISC bit 5) only pixels outside the
+  clipping rectangle are drawn.*/
+static __inline int
+s3_accel_clip(const s3_t *s3, int x, int y, int clip_l, int clip_r, int clip_t, int clip_b)
+{
+    const int inside = (x >= clip_l) && (x <= clip_r) && (y >= clip_t) && (y <= clip_b);
+
+    return (s3->accel.multifunc[0xe] & 0x20) ? !inside : inside;
 }
 
 static __inline uint32_t
@@ -3159,6 +3171,10 @@ s3_out(uint16_t addr, uint8_t val, void *priv)
         case 0x3C9:
         case 0x3CA: /*0x3c6 alias*/
         case 0x3CB: /*0x3c7 alias*/
+            /* CR33 bit 4 (LOCK DACW) disables writes to the RAMDAC (3C6h-3C9h). */
+            if ((svga->crtc[0x33] & 0x10) && (addr <= 0x3c9))
+                return;
+
             if ((svga->crtc[0x55] & 0x03) == 0x00)
                 rs2 = !!(svga->crtc[0x43] & 2);
             else
@@ -3580,6 +3596,7 @@ s3_in(uint16_t addr, void *priv)
                     (s3->card_type == S3_PHOENIX_TRIO64VPLUS_ONBOARD) ||
                     (s3->card_type == S3_CARDEX_TRIO64VPLUS) ||
                     (s3->card_type == S3_DIAMOND_TRIO64V) ||
+                    (s3->card_type == S3_ELSAWIN1K_TRIO64V) ||
                     (s3->card_type == S3_HERCULES_TRIO64V) ||
                     (s3->card_type == S3_MIROMEDIA_TV) ||
                     (s3->card_type == S3_MIRO_TRIO64V)) && (svga->seqaddr == 0x17))
@@ -4120,6 +4137,13 @@ s3_recalctimings(svga_t *svga)
             svga->hsync_ext      = (svga->crtc[0x5d] & 0x20) ? 32 : 0;
         }
     }
+
+    /* An end of 0 that isn't reached before the line wraps blanks until the end of the line. Other
+       ends after the wrap also blank the first characters, up to the end (checked on a Trio64V+). */
+    const int last_char = (svga->htotal & 0x7fff) - 1;
+
+    if (!(svga->hblank_end_val & 0x3f) && (((svga->hblankstart + 0x3f) & ~0x3f) > last_char))
+        svga->hblank_end_val = last_char;
 
     svga->packed_4bpp = s3_accel_packed4(s3);
 
@@ -4971,7 +4995,7 @@ s3_recalctimings(svga_t *svga)
         svga->hoverride = 1;
     else {
         svga->hoverride = 0;
-        if (((s3->chip == S3_TRIO32) || (s3->chip == S3_TRIO64)) && enhanced_8bpp_modes)
+        if (((s3->chip == S3_TRIO32) || (s3->chip == S3_TRIO64) || (s3->chip == S3_VISION868) || (s3->chip == S3_VISION968)) && enhanced_8bpp_modes)
             svga->hoverride = 1;
         else if ((s3->bpp == 2) && enhanced_8bpp_modes)
             svga->hoverride = 1;
@@ -8713,7 +8737,7 @@ s3_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_data, vo
 
             if (s3->accel.cmd & 0x08) { /*Radial*/
                 while (count-- && (s3->accel.ssv_len >= 0)) {
-                    if ((s3_accel_clip_x(s3, s3->accel.cx & 0xfff) >= clip_l) && (s3_accel_clip_x(s3, s3->accel.cx & 0xfff) <= clip_r) && ((s3->accel.cy & 0xfff) >= clip_t) && ((s3->accel.cy & 0xfff) <= clip_b)) {
+                    if (s3_accel_clip(s3, s3_accel_clip_x(s3, s3->accel.cx & 0xfff), s3->accel.cy & 0xfff, clip_l, clip_r, clip_t, clip_b)) {
                         switch ((mix_dat & mix_mask) ? frgd_mix : bkgd_mix) {
                             case 0:
                                 src_dat = bkgd_color;
@@ -8753,7 +8777,7 @@ s3_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_data, vo
                             old_dest_dat = dest_dat;
                             MIX
 
-                            if (s3->accel.ssv_draw) {
+                            if (s3->accel.ssv_draw && (s3->accel.ssv_len || !(s3->accel.cmd & 0x04))) {
                                 WRITE(dstbase + (s3->accel.cy * s3->width * x_mul) + (s3->accel.cx * x_mul), dest_dat);
                             }
                         }
@@ -8825,7 +8849,7 @@ s3_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_data, vo
 
             if (s3->accel.cmd & 0x08) { /*Radial*/
                 while (count-- && (s3->accel.sy >= 0)) {
-                    if ((s3_accel_clip_x(s3, s3->accel.cx & 0xfff) >= clip_l) && (s3_accel_clip_x(s3, s3->accel.cx & 0xfff) <= clip_r) && ((s3->accel.cy & 0xfff) >= clip_t) && ((s3->accel.cy & 0xfff) <= clip_b)) {
+                    if (s3_accel_clip(s3, s3_accel_clip_x(s3, s3->accel.cx & 0xfff), s3->accel.cy & 0xfff, clip_l, clip_r, clip_t, clip_b)) {
                         switch ((mix_dat & mix_mask) ? frgd_mix : bkgd_mix) {
                             case 0:
                                 src_dat = bkgd_color;
@@ -8937,7 +8961,7 @@ s3_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_data, vo
                         s3->accel.temp_cnt = 16;
                     }
 
-                    if ((s3_accel_clip_x(s3, s3->accel.cx & 0xfff) >= clip_l) && (s3_accel_clip_x(s3, s3->accel.cx & 0xfff) <= clip_r) && ((s3->accel.cy & 0xfff) >= clip_t) && ((s3->accel.cy & 0xfff) <= clip_b)) {
+                    if (s3_accel_clip(s3, s3_accel_clip_x(s3, s3->accel.cx & 0xfff), s3->accel.cy & 0xfff, clip_l, clip_r, clip_t, clip_b)) {
                         switch ((mix_dat & mix_mask) ? frgd_mix : bkgd_mix) {
                             case 0:
                                 src_dat = bkgd_color;
@@ -8977,7 +9001,9 @@ s3_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_data, vo
                             old_dest_dat = dest_dat;
                             MIX
 
-                            WRITE(dstbase + (s3->accel.cy * s3->width * x_mul) + (s3->accel.cx * x_mul), dest_dat);
+                            if (s3->accel.sy || !(s3->accel.cmd & 0x04)) {
+                                WRITE(dstbase + (s3->accel.cy * s3->width * x_mul) + (s3->accel.cx * x_mul), dest_dat);
+                            }
                         }
                     }
 
@@ -9072,8 +9098,7 @@ s3_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_data, vo
                     s3->accel.temp_cnt = 16;
                 }
 
-                if ((((s3_accel_clip_x(s3, s3->accel.cx) >= clip_l) && (s3_accel_clip_x(s3, s3->accel.cx) <= clip_r) && (s3->accel.cy >= clip_t) && (s3->accel.cy <= clip_b)) && !(s3->accel.multifunc[0xe] & 0x20)) ||
-                    (((s3_accel_clip_x(s3, s3->accel.cx) < clip_l) && (s3_accel_clip_x(s3, s3->accel.cx) > clip_r) && (s3->accel.cy < clip_t) && (s3->accel.cy > clip_b)) && (s3->accel.multifunc[0xe] & 0x20))) {
+                if (s3_accel_clip(s3, s3_accel_clip_x(s3, s3->accel.cx), s3->accel.cy, clip_l, clip_r, clip_t, clip_b)) {
                     if (s3_cpu_src(s3) || !cpu_input) {
                         switch ((mix_dat & mix_mask) ? frgd_mix : bkgd_mix) {
                             case 0:
@@ -9166,6 +9191,18 @@ s3_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_data, vo
                         if (s3->accel.b2e8_pix) {
                             s3->accel.cur_x = s3->accel.cx;
                             s3->accel.cur_y = s3->accel.cy;
+                        } else if ((s3->accel.sy < 0) && s3_cpu_src(s3)) {
+                            /* After an image transfer, BUS SIZE (CMD bits 10-9) 11b leaves the
+                               position one pixel past the end of the first line, in the X direction
+                               of DRWG-DIR (bit 5, 1 = +X); the other bus sizes one line past the
+                               last line (Trio32/64 p. 18-12, Trio64V+ p. 20-9). */
+                            if ((s3->accel.cmd & 0x600) == 0x600) {
+                                if (s3->accel.cmd & 0x20)
+                                    s3->accel.cur_x = (s3->accel.cur_x + s3->accel.maj_axis_pcnt + 1) & 0xfff;
+                                else
+                                    s3->accel.cur_x = (s3->accel.cur_x - s3->accel.maj_axis_pcnt - 1) & 0xfff;
+                            } else
+                                s3->accel.cur_y = s3->accel.cy;
                         }
                         return;
                     }
@@ -9201,7 +9238,7 @@ s3_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_data, vo
                     s3->accel.dest = dstbase + (y * s3->width * x_mul);
 
                     while (x_count-- && count--) {
-                        if (s3_accel_clip_x(s3, s3->accel.poly_x & 0xfff) >= clip_l && s3_accel_clip_x(s3, s3->accel.poly_x & 0xfff) <= clip_r && (s3->accel.poly_cy & 0xfff) >= clip_t && (s3->accel.poly_cy & 0xfff) <= clip_b) {
+                        if (s3_accel_clip(s3, s3_accel_clip_x(s3, s3->accel.poly_x & 0xfff), s3->accel.poly_cy & 0xfff, clip_l, clip_r, clip_t, clip_b)) {
                             switch (frgd_mix) {
                                 case 0:
                                     src_dat = s3->accel.bkgd_color;
@@ -9296,7 +9333,7 @@ s3_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_data, vo
             if (!cpu_input && (frgd_mix == 3) && !vram_mask && !(s3->accel.multifunc[0xe] & 0x100) && ((s3->accel.cmd & 0xa0) == 0xa0) && ((s3->accel.frgd_mix & 0xf) == 7) && ((s3->accel.bkgd_mix & 0xf) == 7)) {
                 s3_log("Special BitBLT.\n");
                 while (1) {
-                    if ((s3_accel_clip_x(s3, s3->accel.dx) >= clip_l) && (s3_accel_clip_x(s3, s3->accel.dx) <= clip_r) && (s3->accel.dy >= clip_t) && (s3->accel.dy <= clip_b)) {
+                    if (s3_accel_clip(s3, s3_accel_clip_x(s3, s3->accel.dx), s3->accel.dy, clip_l, clip_r, clip_t, clip_b)) {
                         READ(s3->accel.src + (s3->accel.cx * x_mul), src_dat);
                         READ(s3->accel.dest + (s3->accel.dx * x_mul), dest_dat);
                         dest_dat = (src_dat & wrt_mask) | (dest_dat & ~wrt_mask);
@@ -9334,7 +9371,7 @@ s3_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_data, vo
             } else {
                 s3_log("Normal blit, srcbase=%08x, dstbase=%08x, full=%04x, wrt_mask=%08x, extmultifunc0e=%03x, frgdmixval=%02x.\n", srcbase, dstbase, s3->accel.cmd, wrt_mask, s3->accel.multifunc[0x0e] & 0x180, s3->accel.frgd_mix);
                 while (count-- && (s3->accel.sy >= 0)) {
-                    if ((s3_accel_clip_x(s3, s3->accel.dx) >= clip_l) && (s3_accel_clip_x(s3, s3->accel.dx) <= clip_r) && (s3->accel.dy >= clip_t) && (s3->accel.dy <= clip_b)) {
+                    if (s3_accel_clip(s3, s3_accel_clip_x(s3, s3->accel.dx), s3->accel.dy, clip_l, clip_r, clip_t, clip_b)) {
                         if (vram_mask && (s3->accel.cmd & 0x10)) {
                             READ(s3->accel.src + (s3->accel.cx * x_mul), mix_dat);
                             mix_dat = ((mix_dat & rd_mask) == rd_mask);
@@ -9467,7 +9504,7 @@ s3_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_data, vo
                 return; /*Wait for data from CPU*/
 
             while (count-- && (s3->accel.sy >= 0)) {
-                if ((s3_accel_clip_x(s3, s3->accel.dx) >= clip_l) && (s3_accel_clip_x(s3, s3->accel.dx) <= clip_r) && (s3->accel.dy >= clip_t) && (s3->accel.dy <= clip_b)) {
+                if (s3_accel_clip(s3, s3_accel_clip_x(s3, s3->accel.dx), s3->accel.dy, clip_l, clip_r, clip_t, clip_b)) {
                     if (vram_mask) {
                         READ(s3->accel.src + (s3->accel.cx * x_mul), mix_dat);
                         mix_dat = ((mix_dat & rd_mask) == rd_mask);
@@ -9596,7 +9633,7 @@ s3_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_data, vo
                 if (s3->accel.dx > s3->accel.dy) {
                     error = s3->accel.dx / 2;
                     while (s3->accel.cx != s3->accel.destx_distp && count--) {
-                        if (s3_accel_clip_x(s3, s3->accel.cx & 0xfff) >= clip_l && s3_accel_clip_x(s3, s3->accel.cx & 0xfff) <= clip_r && (s3->accel.cy & 0xfff) >= clip_t && (s3->accel.cy & 0xfff) <= clip_b) {
+                        if (s3_accel_clip(s3, s3_accel_clip_x(s3, s3->accel.cx & 0xfff), s3->accel.cy & 0xfff, clip_l, clip_r, clip_t, clip_b)) {
                             src_dat = s3->accel.frgd_color;
 
                             if (s3->accel.multifunc[0xe] & 0x100) {
@@ -9646,7 +9683,7 @@ s3_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_data, vo
                 } else {
                     error = s3->accel.dy / 2;
                     while (s3->accel.cy != s3->accel.desty_axstp && count--) {
-                        if (s3_accel_clip_x(s3, s3->accel.cx & 0xfff) >= clip_l && s3_accel_clip_x(s3, s3->accel.cx & 0xfff) <= clip_r && (s3->accel.cy & 0xfff) >= clip_t && (s3->accel.cy & 0xfff) <= clip_b) {
+                        if (s3_accel_clip(s3, s3_accel_clip_x(s3, s3->accel.cx & 0xfff), s3->accel.cy & 0xfff, clip_l, clip_r, clip_t, clip_b)) {
                             src_dat = s3->accel.frgd_color;
 
                             if (s3->accel.multifunc[0xe] & 0x100) {
@@ -9725,7 +9762,7 @@ s3_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_data, vo
                     while (x_count-- && count--) {
                         int pat_x = s3->accel.poly_x & 7;
 
-                        if (s3_accel_clip_x(s3, s3->accel.poly_x & 0xfff) >= clip_l && s3_accel_clip_x(s3, s3->accel.poly_x & 0xfff) <= clip_r && (s3->accel.poly_cy & 0xfff) >= clip_t && (s3->accel.poly_cy & 0xfff) <= clip_b) {
+                        if (s3_accel_clip(s3, s3_accel_clip_x(s3, s3->accel.poly_x & 0xfff), s3->accel.poly_cy & 0xfff, clip_l, clip_r, clip_t, clip_b)) {
                             if (vram_mask) {
                                 READ(s3->accel.src + (pat_x * x_mul), mix_dat);
                                 mix_dat = ((mix_dat & rd_mask) == rd_mask);
@@ -9971,7 +10008,7 @@ s3_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_data, vo
 
                 count = 4;
                 while (count-- && (s3->accel.sy >= 0)) {
-                    if ((s3_accel_clip_x(s3, s3->accel.dx) >= (clip_l * x_mul)) && (s3_accel_clip_x(s3, s3->accel.dx) <= (clip_r * x_mul)) && (s3->accel.dy >= clip_t) && (s3->accel.dy <= clip_b)) {
+                    if (s3_accel_clip(s3, s3_accel_clip_x(s3, s3->accel.dx), s3->accel.dy, clip_l * x_mul, clip_r * x_mul, clip_t, clip_b)) {
                         src_dat = cpu_dat & 0xff;
 
                         if (s3->accel.ropmix & 0x100) { /*Mono pattern used*/
@@ -10057,7 +10094,7 @@ s3_accel_start(int count, int cpu_input, uint32_t mix_dat, uint32_t cpu_data, vo
             }
 
             while (count-- && (s3->accel.sy >= 0)) {
-                if ((s3_accel_clip_x(s3, s3->accel.dx) >= clip_l) && (s3_accel_clip_x(s3, s3->accel.dx) <= clip_r) && (s3->accel.dy >= clip_t) && (s3->accel.dy <= clip_b)) {
+                if (s3_accel_clip(s3, s3_accel_clip_x(s3, s3->accel.dx), s3->accel.dy, clip_l, clip_r, clip_t, clip_b)) {
                     switch ((mix_dat & mix_mask) ? frgd_mix : bkgd_mix) {
                         case 0:
                             src_dat = s3->accel.bkgd_color;
@@ -10852,6 +10889,11 @@ s3_init(const device_t *info)
             chip    = S3_TRIO64V;
             video_inform(VIDEO_FLAG_TYPE_SPECIAL, &timing_s3_trio64_pci);
             break;
+        case S3_ELSAWIN1K_TRIO64V:
+            bios_fn = ROM_ELSAWIN1K_TRIO64V;
+            chip    = S3_TRIO64V;
+            video_inform(VIDEO_FLAG_TYPE_SPECIAL, &timing_s3_trio64_pci);
+            break;
         case S3_HERCULES_TRIO64V:
             bios_fn = ROM_HERCULES_TRIO64V;
             chip    = S3_TRIO64V;
@@ -11074,6 +11116,8 @@ s3_init(const device_t *info)
     svga->vblank_start = s3_vblank_start;
     svga->vert_int_update = s3_vert_int_update;
 
+    s3->chip = chip;
+
     s3_io_set(s3);
 
     s3->pci_regs[PCI_REG_COMMAND] = 7;
@@ -11081,8 +11125,6 @@ s3_init(const device_t *info)
     s3->pci_regs[0x30] = 0x00;
     s3->pci_regs[0x32] = 0x0c;
     s3->pci_regs[0x33] = 0x00;
-
-    s3->chip = chip;
 
     s3->int_line = 0;
 
@@ -11500,6 +11542,7 @@ s3_init(const device_t *info)
         case S3_PHOENIX_TRIO64VPLUS_ONBOARD:
         case S3_CARDEX_TRIO64VPLUS:
         case S3_DIAMOND_TRIO64V:
+        case S3_ELSAWIN1K_TRIO64V:
         case S3_HERCULES_TRIO64V:
         case S3_MIROMEDIA_TV:
         case S3_MIRO_TRIO64V:
@@ -13064,6 +13107,16 @@ static const device_config_t s3_trio64vplus_pci_config[] = {
                 .size          = 32768,
                 .flags         = BIOS_LIMIT_MAX_MEMORY | (2 << 8),
                 .files         = { ROM_DIAMOND_TRIO64V, "" }
+            },
+            {
+                .name          = "ELSA Winner 1000 Trio/V",
+                .internal_name = "elsawin1ktriov_pci",
+                .bios_type     = BIOS_NORMAL,
+                .files_no      = 1,
+                .local         = S3_ELSAWIN1K_TRIO64V,
+                .size          = 32768,
+                .flags         = BIOS_LIMIT_MAX_MEMORY | (2 << 8),
+                .files         = { ROM_ELSAWIN1K_TRIO64V, "" }
             },
             {
                 .name          = "Hercules Terminator 64 Video",

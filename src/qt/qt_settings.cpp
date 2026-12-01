@@ -109,6 +109,7 @@ Settings::Settings(QWidget *parent)
     : PagedDialog(tr("Settings"), QSize(720, 472), settingsPages, parent)
 {
     Settings::settings = this;
+    setFitCurrentPage(true);
 
     Harddrives::busTrackClass = new SettingsBusTracking;
 
@@ -543,6 +544,7 @@ plat_path_is_empty(char *path)
 void
 Settings::reject()
 {
+    machine->restore();
     if (plat_path_is_empty(usr_path))
         rmdir(usr_path);
 

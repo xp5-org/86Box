@@ -621,8 +621,9 @@ prefetch_run(int instr_cycles, int bytes, int modrm, int reads, int reads_l, int
     }
 
     prefetch_prefixes = 0;
-    if (prefetch_bytes > 16)
-        prefetch_bytes = 16;
+    int capacity      = cpu_pc98_vx_bus_active() ? 6 : 16;
+    if (prefetch_bytes > capacity)
+        prefetch_bytes = capacity;
 }
 
 void
@@ -1918,6 +1919,7 @@ leave_smm(void)
    Any other exception belongs to the code -- #UD from the ARPL Windows 9x
    uses as a V86 breakpoint, #DE, #BR -- and the block ends there for good,
    as it always did: discarding those recorded them afresh on every run. */
+/* Re-pointing a page's byte masks also discards the record. */
 int codegen_record_faulted;
 
 /* Set while x86_int() delivers an external interrupt, whose vector is never

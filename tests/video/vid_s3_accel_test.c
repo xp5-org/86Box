@@ -161,7 +161,8 @@ void mem_mapping_set_handler(mem_mapping_t *map, uint8_t (*read_b)(uint32_t addr
                              void (*write_w)(uint32_t addr, uint16_t val, void *priv),
                              void (*write_l)(uint32_t addr, uint32_t val, void *priv)) { }
 void pci_irq(uint8_t slot, uint8_t pci_int, int level, int set, uint8_t *irq_state) { }
-void svga_out(uint16_t addr, uint8_t val, void *priv) { }
+static int dac_writes; /* Writes that reach the DAC (3C6h-3C9h) */
+void svga_out(uint16_t addr, uint8_t val, void *priv) { dac_writes += (addr >= 0x3c6) && (addr <= 0x3c9); }
 void svga_recalctimings(svga_t *svga) { }
 void svga_vert_int_crtc_write(svga_t *svga) { }
 int svga_vert_int_active(const svga_t *svga) { return 0; }
@@ -174,7 +175,26 @@ static struct {
     uint16_t (*inw)(uint16_t port, void *priv);
     void (*outb)(uint16_t port, uint8_t val, void *priv);
     void (*outw)(uint16_t port, uint16_t val, void *priv);
+    void (*outl)(uint16_t port, uint32_t val, void *priv);
 } io[0x10000];
+
+/* B2E8h's handlers as io.c keeps them: a list per port, from which io_removehandler() takes
+   only a match (io.c compares all six handlers; the write handlers and priv tell vid_s3.c's
+   sets apart). */
+#define B2E8_MAX 4
+static struct {
+    void (*outb)(uint16_t port, uint8_t val, void *priv);
+    void (*outw)(uint16_t port, uint16_t val, void *priv);
+    void (*outl)(uint16_t port, uint32_t val, void *priv);
+    void *priv;
+} b2e8[B2E8_MAX];
+static int b2e8_num;
+
+static int
+is_b2e8(uint16_t base, uint16_t size)
+{
+    return (base <= 0xb2e8) && ((base + size) > 0xb2e8);
+}
 
 void
 io_sethandler(uint16_t base, uint16_t size, uint8_t (*inb)(uint16_t port, void *priv),
@@ -188,6 +208,13 @@ io_sethandler(uint16_t base, uint16_t size, uint8_t (*inb)(uint16_t port, void *
         io[base + i].inw  = inw;
         io[base + i].outb = outb;
         io[base + i].outw = outw;
+        io[base + i].outl = outl;
+    }
+    if (is_b2e8(base, size) && (b2e8_num < B2E8_MAX)) {
+        b2e8[b2e8_num].outb   = outb;
+        b2e8[b2e8_num].outw   = outw;
+        b2e8[b2e8_num].outl   = outl;
+        b2e8[b2e8_num++].priv = priv;
     }
 }
 
@@ -199,6 +226,14 @@ io_removehandler(uint16_t base, uint16_t size, uint8_t (*inb)(uint16_t port, voi
                  void (*outl)(uint16_t port, uint32_t val, void *priv), void *priv)
 {
     memset(&io[base], 0, size * sizeof(io[0]));
+    if (is_b2e8(base, size)) {
+        for (int i = 0; i < b2e8_num; i++) {
+            if ((b2e8[i].outb == outb) && (b2e8[i].outw == outw) && (b2e8[i].outl == outl) && (b2e8[i].priv == priv)) {
+                b2e8[i] = b2e8[--b2e8_num];
+                break;
+            }
+        }
+    }
 }
 
 static float
@@ -275,6 +310,17 @@ port_w(uint16_t port, uint16_t val)
     }
 }
 
+static void
+port_l(uint16_t port, uint32_t val)
+{
+    if (io[port].outl)
+        io[port].outl(port, val, &s3);
+    else {
+        port_w(port, val);
+        port_w(port + 2, val >> 16);
+    }
+}
+
 static uint16_t
 port_r(uint16_t port)
 {
@@ -297,6 +343,16 @@ mmio_l(uint32_t addr, uint32_t val)
     check(map->enable && (addr >= map->base) && (addr < map->base + map->size), "no MMIO at %05X", addr);
     if (map->enable)
         s3_accel_write_l(addr, val, &s3);
+}
+
+static void
+mmio_w(uint32_t addr, uint16_t val)
+{
+    const mem_mapping_t *map = &s3.mmio_mapping;
+
+    check(map->enable && (addr >= map->base) && (addr < map->base + map->size), "no MMIO at %05X", addr);
+    if (map->enable)
+        s3_accel_write_w(addr, val, &s3);
 }
 
 static uint32_t
@@ -444,6 +500,49 @@ print_matrix(void)
         printf("\n");
     }
     printf("o = passes, F = fails, x = fails on a chip the test isn't asserted on\n");
+}
+
+/* After the card's init and the BIOS enabling I/O in the PCI command register, a word write to
+   B2E8h (COLOR_CMP) reaches the card once. As io.c's outw() dispatches it: once per handler with
+   a word handler, and once as two byte writes if a handler has only byte handlers. A leftover
+   set of handlers made it twice, which in 32 bpp swapped the RSF halves. Run once, on the
+   Trio64V+ without ROM, outside the per-chip matrix. */
+static void
+test_init_io(void)
+{
+    s3_t *dev;
+    int   n     = 0;
+    int   bytes = 0;
+
+    cur_chip = &chips[13];
+    cur_bpp  = 8;
+    asserted = 1;
+    b2e8_num = 0;
+    dev      = s3_trio64vplus_onboard_pci_device.init(&s3_trio64vplus_onboard_pci_device);
+    s3_pci_write(0, PCI_REG_COMMAND, 1, PCI_COMMAND_IO | PCI_COMMAND_MEM, dev);
+    for (int i = 0; i < b2e8_num; i++) {
+        if (b2e8[i].outw)
+            n++;
+        else if (b2e8[i].outb)
+            bytes = 1;
+    }
+    check(dev->chip == S3_TRIO64V, "init set chip %d", dev->chip);
+    check((n + bytes) == 1, "a word write to B2E8h runs %d times (%d word handlers)", n + bytes, n);
+}
+
+/* CR33 bit 4 disables writes to the RAMDAC, 3C6h-3C9h: 86C928 p. 7-3, Vision864 p. 15-3, Trio32/64
+   p. 15-4, Trio64V+ pp. 14-2 and 17-5, S3.TXT line 171. A real Trio64V+ drops all four. */
+static void
+test_dac_lock(void)
+{
+    for (int lock = 0; lock <= 1; lock++) {
+        crtc_w(0x33, lock ? 0x10 : 0x00);
+        for (uint16_t port = 0x3c6; port <= 0x3c9; port++) {
+            dac_writes = 0;
+            s3_out(port, 0x0f, &s3);
+            check(dac_writes == !lock, "CR33 bit 4 = %d: a write to %03Xh reaches the DAC %d times", lock, port, dac_writes);
+        }
+    }
 }
 
 /* CUR_X and CUR_Y (86E8h, 82E8h) are read/write: 86C928 p. 10-5, Vision864 p. 18-4,
@@ -651,11 +750,705 @@ test_wrt_mask(void)
     check_small_rect((color() & mask) | (old & ~mask), old, "WRT_MASK", mask);
 }
 
+/* Chips with a 32-bit PIX_TRANS (CMD bits 10-9 = 10b): Vision864 p. 18-9, Vision964 p. 18-9,
+   Trio32/64 p. 18-12, Trio64V+ p. 20-9, S3.TXT lines 963-965. The 86C928 has bit 9 only, 8 or
+   16 bits (p. 10-10). */
+#define C_BUS32 (C_864 | C_964 | C_868 | C_968 | C_TRIO32 | C_TRIO64 | C_TRIO64V | C_TRIO64V2)
+/* Chips that have the image transfer window at A0000h-A7FFFh (Trio32/64 13.3.1, p. 13-4), the
+   ones test_bee8_mmio32() is asserted on. */
+#define C_MMIO (C_928 | C_928PCI | C_BUS32)
+
+/* Image transfer commands: rectangle fill, byte swap on (low byte first), wait for CPU data,
+   +Y, X major, +X, draw (Trio32/64 13.3.3.4, p. 13-13). Bits 10-9 are the bus size. */
+#define CMD_XFER  0x51b1
+#define CMD_PX_MD 0x0002 /* Across the plane, one bit per pixel */
+
+/* The images start at (XX, XY) and are XH lines high. */
+#define XX 40
+#define XY 30
+#define XH 3
+
+static uint32_t want[XH][16];
+
+/* Send `len` bytes to PIX_TRANS, `unit` bytes per write, through E2E8h or the image transfer
+   window. */
+static void
+pix_trans(const uint8_t *data, int len, int unit, int mmio)
+{
+    for (int i = 0; i < len; i += unit) {
+        uint32_t val = 0;
+
+        for (int b = 0; b < unit; b++)
+            val |= (uint32_t) data[i + b] << (b * 8);
+        if (mmio && (unit == 4))
+            mmio_l(0xa0000 + i, val);
+        else if (mmio)
+            mmio_w(0xa0000 + i, val);
+        else if (unit == 4)
+            port_l(0xe2e8, val);
+        else if (unit == 2)
+            port_w(0xe2e8, val);
+        else
+            io[0xe2e8].outb(0xe2e8, val, &s3);
+    }
+}
+
+/* The image is `want` and the ring around it still holds `old`. */
+static void
+check_image(int width, uint32_t old, const char *what, int unit, int mmio)
+{
+    int bad = 0;
+
+    for (int y = XY - 1; y <= XY + XH; y++) {
+        for (int x = XX - 1; x <= XX + width; x++) {
+            int      inside = (x >= XX) && (x < XX + width) && (y >= XY) && (y < XY + XH);
+            uint32_t w      = inside ? want[y - XY][x - XX] : old;
+
+            if ((pix(x, y) != w) && !bad++)
+                check(0, "%s, %d-bit %s: pixel (%d, %d) is %X, not %X", what, unit * 8, mmio ? "MMIO" : "port",
+                      x - XX, y - XY, pix(x, y), w);
+        }
+    }
+}
+
+/* Start an image transfer of `width` pixels per line with the mixes set up. */
+static void
+xfer_start(int width, uint16_t cmd)
+{
+    port_w(0x86e8, XX);
+    port_w(0x82e8, XY);
+    port_w(0x96e8, width - 1);
+    port_w(0xbee8, 0x0000 | (XH - 1));
+    port_w(0x9ae8, cmd);
+}
+
+/* A colour image whose pixels differ. */
+static uint32_t
+image_pixel(int x, int y)
+{
+    return (0x9e3779b9 * (uint32_t) (y * 16 + x + 1)) & depth_mask();
+}
+
+/* Image transfer through the plane: CPU data is the colour, pixels in increasing addresses, each
+   line padded with dummy pixels to the bus width (86C928 11.3.4, p. 11-6; Vision868 and Vision968
+   5.4.3.4, p. 5-15; Trio32/64 13.3.3.4, pp. 13-13 and 13-14; Trio64V+ 15.4.3.4, p. 15-13). An
+   8-bit bus isn't for 16 and 32 bpp (Trio32/64 p. 13-14). 5 pixels need dummies at 8 bpp with 16
+   and 32 bits and at 16 bpp with 32 bits. */
+static void
+xfer_through(int unit, int mmio)
+{
+    uint8_t  data[256];
+    int      len = 0;
+    uint32_t old = 0x5a5a5a5a & depth_mask();
+
+    for (int y = 0; y < XH; y++) {
+        int start = len;
+
+        for (int x = 0; x < 5; x++) {
+            want[y][x] = image_pixel(x, y);
+            for (int b = 0; b < cur_bpp / 8; b++)
+                data[len++] = want[y][x] >> (b * 8);
+        }
+        while ((len - start) % unit)
+            data[len++] = 0xee;
+    }
+
+    memset(vram, 0x5a, sizeof(vram));
+    port_w(0xbae8, 0x0047); /* FRGD_MIX: CPU data, NEW */
+    port_w(0xbee8, 0xa000); /* PIX_CNTL: FRGD_MIX selects */
+    xfer_start(5, CMD_XFER | ((unit / 2) << 9));
+    pix_trans(data, len, unit, mmio);
+    check_image(5, old, "through", unit, mmio);
+}
+
+static void
+test_xfer_through(void)
+{
+    for (int unit = 1; unit <= 4; unit *= 2) {
+        if (((unit == 1) && (cur_bpp != 8)) || ((unit == 4) && !(cur_chip->bit & C_BUS32)))
+            continue;
+        xfer_through(unit, 0);
+        if ((unit > 1) && (cur_chip->bit & C_MMIO))
+            xfer_through(unit, 1);
+    }
+}
+
+/* A 13-pixel-wide glyph. The bits past the width are 1s, which would draw if they weren't
+   discarded. */
+static const uint8_t glyph[XH][2] = {
+    { 0xb5, 0x3f },
+    { 0x0f, 0xaf },
+    { 0xc3, 0x57 }
+};
+
+/* Image transfer across the plane: each CPU bit selects FRGD_MIX (1) or BKGD_MIX (0), here
+   FRGD_COLOR with NEW and BKGD_COLOR with XOR as in the books' example (86C928 11.3.5, p. 11-7;
+   Vision868 and Vision968 5.4.3.5, p. 5-17; Trio32/64 13.3.3.5, pp. 13-15 and 13-16; Trio64V+
+   15.4.3.5, p. 15-15). With bus size 11b only the bits to the next byte are discarded at the end
+   of a line, otherwise the rest of the write (Trio32/64 p. 18-12, Trio64V+ p. 20-9, Vision868 and
+   Vision968 p. 2-3). The books don't say which bit is the leftmost pixel; as in the code, it is
+   bit 7 of the first byte. */
+static void
+xfer_across(int unit, int mmio, int bus)
+{
+    uint8_t  data[64];
+    int      len = 0;
+    uint32_t old = 0x5a5a5a5a & depth_mask();
+    uint32_t bg  = 0x9669a55a & depth_mask();
+
+    for (int y = 0; y < XH; y++) {
+        for (int x = 0; x < 13; x++)
+            want[y][x] = ((glyph[y][x / 8] >> (7 - (x % 8))) & 1) ? color() : (old ^ bg);
+        data[len++] = glyph[y][0];
+        data[len++] = glyph[y][1];
+        while ((bus != 3) && (len % unit))
+            data[len++] = 0xff;
+    }
+    while (len % unit)
+        data[len++] = 0xff;
+
+    memset(vram, 0x5a, sizeof(vram));
+    port_w(0xbae8, 0x0027); /* FRGD_MIX: FRGD_COLOR, NEW */
+    port_w(0xb6e8, 0x0005); /* BKGD_MIX: BKGD_COLOR, XOR */
+    color_w(0xa6e8, color());
+    color_w(0xa2e8, bg);
+    port_w(0xbee8, 0xa080); /* PIX_CNTL: CPU data selects the mix */
+    xfer_start(13, CMD_XFER | CMD_PX_MD | (bus << 9));
+    pix_trans(data, len, unit, mmio);
+    check_image(13, old, (bus == 3) ? "across 11b" : "across", unit, mmio);
+}
+
+static void
+test_xfer_across(void)
+{
+    for (int unit = 1; unit <= 4; unit *= 2) {
+        if ((unit == 4) && !(cur_chip->bit & C_BUS32))
+            continue;
+        xfer_across(unit, 0, unit / 2);
+        if ((unit > 1) && (cur_chip->bit & C_MMIO))
+            xfer_across(unit, 1, unit / 2);
+    }
+}
+
+static void
+test_xfer_across_11b(void)
+{
+    xfer_across(4, 0, 3);
+    if (cur_chip->bit & C_MMIO)
+        xfer_across(4, 1, 3);
+}
+
+/* Where an image transfer leaves the drawing position: with bus size 10b "one pixel below the
+   lower left hand corner of the image rectangle", with 11b "one pixel to the right of the top
+   right corner" (Trio32/64 p. 18-12, Trio64V+ p. 20-9, Vision868 and Vision968 p. 2-3). The books
+   don't say it for 8 and 16 bits; a real Trio64V+ ends 16-bit transfers like 10b ones. */
+static void
+check_xfer_end(int width, int bus, const char *what, int mmio)
+{
+    int x = (bus == 3) ? (XX + width) : XX;
+    int y = (bus == 3) ? XY : (XY + XH);
+
+    check((port_r(0x86e8) == x) && (port_r(0x82e8) == y), "%s %s: CUR_X/CUR_Y end at %u,%u, not %d,%d", what,
+          mmio ? "MMIO" : "port", port_r(0x86e8), port_r(0x82e8), x, y);
+}
+
+static void
+xfer_end(int unit, int bus)
+{
+    for (int mmio = 0; mmio <= !!(cur_chip->bit & C_MMIO); mmio++) {
+        if (bus != 3) {
+            xfer_through(unit, mmio);
+            check_xfer_end(5, bus, "through", mmio);
+        }
+        xfer_across(unit, mmio, bus);
+        check_xfer_end(13, bus, "across", mmio);
+    }
+}
+
+static void
+test_xfer_end_16(void)
+{
+    xfer_end(2, 1);
+}
+
+static void
+test_xfer_end_10b(void)
+{
+    if (cur_chip->bit & C_BUS32)
+        xfer_end(4, 2);
+}
+
+static void
+test_xfer_end_11b(void)
+{
+    xfer_end(4, 3);
+}
+
+/* Chips with a databook here, whose BitBLT examples the BitBLT tests encode. */
+#define C_BOOK (C_928 | C_928PCI | C_864 | C_964 | C_868 | C_968 | C_TRIO32 | C_TRIO64 | C_TRIO64V | C_TRIO64V2)
+
+/* BitBLT, draw, write, X major (bit 6 = 0); bits 7 and 5 are the Y and X directions. */
+#define CMD_BLT 0xc011
+
+/* What the screen holds around the BitBLT sources. */
+#define BLT_OLD 0x5a5a5a5a
+
+/* The bitmap the BitBLT tests copy from. */
+static uint32_t
+blt_pixel(int x, int y)
+{
+    return ((0x2545f491 * (uint32_t) (y * 1024 + x + 7)) >> 3) & depth_mask();
+}
+
+static void
+pix_w(int x, int y, uint32_t val)
+{
+    uint32_t addr = (y * s3.width + x) * (cur_bpp / 8);
+
+    for (int b = 0; b < cur_bpp / 8; b++)
+        vram[addr + b] = val >> (b * 8);
+}
+
+/* A w x h source of blt_pixel() at (x, y) on a screen of BLT_OLD. */
+static void
+blt_source(int x, int y, int w, int h)
+{
+    memset(vram, 0x5a, sizeof(vram));
+    for (int j = 0; j < h; j++)
+        for (int i = 0; i < w; i++)
+            pix_w(x + i, y + j, blt_pixel(x + i, y + j));
+}
+
+/* BitBLT as in the books' example: (x1, y1) and (x2, y2) are the top left corners of the source and
+   the destination; for X negative both start at x + WIDTH - 1, for Y negative at y + HEIGHT - 1. */
+static void
+blt(int x1, int y1, int x2, int y2, int w, int h, int xpos, int ypos, uint16_t extra)
+{
+    if (!xpos) {
+        x1 += w - 1;
+        x2 += w - 1;
+    }
+    if (!ypos) {
+        y1 += h - 1;
+        y2 += h - 1;
+    }
+    port_w(0x86e8, x1); /* CUR_X: the source */
+    port_w(0x82e8, y1); /* CUR_Y */
+    port_w(0x8ee8, x2); /* DESTX_DISTP: the destination */
+    port_w(0x8ae8, y2); /* DESTY_AXSTP */
+    port_w(0x96e8, w - 1);
+    port_w(0xbee8, 0x0000 | (h - 1));
+    port_w(0x9ae8, CMD_BLT | (xpos ? 0x20 : 0) | (ypos ? 0x80 : 0) | extra);
+}
+
+/* The expected pixel after a copy of the w x h source at (x1, y1) to (x2, y2), with `dst` the value
+   of a copied pixel: the destination holds the source as it was before, the rest of the source is
+   unchanged, everything else still BLT_OLD. */
+static uint32_t
+blt_want(int x, int y, int x1, int y1, int x2, int y2, int w, int h, uint32_t dst)
+{
+    if ((x >= x2) && (x < x2 + w) && (y >= y2) && (y < y2 + h))
+        return dst;
+    if ((x >= x1) && (x < x1 + w) && (y >= y1) && (y < y1 + h))
+        return blt_pixel(x, y);
+    return BLT_OLD & depth_mask();
+}
+
+/* Check the copy over both rectangles and the ring around them. */
+static void
+check_blt(int x1, int y1, int x2, int y2, int w, int h, const char *what)
+{
+    int bad = 0;
+
+    for (int y = MIN(y1, y2) - 1; y <= MAX(y1, y2) + h; y++) {
+        for (int x = MIN(x1, x2) - 1; x <= MAX(x1, x2) + w; x++) {
+            uint32_t want = blt_want(x, y, x1, y1, x2, y2, w, h, blt_pixel(x - x2 + x1, y - y2 + y1));
+
+            if ((pix(x, y) != want) && !bad++)
+                check(0, "%s: pixel (%d, %d) is %X, not %X", what, x, y, pix(x, y), want);
+        }
+    }
+}
+
+static const char *const dir_names[4] = { "-X-Y", "+X-Y", "-X+Y", "+X+Y" };
+
+/* BitBLT through the plane: display memory as the colour source and FRGD_MIX NEW (0067h) copy the
+   source rectangle (86C928 11.3.8, p. 11-10; Vision864 and Vision964 11.3.3.6, p. 11-15;
+   Vision868 and Vision968 5.4.3.6, p. 5-19; Trio32/64 13.3.3.6, p. 13-17; Trio64V+ 15.4.3.6,
+   p. 15-17). The 86C928 book writes the X negative start as x1 - WIDTH - 1, the later books as
+   x1 + WIDTH - 1. With PIX_CNTL A000h FRGD_MIX always selects, so BKGD_MIX doesn't matter: each
+   copy runs with it left at "leave" (0003h) and at NEW (0007h). */
+static void
+blt_copy(int x1, int y1, int x2, int y2, int w, int h, int xpos, int ypos, const char *what)
+{
+    char name[48];
+
+    for (int i = 0; i < 2; i++) {
+        uint16_t bkgd_mix = i ? 0x0007 : 0x0003;
+
+        blt_source(x1, y1, w, h);
+        port_w(0xbee8, 0xa000); /* PIX_CNTL: FRGD_MIX selects */
+        port_w(0xbae8, 0x0067); /* FRGD_MIX: display memory, NEW */
+        port_w(0xb6e8, bkgd_mix);
+        blt(x1, y1, x2, y2, w, h, xpos, ypos, 0);
+        snprintf(name, sizeof(name), "%s, BKGD_MIX %04X", what, bkgd_mix);
+        check_blt(x1, y1, x2, y2, w, h, name);
+    }
+}
+
+/* Disjoint rectangles, each direction. */
+static void
+test_blt_dirs(void)
+{
+    char what[32];
+
+    for (int d = 0; d < 4; d++) {
+        snprintf(what, sizeof(what), "disjoint %s", dir_names[d]);
+        blt_copy(20, 10, 60, 30, 9, 5, d & 1, d & 2, what);
+    }
+}
+
+/* Overlapping rectangles: "If x1 > x2 then X Positive, else X Negative", the same for Y (the books'
+   case 2, same pages). Shifts by one pixel, by several and diagonally. */
+static void
+test_blt_overlap(void)
+{
+    static const int shifts[][2] = {
+        { 3,  2  },
+        { -3, 2  },
+        { 3,  -2 },
+        { -3, -2 },
+        { 1,  0  },
+        { -1, 0  },
+        { 8,  0  },
+        { -8, 0  },
+        { 0,  1  },
+        { 0,  -1 }
+    };
+    char what[32];
+
+    for (size_t i = 0; i < sizeof(shifts) / sizeof(shifts[0]); i++) {
+        int x2 = 30 + shifts[i][0];
+        int y2 = 20 + shifts[i][1];
+
+        snprintf(what, sizeof(what), "overlap %+d,%+d", shifts[i][0], shifts[i][1]);
+        blt_copy(30, 20, x2, y2, 12, 5, 30 >= x2, 20 >= y2, what);
+    }
+}
+
+/* A BitBLT goes through the mix and the write mask like any drawing (FRGD_MIX bits 3-0 and WRT_MASK,
+   same pages as in test_mixes() and test_wrt_mask()): XOR with the destination, and NEW with a
+   write mask in both directions. The scissors clip the destination, not the source (as in
+   test_rect_scissors()). */
+static void
+test_blt_mix_mask(void)
+{
+    uint32_t mask = 0x0ff0f03c & depth_mask();
+    uint32_t old  = BLT_OLD & depth_mask();
+    int      bad  = 0;
+
+    blt_source(20, 10, 9, 5);
+    port_w(0xbee8, 0xa000);
+    port_w(0xbae8, 0x0065); /* FRGD_MIX: display memory, XOR */
+    blt(20, 10, 60, 30, 9, 5, 1, 1, 0);
+    for (int y = 29; y <= 35; y++)
+        for (int x = 59; x <= 69; x++) {
+            uint32_t want = blt_want(x, y, 20, 10, 60, 30, 9, 5, blt_pixel(x - 40, y - 20) ^ old);
+
+            if ((pix(x, y) != want) && !bad++)
+                check(0, "XOR: pixel (%d, %d) is %X, not %X", x, y, pix(x, y), want);
+        }
+
+    for (int d = 0; d < 4; d += 3) {
+        bad = 0;
+        blt_source(20, 10, 9, 5);
+        color_w(0xaae8, mask);
+        port_w(0xbae8, 0x0067);
+        port_w(0xb6e8, 0x0007); /* BKGD_MIX NEW too, as a driver may leave it */
+        blt(20, 10, 60, 30, 9, 5, d & 1, d & 2, 0);
+        for (int y = 29; y <= 35; y++)
+            for (int x = 59; x <= 69; x++) {
+                uint32_t src  = blt_pixel(x - 40, y - 20);
+                uint32_t want = blt_want(x, y, 20, 10, 60, 30, 9, 5, (src & mask) | (old & ~mask));
+
+                if ((pix(x, y) != want) && !bad++)
+                    check(0, "WRT_MASK %s: pixel (%d, %d) is %X, not %X", dir_names[d], x, y, pix(x, y), want);
+            }
+    }
+
+    bad = 0;
+    blt_source(20, 10, 9, 5);
+    color_w(0xaae8, 0xffffffff);
+    port_w(0xbee8, 0x1000 | 31); /* SCISSORS_T */
+    port_w(0xbee8, 0x2000 | 62); /* SCISSORS_L */
+    port_w(0xbee8, 0x3000 | 32); /* SCISSORS_B */
+    port_w(0xbee8, 0x4000 | 65); /* SCISSORS_R */
+    blt(20, 10, 60, 30, 9, 5, 1, 1, 0);
+    for (int y = 29; y <= 35; y++)
+        for (int x = 59; x <= 69; x++) {
+            int      in   = (x >= 62) && (x <= 65) && (y >= 31) && (y <= 32);
+            uint32_t want = in ? blt_pixel(x - 40, y - 20) : old;
+
+            if ((pix(x, y) != want) && !bad++)
+                check(0, "scissors: pixel (%d, %d) is %X, not %X", x, y, pix(x, y), want);
+        }
+}
+
+/* BitBLT across the plane: PIX_CNTL A0C0h lets display memory select the mix. A pixel of the source
+   reads as 1 if all its bits enabled in RD_MASK are 1s (86C928 11.3.9, p. 11-11; Vision864 and
+   Vision964 11.3.3.7, p. 11-16; Vision868 and Vision968 5.4.3.7, p. 5-20; Trio32/64 13.3.3.7,
+   pp. 13-18 and 13-19; Trio64V+ 15.4.3.7, p. 15-18). First the books' example: plane 0 read, plane 2
+   written, FRGD_MIX logical 1, BKGD_MIX logical 0. Then their note: a 2-colour image from the
+   source bits, here read from planes 0 and 1. CMD bit 1 (multi-pixel) set as in the example. */
+static void
+blt_across(uint32_t rd, uint32_t wrt, uint16_t fmix, uint16_t bmix, uint32_t fg, uint32_t bg, const char *what)
+{
+    int bad = 0;
+
+    blt_source(20, 10, 9, 5);
+    color_w(0xa6e8, fg);
+    color_w(0xa2e8, bg);
+    color_w(0xaee8, rd);
+    color_w(0xaae8, wrt);
+    port_w(0xbee8, 0xa0c0); /* PIX_CNTL: display memory selects the mix */
+    port_w(0xbae8, fmix);
+    port_w(0xb6e8, bmix);
+    blt(20, 10, 60, 30, 9, 5, 1, 1, CMD_PX_MD);
+    for (int y = 29; y <= 35; y++)
+        for (int x = 59; x <= 69; x++) {
+            uint32_t bit  = (blt_pixel(x - 40, y - 20) & rd) == rd;
+            uint32_t new  = (fmix == 0x0002) ? (bit ? ~0 : 0) : (bit ? fg : bg);
+            uint32_t old  = BLT_OLD & depth_mask();
+            uint32_t want = blt_want(x, y, 20, 10, 60, 30, 9, 5, ((new & wrt) | (old & ~wrt)) & depth_mask());
+
+            if ((pix(x, y) != want) && !bad++)
+                check(0, "%s: pixel (%d, %d) is %X, not %X", what, x, y, pix(x, y), want);
+        }
+}
+
+static void
+test_blt_across(void)
+{
+    blt_across(0x0001, 0x0004, 0x0002, 0x0001, 0, 0, "plane 0 to plane 2");
+    blt_across(0x0003, 0xffffffff, 0x0027, 0x0007, color(), ~color() & depth_mask(), "planes 0+1, 2 colours");
+}
+
+/* Colour compare (MULT_MISC, BEE8h index E, bit 8): with SRC NE (bit 7) = 0 the destination isn't
+   updated where the source equals COLOR_CMP (B2E8h), with SRC NE = 1 it isn't updated where they
+   differ. In 32 bpp COLOR_CMP is two 16-bit registers, low half first (86C928 p. 10-18;
+   Vision864 and Vision964 p. 18-18; Vision868 and Vision968 pp. 5-5 and 5-6; Trio32/64 pp. 18-23
+   and 18-24, and 13.2, p. 13-2; Trio64V+ p. 20-18). A source of two colours over a destination
+   that holds the bitmap. */
+static void
+test_blt_color_cmp(void)
+{
+    uint32_t a = 0x00123456 & depth_mask();
+    uint32_t b = 0x00abcdef & depth_mask();
+
+    for (int srcne = 0; srcne <= 1; srcne++) {
+        int bad = 0;
+
+        blt_source(60, 30, 9, 5);
+        for (int y = 10; y < 15; y++)
+            for (int x = 20; x < 29; x++)
+                pix_w(x, y, ((x > 21) && (x < 26) && (y > 10) && (y < 14)) ? b : a);
+        port_w(0xbee8, 0xe100 | (srcne << 7)); /* MULT_MISC: compare on, RSF = 0 */
+        color_w(0xb2e8, a);                    /* COLOR_CMP */
+        port_w(0xbee8, 0xa000);
+        port_w(0xbae8, 0x0067);
+        blt(20, 10, 60, 30, 9, 5, 1, 1, 0);
+        for (int y = 30; y < 35; y++)
+            for (int x = 60; x < 69; x++) {
+                uint32_t src  = (((x - 40) > 21) && ((x - 40) < 26) && ((y - 20) > 10) && ((y - 20) < 14)) ? b : a;
+                int      keep = srcne ? (src != a) : (src == a);
+                uint32_t want = keep ? blt_pixel(x, y) : src;
+
+                if ((pix(x, y) != want) && !bad++)
+                    check(0, "SRC NE %d: pixel (%d, %d) is %X, not %X", srcne, x, y, pix(x, y), want);
+            }
+    }
+}
+
+/* Where a BitBLT leaves the position registers. The books don't say; a real Trio64V+ (rev 44) leaves
+   CUR_X/CUR_Y at the source start, DESTX_DISTP at the destination start X and DESTY_AXSTP one line
+   past the destination's last line, in each direction. */
+static void
+test_blt_end(void)
+{
+    for (int d = 0; d < 4; d++) {
+        int xpos = d & 1, ypos = d & 2;
+        int sx = xpos ? 20 : 28, sy = ypos ? 10 : 14;
+        int dx = xpos ? 60 : 68, dy = ypos ? 30 : 34;
+
+        blt_copy(20, 10, 60, 30, 9, 5, xpos, ypos, dir_names[d]);
+        check((port_r(0x86e8) == sx) && (port_r(0x82e8) == sy), "%s: CUR_X/CUR_Y end at %u,%u, not %d,%d",
+              dir_names[d], port_r(0x86e8), port_r(0x82e8), sx, sy);
+        check((port_r(0x8ee8) == dx) && (port_r(0x8ae8) == (ypos ? dy + 5 : dy - 5)),
+              "%s: DESTX/DESTY end at %u,%u, not %d,%d", dir_names[d], port_r(0x8ee8), port_r(0x8ae8), dx,
+              ypos ? dy + 5 : dy - 5);
+    }
+}
+
+/* External clipping (MULT_MISC, BEE8h index E, bit 5): "Only pixels outside the clipping rectangle are
+   drawn" (86C928 p. 10-18, Vision864 and Vision964 p. 18-18, Trio32/64 p. 18-23, Trio64V+ p. 20-18),
+   and it applies to all bitmap updates (86C928 p. 11-2, Vision864 and Vision964 p. 11-5, Vision868 and
+   Vision968 p. 5-9, Trio32/64 p. 13-7, Trio64V+ p. 15-8). A real Trio64V+ (rev 44) does so for a
+   rectangle fill and a BitBLT. */
+static void
+test_ext_clip(void)
+{
+    uint32_t old = BLT_OLD & depth_mask();
+    int      bad = 0;
+
+    memset(vram, 0x5a, sizeof(vram));
+    port_w(0xbee8, 0x1000 | 52);  /* SCISSORS_T */
+    port_w(0xbee8, 0x2000 | 105); /* SCISSORS_L */
+    port_w(0xbee8, 0x3000 | 55);  /* SCISSORS_B */
+    port_w(0xbee8, 0x4000 | 110); /* SCISSORS_R */
+    port_w(0xbee8, 0xe020);       /* MULT_MISC: external clipping */
+    rect_start(100, 50, 20);
+    port_w(0xbee8, 0x0000 | 9);
+    port_w(0x9ae8, 0x40b1);
+    for (int y = 49; y <= 60; y++)
+        for (int x = 99; x <= 120; x++) {
+            int      in_rect = (x >= 100) && (x <= 119) && (y >= 50) && (y <= 59);
+            int      in_clip = (x >= 105) && (x <= 110) && (y >= 52) && (y <= 55);
+            uint32_t want    = (in_rect && !in_clip) ? color() : old;
+
+            if ((pix(x, y) != want) && !bad++)
+                check(0, "fill: pixel (%d, %d) is %X, not %X", x, y, pix(x, y), want);
+        }
+
+    bad = 0;
+    blt_source(20, 10, 9, 5);
+    port_w(0xbee8, 0x1000 | 31);
+    port_w(0xbee8, 0x2000 | 62);
+    port_w(0xbee8, 0x3000 | 32);
+    port_w(0xbee8, 0x4000 | 65);
+    port_w(0xbee8, 0xe020);
+    port_w(0xbee8, 0xa000);
+    port_w(0xbae8, 0x0067);
+    blt(20, 10, 60, 30, 9, 5, 1, 1, 0);
+    for (int y = 29; y <= 35; y++)
+        for (int x = 59; x <= 69; x++) {
+            int      in_clip = (x >= 62) && (x <= 65) && (y >= 31) && (y <= 32);
+            uint32_t want    = blt_want(x, y, 20, 10, 60, 30, 9, 5, in_clip ? old : blt_pixel(x - 40, y - 20));
+
+            if ((pix(x, y) != want) && !bad++)
+                check(0, "BitBLT: pixel (%d, %d) is %X, not %X", x, y, pix(x, y), want);
+        }
+}
+
+enum {
+    LINE_BRESENHAM,
+    LINE_RADIAL,
+    LINE_SSV
+};
+
+static const char *const line_names[3] = { "line", "radial line", "short stroke" };
+
+/* A step in each of the 8 directions, counterclockwise from +X (Trio32/64 p. 18-12). */
+static const int dir_x[8] = { 1, 1, 0, -1, -1, -1, 0, 1 };
+static const int dir_y[8] = { 0, -1, -1, -1, 0, 1, 1, 1 };
+
+/* Draw `count` connected lines of `len` + 1 pixels from (x, y), in the directions `dirs`, as in
+   Trio32/64 13.3.3.1 (p. 13-9) and 13.3.3.10 (p. 13-22). `last_off` is CMD bit 2. */
+static void
+draw_chain(int kind, int last_off, int x, int y, const int *dirs, int count, int len)
+{
+    port_w(0x86e8, x);
+    port_w(0x82e8, y);
+    if (kind == LINE_SSV)
+        port_w(0x9ae8, 0x121b | (last_off << 2));
+
+    for (int i = 0; i < count; i++) {
+        int d   = dirs[i];
+        int min = dir_x[d] && dir_y[d] ? len : 0; /* The major axis is `len` long */
+
+        switch (kind) {
+            case LINE_BRESENHAM:
+                port_w(0x86e8, x);
+                port_w(0x82e8, y);
+                port_w(0x96e8, len);
+                port_w(0x8ae8, 2 * min);
+                port_w(0x8ee8, 2 * (min - len));
+                port_w(0x92e8, 2 * min - len - (dir_x[d] < 0));
+                port_w(0x9ae8, 0x2011 | (last_off << 2) | (dir_x[d] >= 0 ? 0x20 : 0) | (!dir_x[d] ? 0x40 : 0) | (dir_y[d] >= 0 ? 0x80 : 0));
+                break;
+            case LINE_RADIAL:
+                port_w(0x86e8, x);
+                port_w(0x82e8, y);
+                port_w(0x96e8, len);
+                port_w(0x9ae8, 0x2019 | (last_off << 2) | (d << 5));
+                break;
+            default:
+                if (i & 1)
+                    port_w(0x9ee8, (dirs[i - 1] << 5 | 0x10 | len) | ((d << 5 | 0x10 | len) << 8));
+                else if (i == count - 1)
+                    port_w(0x9ee8, d << 5 | 0x10 | len);
+                break;
+        }
+        x += dir_x[d] * len;
+        y += dir_y[d] * len;
+    }
+}
+
+/* CMD bit 2: "Last pixel of line or vector draw will not be drawn" (86C928 p. 10-9, Vision864 and
+   Vision964 p. 18-8, Trio32/64 p. 18-11, Trio64V+ p. 20-8), and S3.TXT lines 915-918 "for mixes such
+   as XOR where drawing the same pixel twice would give the wrong color". Connected lines drawn in
+   XOR, each from the last one's end, with the bit set draw every pixel once. A real Trio64V+
+   (rev 44) does so for all three kinds of line, also a line of one pixel. */
+static void
+test_last_pixel(void)
+{
+    static const int square[4]  = { 0, 6, 4, 2 };
+    static const int diamond[4] = { 7, 5, 3, 1 };
+    uint32_t         old        = 0x5a5a5a5a & depth_mask();
+
+    for (int kind = LINE_BRESENHAM; kind <= LINE_SSV; kind++)
+        for (int last_off = 0; last_off < 2; last_off++)
+            for (int shape = 0; shape < 3; shape++) {
+                /* A closed square, a closed diamond, and a line of one pixel. */
+                const int *dirs  = (shape == 1) ? diamond : square;
+                int        count = (shape == 2) ? 1 : 4;
+                int        len   = (shape == 2) ? 0 : 8;
+                int        hits[30][24];
+                int        x   = 50;
+                int        y   = 40;
+                int        bad = 0;
+
+                memset(hits, 0, sizeof(hits));
+                memset(vram, 0x5a, sizeof(vram));
+                port_w(0xbee8, 0xa000);
+                port_w(0xbae8, 0x0025); /* FRGD_MIX: FRGD_COLOR, XOR */
+                color_w(0xa6e8, color());
+                draw_chain(kind, last_off, x, y, dirs, count, len);
+
+                for (int i = 0; i < count; i++) {
+                    for (int k = 0; k <= len - last_off; k++)
+                        hits[y + dir_y[dirs[i]] * k - 30][x + dir_x[dirs[i]] * k - 40]++;
+                    x += dir_x[dirs[i]] * len;
+                    y += dir_y[dirs[i]] * len;
+                }
+                for (y = 30; y < 60; y++)
+                    for (x = 40; x < 64; x++) {
+                        uint32_t want = (hits[y - 30][x - 40] & 1) ? old ^ color() : old;
+
+                        if ((pix(x, y) != want) && !bad++)
+                            check(0, "%s, shape %d, CMD bit 2 = %d: pixel (%d, %d) is %X, not %X", line_names[kind],
+                                  shape, last_off, x, y, pix(x, y), want);
+                    }
+            }
+}
+
 int
 main(int argc, char **argv)
 {
     verbose = (argc > 1) && !strcmp(argv[1], "-v");
 
+    test_init_io();
+
+    run("dac_lock", test_dac_lock, C_ALL);
     run("cur_xy", test_cur_xy, C_ALL);
     run("bee8_port", test_bee8_port, C_ALL);
     run("bee8_mmio32", test_bee8_mmio32,
@@ -664,6 +1457,20 @@ main(int argc, char **argv)
     run("rect_scissors", test_rect_scissors, C_ALL);
     run("mixes", test_mixes, C_ALL);
     run("wrt_mask", test_wrt_mask, C_ALL);
+    run("xfer_through", test_xfer_through, C_ALL);
+    run("xfer_across", test_xfer_across, C_ALL);
+    run("xfer_across_11b", test_xfer_across_11b, C_TRIO32 | C_868 | C_968 | C_TRIO64V | C_TRIO64V2);
+    run("xfer_end_16", test_xfer_end_16, C_TRIO64V);
+    run("xfer_end_10b", test_xfer_end_10b, C_TRIO32 | C_TRIO64 | C_868 | C_968 | C_TRIO64V | C_TRIO64V2);
+    run("xfer_end_11b", test_xfer_end_11b, C_TRIO32 | C_868 | C_968 | C_TRIO64V | C_TRIO64V2);
+    run("blt_dirs", test_blt_dirs, C_BOOK);
+    run("blt_overlap", test_blt_overlap, C_BOOK);
+    run("blt_mix_mask", test_blt_mix_mask, C_BOOK);
+    run("blt_across", test_blt_across, C_BOOK);
+    run("blt_color_cmp", test_blt_color_cmp, C_BOOK);
+    run("blt_end", test_blt_end, C_TRIO64V);
+    run("ext_clip", test_ext_clip, C_BOOK);
+    run("last_pixel", test_last_pixel, C_ALL);
 
     if (verbose)
         print_matrix();

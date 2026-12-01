@@ -38,6 +38,8 @@ extern "C" {
 
 #include "qt_settingspcmcia.hpp"
 #include "qt_deviceconfig.hpp"
+#include "qt_models_common.hpp"
+#include "qt_util.hpp"
 #include "qt_defs.hpp"
 
 static bool
@@ -58,10 +60,6 @@ SettingsPcmcia::SettingsPcmcia(QWidget *parent)
                           "DOS card and socket services, Windows 95/98 and Linux (i82365) find it."));
     layout->addWidget(enable);
 
-    hint = new QLabel;
-    hint->setWordWrap(true);
-    layout->addWidget(hint);
-
     /* One label width for both sockets, so their boxes line up whichever
        rows each shows. */
     const QStringList labels = { tr("Card:"), tr("Network:"), tr("Interface:") };
@@ -79,6 +77,7 @@ SettingsPcmcia::SettingsPcmcia(QWidget *parent)
 
         k.group     = new QGroupBox(tr("Socket %1").arg(QChar('A' + s)));
         auto *form  = new QFormLayout(k.group);
+        util::setupFormLayout(form);
         auto *row   = new QHBoxLayout;
         k.card      = new QComboBox;
         k.configure = new QPushButton(tr("Configure"));
@@ -87,11 +86,11 @@ SettingsPcmcia::SettingsPcmcia(QWidget *parent)
         row->addWidget(k.configure);
         form->addRow(label(labels[0]), row);
 
-        for (int c = 0; c < pcmcia_card_count(); c++) {
+        for (const auto &card : Models::Devices(pcmcia_card_get_device, pcmcia_card_get_internal_name, nullptr, 0)) {
             /* A CompactFlash card is inserted with its image from the status bar. */
-            if (pcmcia_card_is_cf(c) && (c != pcmcia_card_type[s]))
+            if (pcmcia_card_is_cf(card.id) && (card.id != pcmcia_card_type[s]))
                 continue;
-            k.card->addItem((c == 0) ? tr("None") : DeviceConfig::DeviceName(pcmcia_card_get_device(c), pcmcia_card_get_internal_name(c), 0), c);
+            k.card->addItem(card.name, card.id);
         }
         k.card->setCurrentIndex(k.card->findData(pcmcia_card_type[s]));
 
@@ -113,6 +112,8 @@ SettingsPcmcia::SettingsPcmcia(QWidget *parent)
                 k.host->setCurrentIndex(k.host->count() - 1);
         }
         form->addRow(k.hostLabel, k.host);
+        k.slirpFwd = new QPushButton(tr("Port Forwarding…"));
+        form->addRow(QString(), k.slirpFwd);
 
         layout->addWidget(k.group);
 
@@ -123,6 +124,15 @@ SettingsPcmcia::SettingsPcmcia(QWidget *parent)
         connect(k.netType, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this, s](int) { updateSocket(s); });
         connect(k.configure, &QPushButton::clicked, this, [this, s]() {
             sock[s].cfgChanged |= DeviceConfig::ConfigureDevice(pcmcia_card_get_device(sock[s].card->currentData().toInt()), s + 1);
+        });
+        connect(k.slirpFwd, &QPushButton::clicked, this, [this, s]() {
+            /* The PC Card sockets follow the four adapters of the
+               Network settings in the forwarding rule numbering. */
+            SlirpForwardingDialog dlg(NET_CARD_MAX + s, this);
+            if (dlg.exec() == QDialog::Accepted) {
+                fwdNew[s]     = dlg.rules();
+                fwdChanged[s] = dlg.changed();
+            }
         });
     }
     layout->addStretch();
@@ -138,24 +148,12 @@ SettingsPcmcia::onCurrentMachineChanged(int machineId)
     updateState();
 }
 
-/* Greyed out: say why, and what to do about it. */
 void
 SettingsPcmcia::updateState()
 {
     const bool isa = hasIsaBus(machineId);
-    QString    why;
-    QString    fix;
 
     enable->setEnabled(isa);
-    if (!isa) {
-        why = tr("The PC Card controller is an ISA card, and this machine has no ISA slot.");
-        fix = tr("Choose a machine with ISA slots on the Machine page to fit one.");
-    } else if (!enable->isChecked()) {
-        why = tr("The sockets are unavailable while the controller is not fitted.");
-        fix = tr("Tick the box above to fit it.");
-    }
-    hint->setVisible(!why.isEmpty());
-    hint->setText(QString("<small>&#9432; %1 %2</small>").arg(why.toHtmlEscaped(), fix.toHtmlEscaped()));
 
     for (int s = 0; s < PCMCIA_SOCKETS; s++) {
         sock[s].group->setEnabled(isa && enable->isChecked());
@@ -170,15 +168,14 @@ SettingsPcmcia::updateSocket(int s)
     const int  c   = k.card->currentData().toInt();
     const bool net = pcmcia_card_is_network(c);
     const bool cap = net && (k.netType->currentData().toInt() == NET_TYPE_PCAP);
+    const bool slirp = net && (k.netType->currentData().toInt() == NET_TYPE_SLIRP);
 
     k.configure->setEnabled(pcmcia_card_has_config(c));
-    k.configure->setToolTip((c == 0) ? tr("Configure is unavailable because the socket is empty.\nSelect a card first.")
-                                     : (pcmcia_card_has_config(c) ? tr("Configure the %1.").arg(k.card->currentText())
-                                                                  : tr("This card has no settings to configure.")));
     k.netLabel->setVisible(net);
     k.netType->setVisible(net);
     k.hostLabel->setVisible(cap);
     k.host->setVisible(cap);
+    k.slirpFwd->setVisible(slirp);
 }
 
 int
@@ -198,6 +195,7 @@ SettingsPcmcia::cardSettingsChanged(int s) const
     if (pcmcia_card_is_network(c)) {
         const int t = sock[s].netType->currentData().toInt();
         changed |= (t != pcmcia_net_type[s]);
+        changed |= fwdChanged[s];
         if ((t == NET_TYPE_PCAP) && (hostIndex(s) >= 0))
             changed |= strcmp(network_devs[hostIndex(s)].device, pcmcia_net_host[s]) != 0;
     }
@@ -245,6 +243,14 @@ SettingsPcmcia::save(int soft)
     for (int s = 0; s < PCMCIA_SOCKETS; s++) {
         type[s]  = sock[s].card->currentData().toInt();
         again[s] = (type[s] == pcmcia_card_type[s]) && (type[s] > 0) && cardSettingsChanged(s);
+    }
+
+    /* Write the port forwarding rules the dialog accepted, before the
+       requests below (re-)attach a card whose SLiRP reads them. */
+    for (int s = 0; s < PCMCIA_SOCKETS; s++) {
+        if (fwdChanged[s])
+            SlirpForwardingDialog::writeRules(NET_CARD_MAX + s, fwdNew[s]);
+        fwdChanged[s] = false;
     }
 
     pcmcia_enabled = hasIsaBus(machineId) && enable->isChecked();
