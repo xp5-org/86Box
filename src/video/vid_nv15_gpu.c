@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <86box/vid_nv15_gpu.h>
 
 int
@@ -116,6 +117,11 @@ nv_setenv(const char *k, const char *v)
         X(vkWaitForFences)                          \
         X(vkResetFences)                            \
         X(vkDeviceWaitIdle)                         \
+        X(vkCreateQueryPool)                        \
+        X(vkDestroyQueryPool)                       \
+        X(vkCmdResetQueryPool)                      \
+        X(vkCmdWriteTimestamp)                      \
+        X(vkGetQueryPoolResults)                    \
         X(vkDestroyFence)                           \
         X(vkDestroyCommandPool)                     \
         X(vkDestroyDescriptorPool)                  \
@@ -136,6 +142,10 @@ static struct {
 #    undef NV_VK_DECL
 } nvk;
 
+/* Tile lists of a triangle dispatch: offsets, then each tile's triangle indices. VULKAN_BACKEND: tile lists */
+#define NV_BIN_MAX_TILES 65536
+#define NV_BIN_WORDS     (1u << 20)
+
 struct nv15_gpu_t {
     int             mode;
     nv15_gpu_log_fn log;
@@ -149,12 +159,18 @@ struct nv15_gpu_t {
     uint32_t              qfam;
     VkBuffer              vbuf, rbuf, tbuf[NV15_GPU_SLOTS], sbuf[NV15_GPU_SLOTS], cbuf[NV15_GPU_SLOTS];
     VkDeviceMemory        vmem, rmem, tmem[NV15_GPU_SLOTS], smem[NV15_GPU_SLOTS], cmem[NV15_GPU_SLOTS];
+    int                   bin_mode; /* NV15_GPU_BIN: 0 every tile walks every triangle, 1 and 2 tile lists */
+    int                   host_uncached; /* host buffers that fell back to a memory type without HOST_CACHED */
+    VkBuffer              bbuf[NV15_GPU_SLOTS];
+    VkDeviceMemory        bmem[NV15_GPU_SLOTS];
+    uint32_t             *bmap[NV15_GPU_SLOTS];
     nv15_gpu_rect_t      *rmap;
     nv15_gpu_tri_t       *tmap[NV15_GPU_SLOTS];
     nv15_gpu_state_t     *smap[NV15_GPU_SLOTS];
     uint32_t             *cmap[NV15_GPU_SLOTS];
     uint32_t              t_nrec[NV15_GPU_SLOTS];
     int                   has_i64, has_f64;
+    int                   safe_math; /* the triangle kernel's safe-math build, for MoltenVK */
     VkDescriptorSetLayout dsl;
     VkPipelineLayout      pl;
     VkPipeline            rect_pipe, tri_pipe;
@@ -167,7 +183,27 @@ struct nv15_gpu_t {
 
     uint64_t batches, rects, bytes, v_bytes, v_bad, fallbacks;
     uint64_t t_batches, t_tris, t_px, t_fallbacks, tv_bytes, tv_bad;
+    uint64_t p_tris, p_px, p_tiles; /* triangle dispatches since the perf reset: triangles, pixels, 8 by 8 tiles */
+    uint64_t p_bin_n, p_bin_ent;    /* of those, dispatches with tile lists and their tile-triangle entries */
+
+    /* Per-slot dispatch timing for nv15_gpu_perf_text; index NV15_GPU_SLOTS is the rect kernel's. */
+    VkQueryPool qpool;
+    double      ts_ns;          /* device ns per timestamp tick */
+    uint64_t    ts_mask;        /* the queue's timestampValidBits as a mask */
+    uint64_t    sub_ns[NV15_GPU_SLOTS + 1];
+    uint64_t    dev_last[NV15_GPU_SLOTS + 1]; /* device ns of each slot's last dispatch, 0 unmeasured */
+    uint64_t    p_n[2], p_lat[2], p_lat_max[2], p_wait[2], p_dev[2], p_dev_max[2], p_dev_n[2];
 };
+
+/* Host clock for the timing, ns. */
+static uint64_t
+nv_now(void)
+{
+    struct timespec ts;
+
+    timespec_get(&ts, TIME_UTC);
+    return (uint64_t) ts.tv_sec * 1000000000u + (uint64_t) ts.tv_nsec;
+}
 
 /* The first library of the list that opens, and vkCreateInstance from it. 1 = ready. */
 static int
@@ -317,13 +353,23 @@ nv_device_create(nv15_gpu_t *g)
             g->qfam = i;
     if (g->qfam == ~0u)
         return "no compute queue";
+    {
+        VkPhysicalDeviceProperties pp;
+        uint32_t                   bits = qf[g->qfam].timestampValidBits;
+
+        nvk.vkGetPhysicalDeviceProperties(g->phys, &pp);
+        g->ts_ns   = (double) pp.limits.timestampPeriod;
+        g->ts_mask = !bits ? 0 : (bits >= 64) ? ~0ull : ((1ull << bits) - 1);
+    }
 
     nvk.vkEnumerateDeviceExtensionProperties(g->phys, NULL, &ne, NULL);
     ep = (VkExtensionProperties *) calloc(ne ? ne : 1, sizeof(*ep));
     nvk.vkEnumerateDeviceExtensionProperties(g->phys, NULL, &ne, ep);
     for (uint32_t i = 0; i < ne; i++) {
-        if (!strcmp(ep[i].extensionName, "VK_KHR_portability_subset"))
-            ext[next++] = "VK_KHR_portability_subset";
+        if (!strcmp(ep[i].extensionName, "VK_KHR_portability_subset")) {
+            ext[next++]  = "VK_KHR_portability_subset";
+            g->safe_math = 1;
+        }
         if (!strcmp(ep[i].extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME))
             emh = 1;
     }
@@ -341,6 +387,10 @@ nv_device_create(nv15_gpu_t *g)
         nvk.vkGetPhysicalDeviceFeatures(g->phys, &have);
         g->has_i64 = have.shaderInt64 == VK_TRUE;
         g->has_f64 = g->has_i64 && have.shaderFloat64 == VK_TRUE && !(fe && !strcmp(fe, "0"));
+        /* a portability device is MoltenVK, whose precise operations are calls; NV15_GPU_SAFE_MATH 0 or 1 overrides */
+        fe = getenv("NV15_GPU_SAFE_MATH");
+        if (fe && fe[0])
+            g->safe_math = atoi(fe) != 0;
         want.shaderInt64   = g->has_i64 ? VK_TRUE : VK_FALSE;
         want.shaderFloat64 = g->has_f64 ? VK_TRUE : VK_FALSE;
         dci.pEnabledFeatures = &want;
@@ -410,7 +460,7 @@ nv_import_vram(nv15_gpu_t *g)
     return NULL;
 }
 
-/* Host visible, coherent, mapped storage buffer of size bytes */
+/* Host visible, coherent, mapped storage buffer of size bytes, host cached memory first. */
 static int
 nv_host_buffer(nv15_gpu_t *g, VkDeviceSize size, VkBuffer *buf, VkDeviceMemory *mem, void **map)
 {
@@ -425,7 +475,13 @@ nv_host_buffer(nv15_gpu_t *g, VkDeviceSize size, VkBuffer *buf, VkDeviceMemory *
     nvk.vkGetBufferMemoryRequirements(g->dev, *buf, &mr);
     mai.allocationSize  = mr.size;
     mai.memoryTypeIndex = nv_mem_type(g, mr.memoryTypeBits,
-                                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+                                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+                                          | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+    if (mai.memoryTypeIndex == ~0u) {
+        mai.memoryTypeIndex = nv_mem_type(g, mr.memoryTypeBits,
+                                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        g->host_uncached++;
+    }
     if (mai.memoryTypeIndex == ~0u || nvk.vkAllocateMemory(g->dev, &mai, NULL, mem) != VK_SUCCESS)
         return 0;
     return nvk.vkBindBufferMemory(g->dev, *buf, *mem, 0) == VK_SUCCESS
@@ -444,7 +500,8 @@ nv_rect_buffer(nv15_gpu_t *g)
             || !nv_host_buffer(g, sizeof(nv15_gpu_state_t) * NV15_GPU_MAX_STATES, &g->sbuf[k], &g->smem[k],
                                (void **) &g->smap[k])
             || !nv_host_buffer(g, sizeof(uint32_t) * NV15_GPU_MAX_RECS, &g->cbuf[k], &g->cmem[k],
-                               (void **) &g->cmap[k]))
+                               (void **) &g->cmap[k])
+            || !nv_host_buffer(g, sizeof(uint32_t) * NV_BIN_WORDS, &g->bbuf[k], &g->bmem[k], (void **) &g->bmap[k]))
             return "triangle buffers failed";
     return NULL;
 }
@@ -452,29 +509,29 @@ nv_rect_buffer(nv15_gpu_t *g)
 static const char *
 nv_pipeline(nv15_gpu_t *g)
 {
-    VkDescriptorSetLayoutBinding b[5];
+    VkDescriptorSetLayoutBinding b[6];
     VkDescriptorSetLayoutCreateInfo dl  = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
-    VkPushConstantRange             pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 16 };
+    VkPushConstantRange             pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 24 };
     VkPipelineLayoutCreateInfo      pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
     VkShaderModuleCreateInfo        smi = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
     VkComputePipelineCreateInfo     cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
-    VkDescriptorPoolSize            ps  = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 5 * (NV15_GPU_SLOTS + 1) };
+    VkDescriptorPoolSize            ps  = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6 * (NV15_GPU_SLOTS + 1) };
     VkDescriptorPoolCreateInfo      dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
     VkDescriptorSetAllocateInfo     dai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
-    VkDescriptorBufferInfo          bi[5];
-    VkWriteDescriptorSet            wr[5];
+    VkDescriptorBufferInfo          bi[6];
+    VkWriteDescriptorSet            wr[6];
     VkDescriptorSetLayout           dsls[NV15_GPU_SLOTS + 1];
     VkShaderModule                  sm;
     VkResult                        vr;
 
     memset(b, 0, sizeof(b));
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 6; i++) {
         b[i].binding         = (uint32_t) i;
         b[i].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         b[i].descriptorCount = 1;
         b[i].stageFlags      = VK_SHADER_STAGE_COMPUTE_BIT;
     }
-    dl.bindingCount = 5;
+    dl.bindingCount = 6;
     dl.pBindings    = b;
     if (nvk.vkCreateDescriptorSetLayout(g->dev, &dl, NULL, &g->dsl) != VK_SUCCESS)
         return "descriptor layout failed";
@@ -498,8 +555,10 @@ nv_pipeline(nv15_gpu_t *g)
     if (vr != VK_SUCCESS)
         return "rect pipeline failed";
     if (g->has_i64) {
-        smi.codeSize = g->has_f64 ? sizeof(nv15_gpu_tri64_spv) : sizeof(nv15_gpu_tri_spv);
-        smi.pCode    = g->has_f64 ? nv15_gpu_tri64_spv : nv15_gpu_tri_spv;
+        smi.codeSize = g->has_f64     ? sizeof(nv15_gpu_tri64_spv)
+                       : g->safe_math ? sizeof(nv15_gpu_trisafe_spv)
+                                      : sizeof(nv15_gpu_tri_spv);
+        smi.pCode    = g->has_f64 ? nv15_gpu_tri64_spv : g->safe_math ? nv15_gpu_trisafe_spv : nv15_gpu_tri_spv;
         if (nvk.vkCreateShaderModule(g->dev, &smi, NULL, &sm) == VK_SUCCESS) {
             cpi.stage.module = sm;
             if (nvk.vkCreateComputePipelines(g->dev, VK_NULL_HANDLE, 1, &cpi, NULL, &g->tri_pipe) != VK_SUCCESS)
@@ -526,10 +585,10 @@ nv_pipeline(nv15_gpu_t *g)
     for (int k = 0; k <= NV15_GPU_SLOTS; k++) {
         /* the rect kernel's set binds slot 0's triangle buffers, which it never reads */
         int      t       = (k == NV15_GPU_SLOTS) ? 0 : k;
-        VkBuffer bufs[5] = { g->vbuf, g->rbuf, g->tbuf[t], g->sbuf[t], g->cbuf[t] };
+        VkBuffer bufs[6] = { g->vbuf, g->rbuf, g->tbuf[t], g->sbuf[t], g->cbuf[t], g->bbuf[t] };
 
         memset(wr, 0, sizeof(wr));
-        for (int i = 0; i < 5; i++) {
+        for (int i = 0; i < 6; i++) {
             bi[i].buffer          = bufs[i];
             bi[i].offset          = 0;
             bi[i].range           = VK_WHOLE_SIZE;
@@ -540,7 +599,7 @@ nv_pipeline(nv15_gpu_t *g)
             wr[i].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             wr[i].pBufferInfo     = &bi[i];
         }
-        nvk.vkUpdateDescriptorSets(g->dev, 5, wr, 0, NULL);
+        nvk.vkUpdateDescriptorSets(g->dev, 6, wr, 0, NULL);
     }
     return NULL;
 }
@@ -564,7 +623,58 @@ nv_commands(nv15_gpu_t *g)
     for (int k = 0; k <= NV15_GPU_SLOTS; k++)
         if (nvk.vkCreateFence(g->dev, &fci, NULL, &g->fence[k]) != VK_SUCCESS)
             return "fence failed";
+    /* two timestamps a slot; without them the timing has host times only */
+    if (g->ts_mask && g->ts_ns > 0.0) {
+        VkQueryPoolCreateInfo qpi = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+
+        qpi.queryType  = VK_QUERY_TYPE_TIMESTAMP;
+        qpi.queryCount = 2 * (NV15_GPU_SLOTS + 1);
+        if (nvk.vkCreateQueryPool(g->dev, &qpi, NULL, &g->qpool) != VK_SUCCESS)
+            g->qpool = VK_NULL_HANDLE;
+    }
     return NULL;
+}
+
+/* Timestamp before the dispatch of slot k; NV15_GPU_SLOTS is the rect kernel's. */
+static void
+nv_ts_begin(nv15_gpu_t *g, VkCommandBuffer cb, int k)
+{
+    if (!g->qpool)
+        return;
+    nvk.vkCmdResetQueryPool(cb, g->qpool, 2 * k, 2);
+    nvk.vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g->qpool, 2 * k);
+}
+
+static void
+nv_ts_end(nv15_gpu_t *g, VkCommandBuffer cb, int k)
+{
+    if (g->qpool)
+        nvk.vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g->qpool, 2 * k + 1);
+}
+
+/* After the fence of slot k: count one dispatch of kind w, 0 triangles or 1 rects, that waited t_wait ns. */
+static void
+nv_ts_done(nv15_gpu_t *g, int k, int w, uint64_t t_wait)
+{
+    uint64_t now = nv_now(), lat = now - g->sub_ns[k], ts[2];
+
+    g->p_n[w]++;
+    g->p_lat[w] += lat;
+    if (lat > g->p_lat_max[w])
+        g->p_lat_max[w] = lat;
+    g->p_wait[w] += t_wait;
+    g->dev_last[k] = 0;
+    if (g->qpool
+        && nvk.vkGetQueryPoolResults(g->dev, g->qpool, 2 * k, 2, sizeof(ts), ts, sizeof(ts[0]), VK_QUERY_RESULT_64_BIT)
+               == VK_SUCCESS) {
+        uint64_t d = (uint64_t) ((double) ((ts[1] - ts[0]) & g->ts_mask) * g->ts_ns);
+
+        g->dev_last[k] = d;
+        g->p_dev[w] += d;
+        g->p_dev_n[w]++;
+        if (d > g->p_dev_max[w])
+            g->p_dev_max[w] = d;
+    }
 }
 
 static void
@@ -577,6 +687,8 @@ nv_destroy(nv15_gpu_t *g)
                 nvk.vkDestroyFence(g->dev, g->fence[k], NULL);
         if (g->cpool)
             nvk.vkDestroyCommandPool(g->dev, g->cpool, NULL);
+        if (g->qpool)
+            nvk.vkDestroyQueryPool(g->dev, g->qpool, NULL);
         if (g->dpool)
             nvk.vkDestroyDescriptorPool(g->dev, g->dpool, NULL);
         if (g->rect_pipe)
@@ -596,6 +708,10 @@ nv_destroy(nv15_gpu_t *g)
                 nvk.vkDestroyBuffer(g->dev, g->cbuf[k], NULL);
             if (g->cmem[k])
                 nvk.vkFreeMemory(g->dev, g->cmem[k], NULL);
+            if (g->bbuf[k])
+                nvk.vkDestroyBuffer(g->dev, g->bbuf[k], NULL);
+            if (g->bmem[k])
+                nvk.vkFreeMemory(g->dev, g->bmem[k], NULL);
         }
         if (g->pl)
             nvk.vkDestroyPipelineLayout(g->dev, g->pl, NULL);
@@ -648,6 +764,9 @@ nv15_gpu_init(int mode, uint8_t **vram, uint32_t vram_size, nv15_gpu_log_fn log)
     g       = (nv15_gpu_t *) calloc(1, sizeof(*g));
     g->mode = mode;
     g->log  = log;
+    /* tile lists for the triangle kernel: NV15_GPU_BIN 1 walks each list in every lane, 2 in chunks of 64 */
+    g->bin_mode = getenv("NV15_GPU_BIN") ? atoi(getenv("NV15_GPU_BIN")) : 0;
+    g->bin_mode = (g->bin_mode == 1 || g->bin_mode == 2) ? g->bin_mode : 0;
     /* 16 KB pages on Apple silicon; the svga core reads 4 KB past the end */
     g->vram_size = vram_size;
     g->map_size  = (vram_size + 4096 + 16383) & ~16383u;
@@ -671,15 +790,18 @@ nv15_gpu_init(int mode, uint8_t **vram, uint32_t vram_size, nv15_gpu_log_fn log)
     }
     free(*vram);
     *vram = g->vram;
-    log("NV15 GPU: on%s: solid rects%s run as compute dispatches, VRAM imported in place, %u KB\n",
+    log("NV15 GPU: on%s: solid rects%s run as compute dispatches, VRAM imported in place, %u KB, tile lists %d, "
+        "host buffers %s\n",
         mode == NV15_GPU_VERIFY ? ", verify" : "",
-        !g->tri_pipe ? "" : g->has_f64 ? " and triangles, native doubles," : " and triangles, integer doubles,",
-        g->map_size >> 10);
+        !g->tri_pipe     ? ""
+        : g->has_f64     ? " and triangles, native doubles,"
+        : g->safe_math   ? " and triangles, integer doubles, safe math,"
+                         : " and triangles, integer doubles,",
+        g->map_size >> 10, g->bin_mode, g->host_uncached ? "uncached" : "cached");
     return g;
 }
 
-/* Starts command buffer cb: every dispatch waits for the shader writes of every dispatch submitted before it, so
-   triangle batches still in flight and the rects after them land in submission order */
+/* Start command buffer cb; each dispatch waits for the shader writes of every earlier one. */
 static void
 nv_begin(VkCommandBuffer cb)
 {
@@ -722,10 +844,12 @@ nv15_gpu_rects(nv15_gpu_t *g, const nv15_gpu_rect_t *r, uint32_t n)
         VkCommandBuffer cb = g->cb[NV15_GPU_SLOTS];
 
         nv_begin(cb);
+        nv_ts_begin(g, cb, NV15_GPU_SLOTS);
         nvk.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g->rect_pipe);
         nvk.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g->pl, 0, 1, &g->ds[NV15_GPU_SLOTS], 0, NULL);
         nvk.vkCmdPushConstants(cb, g->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
         nvk.vkCmdDispatch(cb, n, 1, 1);
+        nv_ts_end(g, cb, NV15_GPU_SLOTS);
         mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
         nvk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0,
@@ -733,11 +857,17 @@ nv15_gpu_rects(nv15_gpu_t *g, const nv15_gpu_rect_t *r, uint32_t n)
         nvk.vkEndCommandBuffer(cb);
         si.commandBufferCount = 1;
         si.pCommandBuffers    = &cb;
+        g->sub_ns[NV15_GPU_SLOTS] = nv_now();
         if (nvk.vkQueueSubmit(g->queue, 1, &si, g->fence[NV15_GPU_SLOTS]) != VK_SUCCESS) {
             g->fallbacks++;
             return 0;
         }
-        nvk.vkWaitForFences(g->dev, 1, &g->fence[NV15_GPU_SLOTS], VK_TRUE, UINT64_MAX);
+        {
+            uint64_t t = nv_now();
+
+            nvk.vkWaitForFences(g->dev, 1, &g->fence[NV15_GPU_SLOTS], VK_TRUE, UINT64_MAX);
+            nv_ts_done(g, NV15_GPU_SLOTS, 1, nv_now() - t);
+        }
         nvk.vkResetFences(g->dev, 1, &g->fence[NV15_GPU_SLOTS]);
     }
     g->batches++;
@@ -775,13 +905,67 @@ nv15_gpu_state_buf(nv15_gpu_t *g, int slot)
     return (g && g->tri_pipe && slot >= 0 && slot < NV15_GPU_SLOTS) ? g->smap[slot] : NULL;
 }
 
+/* Counting sort of slot's triangles into tile lists; returns the entries, 0 when they do not fit. */
+static uint32_t
+nv_bin(nv15_gpu_t *g, int slot, uint32_t n, int x0, int y0, uint32_t nx, uint32_t ny)
+{
+    const nv15_gpu_tri_t *t   = g->tmap[slot];
+    uint32_t             *w   = g->bmap[slot];
+    uint32_t              nt  = nx * ny, at;
+    uint64_t              sum = 0;
+
+    if (!w || nt > NV_BIN_MAX_TILES)
+        return 0;
+    memset(w, 0, sizeof(uint32_t) * (nt + 1));
+    for (int pass = 0; pass < 2; pass++) {
+        for (uint32_t i = 0; i < n; i++) {
+            int a = (t[i].x0 - x0) >> 3, b = (t[i].x1 - x0) >> 3, c = (t[i].y0 - y0) >> 3, d = (t[i].y1 - y0) >> 3;
+
+            if (t[i].x1 < t[i].x0 || t[i].y1 < t[i].y0)
+                continue;
+            a = (a < 0) ? 0 : a, c = (c < 0) ? 0 : c;
+            b = (b >= (int) nx) ? (int) nx - 1 : b, d = (d >= (int) ny) ? (int) ny - 1 : d;
+            if (b < a || d < c)
+                continue;
+            if (!pass) {
+                sum += (uint64_t) (b - a + 1) * (uint64_t) (d - c + 1);
+                if (sum + nt + 1 > NV_BIN_WORDS)
+                    return 0;
+            }
+            for (int ty = c; ty <= d; ty++)
+                for (int tx = a; tx <= b; tx++) {
+                    if (pass)
+                        w[w[ty * nx + tx]++] = i;
+                    else
+                        w[ty * nx + tx]++;
+                }
+        }
+        if (pass)
+            break;
+        /* counts to start offsets, the entries right after the offsets */
+        at = nt + 1;
+        for (uint32_t k = 0; k < nt; k++) {
+            uint32_t c = w[k];
+
+            w[k] = at;
+            at += c;
+        }
+        w[nt] = at;
+    }
+    /* each offset has run to the next tile's start: shift them back by one tile */
+    for (uint32_t k = nt; k > 0; k--)
+        w[k] = w[k - 1];
+    w[0] = nt + 1;
+    return sum ? (uint32_t) sum : 1;
+}
+
 int
 nv15_gpu_tris_submit(nv15_gpu_t *g, int slot, uint32_t n, uint32_t nrec, int x0, int y0, int x1, int y1)
 {
     VkSubmitInfo    si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
     VkCommandBuffer cb;
-    uint32_t        pc[4];
+    uint32_t        pc[6], nx, ny, ent;
 
     if (!g || !g->tri_pipe || slot < 0 || slot >= NV15_GPU_SLOTS || !n || n > NV15_GPU_MAX_TRIS
         || nrec > NV15_GPU_MAX_RECS || x1 < x0 || y1 < y0) {
@@ -795,11 +979,22 @@ nv15_gpu_tris_submit(nv15_gpu_t *g, int slot, uint32_t n, uint32_t nrec, int x0,
     pc[1] = g->vram_size - 1;
     pc[2] = (uint32_t) x0;
     pc[3] = (uint32_t) y0;
+    nx    = (uint32_t) (x1 - x0 + 8) / 8;
+    ny    = (uint32_t) (y1 - y0 + 8) / 8;
+    ent   = g->bin_mode ? nv_bin(g, slot, n, x0, y0, nx, ny) : 0;
+    pc[4] = nx;
+    pc[5] = ent ? (uint32_t) g->bin_mode : 0u;
+    if (ent) {
+        g->p_bin_n++;
+        g->p_bin_ent += ent;
+    }
     nv_begin(cb);
+    nv_ts_begin(g, cb, slot);
     nvk.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g->tri_pipe);
     nvk.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g->pl, 0, 1, &g->ds[slot], 0, NULL);
     nvk.vkCmdPushConstants(cb, g->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
-    nvk.vkCmdDispatch(cb, (uint32_t) (x1 - x0 + 8) / 8, (uint32_t) (y1 - y0 + 8) / 8, 1);
+    nvk.vkCmdDispatch(cb, nx, ny, 1);
+    nv_ts_end(g, cb, slot);
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
     nvk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL,
@@ -807,6 +1002,7 @@ nv15_gpu_tris_submit(nv15_gpu_t *g, int slot, uint32_t n, uint32_t nrec, int x0,
     nvk.vkEndCommandBuffer(cb);
     si.commandBufferCount = 1;
     si.pCommandBuffers    = &cb;
+    g->sub_ns[slot]       = nv_now();
     if (nvk.vkQueueSubmit(g->queue, 1, &si, g->fence[slot]) != VK_SUCCESS) {
         g->t_fallbacks++;
         return 0;
@@ -814,6 +1010,8 @@ nv15_gpu_tris_submit(nv15_gpu_t *g, int slot, uint32_t n, uint32_t nrec, int x0,
     g->t_nrec[slot] = nrec;
     g->t_batches++;
     g->t_tris += n;
+    g->p_tris += n;
+    g->p_tiles += (uint64_t) nx * (uint64_t) ny;
     return 1;
 }
 
@@ -821,12 +1019,22 @@ const uint32_t *
 nv15_gpu_tris_wait(nv15_gpu_t *g, int slot)
 {
     const uint32_t *c = g->cmap[slot];
+    uint64_t        t = nv_now();
 
     nvk.vkWaitForFences(g->dev, 1, &g->fence[slot], VK_TRUE, UINT64_MAX);
+    nv_ts_done(g, slot, 0, nv_now() - t);
     nvk.vkResetFences(g->dev, 1, &g->fence[slot]);
-    for (uint32_t i = 0; i < g->t_nrec[slot]; i++)
+    for (uint32_t i = 0; i < g->t_nrec[slot]; i++) {
         g->t_px += c[i];
+        g->p_px += c[i];
+    }
     return c;
+}
+
+uint64_t
+nv15_gpu_device_ns(nv15_gpu_t *g, int slot)
+{
+    return (g && slot >= 0 && slot <= NV15_GPU_SLOTS) ? g->dev_last[slot] : 0;
 }
 
 int
@@ -861,6 +1069,43 @@ nv15_gpu_stats(nv15_gpu_t *g)
                "bytes, %llu bad\n",
                (unsigned long long) g->t_batches, (unsigned long long) g->t_tris, (unsigned long long) g->t_px,
                (unsigned long long) g->t_fallbacks, (unsigned long long) g->tv_bytes, (unsigned long long) g->tv_bad);
+}
+
+int
+nv15_gpu_perf_text(nv15_gpu_t *g, char *buf, int size)
+{
+    static const char *const kind[2] = { "tri", "rect" };
+    int                      n       = 0;
+
+    if (!g || size <= 0)
+        return 0;
+    n += snprintf(buf + n, size - n, "gpu.timestamps=%d\n", g->qpool != VK_NULL_HANDLE);
+    for (int w = 0; w < 2 && n < size; w++)
+        n += snprintf(buf + n, size - n,
+                      "gpu.%s.n=%llu\ngpu.%s.submit_to_done_ns=%llu\ngpu.%s.submit_to_done_max_ns=%llu\n"
+                      "gpu.%s.fence_wait_ns=%llu\ngpu.%s.device_n=%llu\ngpu.%s.device_ns=%llu\n"
+                      "gpu.%s.device_max_ns=%llu\n",
+                      kind[w], (unsigned long long) g->p_n[w], kind[w], (unsigned long long) g->p_lat[w], kind[w],
+                      (unsigned long long) g->p_lat_max[w], kind[w], (unsigned long long) g->p_wait[w], kind[w],
+                      (unsigned long long) g->p_dev_n[w], kind[w], (unsigned long long) g->p_dev[w], kind[w],
+                      (unsigned long long) g->p_dev_max[w]);
+    if (n < size)
+        n += snprintf(buf + n, size - n,
+                      "gpu.tri.tris=%llu\ngpu.tri.px=%llu\ngpu.tri.tiles=%llu\ngpu.tri.bin_n=%llu\n"
+                      "gpu.tri.bin_entries=%llu\n",
+                      (unsigned long long) g->p_tris, (unsigned long long) g->p_px, (unsigned long long) g->p_tiles,
+                      (unsigned long long) g->p_bin_n, (unsigned long long) g->p_bin_ent);
+    return (n < size) ? n : size - 1;
+}
+
+void
+nv15_gpu_perf_reset(nv15_gpu_t *g)
+{
+    if (!g)
+        return;
+    for (int w = 0; w < 2; w++)
+        g->p_n[w] = g->p_lat[w] = g->p_lat_max[w] = g->p_wait[w] = g->p_dev[w] = g->p_dev_max[w] = g->p_dev_n[w] = 0;
+    g->p_tris = g->p_px = g->p_tiles = g->p_bin_n = g->p_bin_ent = 0;
 }
 
 void
@@ -933,6 +1178,14 @@ nv15_gpu_tris_wait(nv15_gpu_t *g, int slot)
     return NULL;
 }
 
+uint64_t
+nv15_gpu_device_ns(nv15_gpu_t *g, int slot)
+{
+    (void) g;
+    (void) slot;
+    return 0;
+}
+
 int
 nv15_gpu_tris(nv15_gpu_t *g, int slot, uint32_t n, uint32_t nrec, int x0, int y0, int x1, int y1,
               const uint32_t **counts)
@@ -959,6 +1212,21 @@ nv15_gpu_tri_verified(nv15_gpu_t *g, uint64_t bytes, uint64_t bad)
 
 void
 nv15_gpu_stats(nv15_gpu_t *g)
+{
+    (void) g;
+}
+
+int
+nv15_gpu_perf_text(nv15_gpu_t *g, char *buf, int size)
+{
+    (void) g;
+    (void) buf;
+    (void) size;
+    return 0;
+}
+
+void
+nv15_gpu_perf_reset(nv15_gpu_t *g)
 {
     (void) g;
 }

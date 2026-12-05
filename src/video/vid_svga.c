@@ -36,6 +36,7 @@
 #include <86box/mem.h>
 #include <86box/rom.h>
 #include <86box/plat.h>
+#include <86box/thread.h>
 #include <86box/ui.h>
 #include <86box/video.h>
 #include <86box/vid_8514a.h>
@@ -1394,6 +1395,7 @@ svga_recalctimings(svga_t *svga)
             int x_add   = enable_overscan ? svga->monitor->mon_overscan_x : 0;
             int y_start = enable_overscan ? 0 : (svga->monitor->mon_overscan_y >> 1);
             int x_start = enable_overscan ? 0 : (svga->monitor->mon_overscan_x >> 1);
+            svga_scanout_drain(svga);
             video_wait_for_buffer_monitor(svga->monitor_index);
             memset(svga->monitor->target_buffer->dat, 0, (size_t) svga->monitor->target_buffer->w * svga->monitor->target_buffer->h * 4);
             video_blit_memtoscreen_monitor(x_start, y_start, svga->monitor->mon_xsize + x_add, svga->monitor->mon_ysize + y_add, svga->monitor_index);
@@ -1512,9 +1514,190 @@ svga_recalctimings(svga_t *svga)
         svga->y_add = 240;
 }
 
+/* Scan-out worker: copies 32 bpp linear lines to the bitmap on a worker thread for a card that turns it on. */
+#define SVGA_SO_MAX   4
+#define SVGA_SO_RING  4096
+#define SVGA_SO_BATCH 64
+
+typedef struct svga_so_line_t {
+    uint32_t *p;
+    uint32_t  addr;
+    int       n;
+} svga_so_line_t;
+
+typedef struct svga_so_t {
+    svga_t        *svga;
+    thread_t      *thread;
+    event_t       *wake;
+    event_t       *done;
+    int            run;
+    int            want_done;
+    uint32_t       head;
+    uint32_t       tail;
+    svga_so_line_t q[SVGA_SO_RING];
+} svga_so_t;
+
+/* keyed by the svga pointer, so a snapshot restore of the card struct never carries a worker pointer */
+static svga_so_t *svga_so[SVGA_SO_MAX];
+
+static svga_so_t *
+svga_so_find(svga_t *svga)
+{
+    int i;
+
+    for (i = 0; i < SVGA_SO_MAX; i++) {
+        if ((svga_so[i] != NULL) && (svga_so[i]->svga == svga))
+            return svga_so[i];
+    }
+    return NULL;
+}
+
+static void
+svga_so_copy(svga_t *svga, const svga_so_line_t *l)
+{
+    uint32_t *p    = l->p;
+    uint32_t  addr = l->addr;
+    uint32_t  mask = svga->vram_display_mask;
+    int       x;
+
+    if (svga->lut_map) {
+        for (x = 0; x < l->n; x++, addr += 4)
+            p[x] = svga_lookup_lut_ram(svga, *(uint32_t *) &svga->vram[addr & mask] & 0xffffff);
+    } else {
+        for (x = 0; x < l->n; x++, addr += 4)
+            p[x] = *(uint32_t *) &svga->vram[addr & mask] & 0xffffff;
+    }
+}
+
+static void
+svga_so_thread(void *priv)
+{
+    svga_so_t *so = (svga_so_t *) priv;
+    uint32_t   t;
+
+    for (;;) {
+        thread_wait_event(so->wake, -1);
+        thread_reset_event(so->wake);
+        if (!__atomic_load_n(&so->run, __ATOMIC_ACQUIRE))
+            break;
+        t = so->tail;
+        while (t != __atomic_load_n(&so->head, __ATOMIC_ACQUIRE)) {
+            svga_so_copy(so->svga, &so->q[t & (SVGA_SO_RING - 1)]);
+            t++;
+            __atomic_store_n(&so->tail, t, __ATOMIC_RELEASE);
+        }
+        if (__atomic_load_n(&so->want_done, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&so->want_done, 0, __ATOMIC_RELAXED);
+            thread_set_event(so->done);
+        }
+    }
+}
+
+void
+svga_scanout_drain(svga_t *svga)
+{
+    svga_so_t *so = svga_so_find(svga);
+
+    if ((so == NULL) || (__atomic_load_n(&so->tail, __ATOMIC_ACQUIRE) == so->head))
+        return;
+    thread_reset_event(so->done);
+    __atomic_store_n(&so->want_done, 1, __ATOMIC_RELEASE);
+    thread_set_event(so->wake);
+    while (__atomic_load_n(&so->tail, __ATOMIC_ACQUIRE) != so->head)
+        thread_wait_event(so->done, 1);
+}
+
+void
+svga_scanout_async(svga_t *svga)
+{
+    svga_so_t *so;
+    int        i;
+
+    if (svga_so_find(svga) != NULL)
+        return;
+    for (i = 0; i < SVGA_SO_MAX; i++) {
+        if (svga_so[i] == NULL)
+            break;
+    }
+    if (i == SVGA_SO_MAX)
+        return;
+    so = (svga_so_t *) calloc(1, sizeof(svga_so_t));
+    if (so == NULL)
+        return;
+    so->svga = svga;
+    so->wake = thread_create_event();
+    so->done = thread_create_event();
+    so->run  = 1;
+    so->thread = thread_create_named(svga_so_thread, so, "svga_scanout");
+    svga_so[i] = so;
+}
+
+static void
+svga_so_close(svga_t *svga)
+{
+    svga_so_t *so = svga_so_find(svga);
+    int        i;
+
+    if (so == NULL)
+        return;
+    svga_scanout_drain(svga);
+    __atomic_store_n(&so->run, 0, __ATOMIC_RELEASE);
+    thread_set_event(so->wake);
+    thread_wait(so->thread);
+    thread_destroy_event(so->wake);
+    thread_destroy_event(so->done);
+    for (i = 0; i < SVGA_SO_MAX; i++) {
+        if (svga_so[i] == so)
+            svga_so[i] = NULL;
+    }
+    free(so);
+}
+
+/* The 32 bpp linear line render with its copy queued: returns 0 when the line must be drawn here. */
+static int
+svga_so_line(svga_t *svga, svga_so_t *so)
+{
+    int      y = svga->displine + svga->y_add;
+    int      n;
+    uint32_t h;
+    uint32_t changed_addr;
+
+    if ((svga->render != svga_render_32bpp_highres) || svga->force_old_addr || svga->remap_required ||
+        svga->scrollcache || svga->hwcursor_on || svga->dac_hwcursor_on || svga->overlay_on)
+        return 0;
+    if ((y < 0) || (svga->monitor->target_buffer->line[y] == NULL))
+        return 1;
+
+    h = so->head;
+    if ((h - __atomic_load_n(&so->tail, __ATOMIC_ACQUIRE)) >= SVGA_SO_RING)
+        return 0;
+
+    changed_addr = svga->remap_func(svga, svga->memaddr);
+    if (!svga->changedvram[changed_addr >> 12] && !svga->changedvram[(changed_addr >> 12) + 1] && !svga->fullchange)
+        return 1;
+
+    if (svga->firstline_draw == 2000)
+        svga->firstline_draw = svga->displine;
+    svga->lastline_draw = svga->displine;
+
+    /* The copy stops before the last pixel, which the overscan fill writes. */
+    n = svga->hdisp;
+    so->q[h & (SVGA_SO_RING - 1)].p    = &svga->monitor->target_buffer->line[y][svga->x_add];
+    so->q[h & (SVGA_SO_RING - 1)].addr = svga->memaddr;
+    so->q[h & (SVGA_SO_RING - 1)].n    = n;
+    __atomic_store_n(&so->head, h + 1, __ATOMIC_RELEASE);
+    if (((h + 1) & (SVGA_SO_BATCH - 1)) == 0)
+        thread_set_event(so->wake);
+
+    svga->memaddr = (svga->memaddr + ((n + 1) << 2)) & svga->vram_display_mask;
+    return 1;
+}
+
 static void
 svga_do_render(svga_t *svga)
 {
+    svga_so_t *so;
+
     /* Render a blank screen and nothing else while in DPMS mode, unless the device's monitors
        do not all sleep together and it has taken the sleep state over. */
     if (svga->dpms) {
@@ -1526,13 +1709,19 @@ svga_do_render(svga_t *svga)
         return;
     }
 
-    if (!svga->override && (svga->crtc[0x17] & 0x80)) {
+    /* A line below the target bitmap is never drawn. */
+    int on_bitmap = (svga->monitor->target_buffer != NULL) &&
+                    ((svga->displine + svga->y_add) < svga->monitor->target_buffer->h);
+
+    if (!svga->override && on_bitmap && (svga->crtc[0x17] & 0x80)) {
         svga->render_line_offset = svga->start_retrace_latch - svga->crtc[0x4];
-        svga->render(svga);
+        so = svga_so_find(svga);
+        if ((so == NULL) || !svga_so_line(svga, so))
+            svga->render(svga);
     }
 
     if (svga->overlay_on) {
-        if (!svga->override && svga->overlay_draw)
+        if (!svga->override && on_bitmap && svga->overlay_draw)
             svga->overlay_draw(svga, svga->displine + svga->y_add);
         svga->overlay_on--;
         if (svga->overlay_on && svga->interlace)
@@ -1878,6 +2067,7 @@ svga_poll(void *priv)
             }
         }
         if (svga->vc == svga->vsyncstart) {
+            svga_scanout_drain(svga);
             svga->dispon = 0;
             svga->cgastat |= 8;
             x = svga->hdisp;
@@ -2077,6 +2267,7 @@ svga_init(const device_t *info, svga_t *svga, void *priv, int memsize,
 void
 svga_close(svga_t *svga)
 {
+    svga_so_close(svga);
     free(svga->changedvram);
     free(svga->vram);
 

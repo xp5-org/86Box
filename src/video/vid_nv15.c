@@ -232,7 +232,7 @@ typedef struct nv15_t {
     uint64_t  dmac_epoch;
     nv_dmac_t dmac[16];
 
-    int rmm_bar0, rmm_vram, rmm_pramin, rmm_crtc; /* RMM device-space handles, -1 when none */
+    int rmm_bar0, rmm_vram, rmm_pramin, rmm_crtc, rmm_perf; /* RMM device-space handles, -1 when none */
 
     nv_3d_t c3d;
 
@@ -425,6 +425,36 @@ static int      nv15_2d_mode_logs; /* 2D operations logged since the last PCRTC 
 static uint64_t nv15_log_max = 512ull << 20;
 /* Set on render workers. The pixel probe runs on the submitting thread only. */
 static _Thread_local int nv15_in_worker;
+/* Set on the 3D front end thread. */
+static _Thread_local int nv15_on_a3d;
+/* 3D front end host ns running methods, and methods run, since the perf counters were reset */
+static uint64_t nv15_a3d_busy_ns, nv15_a3d_n;
+static int      nv15_a3d_on;
+/* Submit-thread wait counts by cause. NEXT_* = all slots out. */
+enum {
+    NV_RBW_NEXT_PUSH,
+    NV_RBW_NEXT_RT,
+    NV_RBW_NEXT_TEX,
+    NV_RBW_NEXT_WAR,
+    NV_RBW_NEXT_FULL,
+    NV_RBW_NEXT_GEO,
+    NV_RBW_NEXT_2D,
+    NV_RBW_METHOD,
+    NV_RBW_NOTIFY,
+    NV_RBW_FLIP,
+    NV_RBW_VRAM,
+    NV_RBW_DRAWEND,
+    NV_RBW_SERIAL,
+    NV_RBW_SERIAL_SWZ,
+    NV_RBW_SERIAL_SELF,
+    NV_RBW_LOG,
+    NV_RBW_DEVICE,
+    NV_RBW_A3D_METHOD,
+    NV_RBW_A3D_REG,
+    NV_RBW_A3D_VRAM,
+    NV_RBW_A3D_OTHER,
+    NV_RBW_N
+};
 /* Host ns of render waits on the emulation thread outside the pusher, charged at the next pusher run */
 static uint64_t nv15_pace_wait_ns;
 static int      nv15_pace_on, nv15_pace_in_pusher;
@@ -438,6 +468,7 @@ static uint64_t nv15_pb_gen;
 /* NV15_OPT speedup bits. NOTES: NV15_OPT bits */
 static int      nv15_opt;
 static void     nv15_rb_touch(nv15_t *nv, uint32_t off, int len, int kind);
+static int      nv15_rb_pending(void);
 static int      nv15_rb_rect(nv15_t *nv, nv_2d_t *g, uint32_t op, int64_t base, int bpp, int x0, int x1, int y0,
                              int y1, uint32_t c);
 static void     nv15_crtc_flip(nv15_t *nv, uint32_t val, int now);
@@ -447,6 +478,28 @@ static void     nv15_mmio_write_l(uint32_t addr, uint32_t val, void *priv);
 static uint32_t nv15_mmio_read_l(uint32_t addr, void *priv);
 static void     nv15_pci_write_reg(nv15_t *nv, int addr, uint8_t val);
 static int      nv15_cur_chan(nv15_t *nv);
+static int      nv15_a3d_busy(void);
+static void     nv15_a3d_drain(int cause);
+#ifdef USE_RMM
+static void     nv15_a3d_event(const char *name, uint32_t a, uint32_t b);
+/* RMM device hooks the 3D front end may call: its events are queued for the emulation thread. */
+#    undef RMM_DEV_EVENT
+#    define RMM_DEV_EVENT(name, a, b)                                                  \
+        do {                                                                           \
+            if (rmm_dev_armed) {                                                       \
+                if (nv15_on_a3d)                                                       \
+                    nv15_a3d_event((name), (uint32_t) (a), (uint32_t) (b));            \
+                else                                                                   \
+                    rmm_dev_event((name), (uint32_t) (a), (uint32_t) (b));             \
+            }                                                                          \
+        } while (0)
+#    undef RMM_DEV_ACCESS
+#    define RMM_DEV_ACCESS(h, off, len, kind, val)                                     \
+        do {                                                                           \
+            if (rmm_dev_watching && !nv15_on_a3d)                                      \
+                rmm_dev_access((h), (uint32_t) (off), (len), (kind), (uint32_t) (val)); \
+        } while (0)
+#endif
 
 /* Append to nv15_mmio.log, capped at NV15_LOG_MAX_MB. */
 static void
@@ -698,7 +751,14 @@ nv15_vram_note(nv15_t *nv, uint32_t off, int len, int kind, uint32_t val)
 static void
 nv15_vram_hook(nv15_t *nv, uint32_t off, int len, int kind, uint32_t val)
 {
-    if (nv15_rb_busy || nv15_rb_held)
+    /* 3D work queued to the front end never draws into PRAMIN, and the guest changes no instance object that queued
+       work uses, so a PRAMIN access does not wait for the front end */
+    if (nv15_a3d_busy() && off >= nv->vram_size - NV_PRAMIN_SIZE) {
+        nv15_vram_note(nv, off, len, kind, val);
+        return;
+    }
+    nv15_a3d_drain(NV_RBW_A3D_VRAM);
+    if (nv15_rb_pending())
         nv15_rb_touch(nv, off, len, kind);
     nv15_vram_note(nv, off, len, kind, val);
 }
@@ -710,8 +770,11 @@ nv15_vram_l(nv15_t *nv, uint32_t off)
     uint32_t v;
 
     off &= nv->vram_size - 1;
-    if (nv15_rb_busy || nv15_rb_held)
-        nv15_rb_touch(nv, off & ~3u, 4, RMM_DEV_R);
+    if (!nv15_a3d_busy() || off < nv->vram_size - NV_PRAMIN_SIZE) {
+        nv15_a3d_drain(NV_RBW_A3D_VRAM);
+        if (nv15_rb_pending())
+            nv15_rb_touch(nv, off & ~3u, 4, RMM_DEV_R);
+    }
     v = *(uint32_t *) &nv->svga.vram[off & ~3u];
     nv15_vram_note(nv, off & ~3u, 4, RMM_DEV_R, v);
     return v;
@@ -779,10 +842,7 @@ nv15_recalctimings(svga_t *svga)
     }
     if (svga->crtc[NV_CR_HORIZ_HI] & NV_CR2D_HBLANKSTART8)
         svga->hblankstart += NV_CRTC_BIT8;
-    /* hblank end is 7 bits, bit 6 from CR25. The blank ends at the first 7-bit match after hblank start when that
-       lies inside the line, as Detonator programs a blank longer than 64 characters with bit 6 clear; a match past
-       htotal falls back to the VGA 6-bit compare, as a BIOS mode with CR25 clear needs. svga compares 7 bits only
-       for a value with a bit above bit 5, so bit 7, outside the mask, selects that compare. */
+    /* hblank end, 7 bits with bit 6 from CR25. NOTES: CRTC extension bits */
     if (svga->crtc[NV_CR_TIMING_HI] & NV_CR25_HBLANKEND6)
         svga->hblank_end_val |= NV_CR25_HBLANKEND_BIT;
     svga->hblank_end_mask = NV_HBLANKEND_MASK;
@@ -1172,7 +1232,11 @@ nv15_vga_alias(uint32_t a, uint16_t *port)
 #define NV_OPT_RECT_RING         262144 /* with DEEP_BATCHES: solid rectangles in the batches, 2D surface, clip and rectangle state methods pass without flush */
 #define NV_OPT_DXT_CACHE         8     /* per-worker DXT block cache */
 #define NV_OPT_CENSUS_OFF        512   /* no fragment count when fill_mpix is 0 */
-#define NV_OPT_ALL               524287 /* every bit above: the default when NV15_OPT is unset; NV15_OPT=0 turns them all off */
+#define NV_OPT_SERIAL_SCOPED     524288 /* a draw on the emulation thread waits only for the batches it overlaps */
+#define NV_OPT_RING_YIELD        1048576 /* a full batch ring stops the pusher until a batch is done, the guest runs on */
+#define NV_OPT_METHOD_SCOPED     2097152 /* 2D engine methods pass without a flush; their VRAM access waits only for the batches it overlaps */
+#define NV_OPT_ASYNC_3D          4194304 /* the pusher queues 3D methods to the 3D front end thread */
+#define NV_OPT_ALL               7340031 /* the default when NV15_OPT is unset: every bit above but NV_OPT_RING_YIELD */
 
 #define NV_PT_Y(v) ((int16_t) ((v) >> 16))
 #define NV_SZ_W(v) ((v) & 0xffff)
@@ -1245,10 +1309,12 @@ nv15_dma_addr_rd(nv15_t *nv, uint32_t inst, uint32_t off, uint32_t *addr, int *s
 }
 
 /* DMA object words 0-2 via direct-mapped cache, invalidated by dmac_epoch. NOTES: DMA objects */
+static nv_dmac_t nv15_a3d_dmac[NV_DMAC_ENTRIES]; /* the 3D front end's own cache */
+
 static const nv_dmac_t *
 nv15_dma_obj(nv15_t *nv, uint32_t inst)
 {
-    nv_dmac_t *e = &nv->dmac[(inst >> NV_INST_SHIFT) & (NV_DMAC_ENTRIES - 1)];
+    nv_dmac_t *e = &(nv15_on_a3d ? nv15_a3d_dmac : nv->dmac)[(inst >> NV_INST_SHIFT) & (NV_DMAC_ENTRIES - 1)];
 
     if (e->epoch != nv->dmac_epoch || e->inst != inst) {
         e->epoch = nv->dmac_epoch;
@@ -1287,13 +1353,55 @@ nv15_dma_addr(nv15_t *nv, uint32_t inst, uint32_t off, uint32_t *addr, int *sys)
     return 1;
 }
 
+/* Last page entry of each paged DMA object, cached beside nv->dmac by index and epoch. */
+static struct {
+    uint64_t epoch;
+    uint32_t inst, addr;
+    int      sys, ok, valid;
+    uint32_t w0, limit, w2, pte_off, pte;
+} nv15_dmal[NV_DMAC_ENTRIES];
+
+static int nv15_rb_pramin_clear(nv15_t *nv);
+
+/* PRAMIN dword at off, read with no batch wait and no RMM report */
+static uint32_t
+nv15_pri_raw(nv15_t *nv, uint32_t off)
+{
+    return *(uint32_t *) &nv->svga.vram[nv15_ramin_vram(nv, off & ~3u)];
+}
+
 /* Last byte offset of DMA object inst. */
 static int
 nv15_dma_last(nv15_t *nv, uint32_t inst, uint32_t *addr, int *sys)
 {
+    int i = (inst >> NV_INST_SHIFT) & (NV_DMAC_ENTRIES - 1);
+
     if (NV15_DEV_WATCHING)
         return nv15_dma_addr_rd(nv, inst, nv15_pri_rd(nv, inst + NV_DMA_LIMIT_OFF), addr, sys);
-    return nv15_dma_addr(nv, inst, nv15_dma_obj(nv, inst)->limit, addr, sys);
+    if (nv15_dmal[i].valid && nv15_dmal[i].inst == inst && nv15_dmal[i].epoch != nv->dmac_epoch
+        && nv15_rb_pramin_clear(nv) && nv15_pri_raw(nv, inst) == nv15_dmal[i].w0
+        && nv15_pri_raw(nv, inst + NV_DMA_LIMIT_OFF) == nv15_dmal[i].limit
+        && nv15_pri_raw(nv, inst + NV_DMA_ADDR_OFF) == nv15_dmal[i].w2
+        && (nv15_dmal[i].pte_off == ~0u || nv15_pri_raw(nv, nv15_dmal[i].pte_off) == nv15_dmal[i].pte))
+        nv15_dmal[i].epoch = nv->dmac_epoch;
+    if (!nv15_dmal[i].valid || nv15_dmal[i].epoch != nv->dmac_epoch || nv15_dmal[i].inst != inst) {
+        const nv_dmac_t *e = nv15_dma_obj(nv, inst);
+        uint32_t         o = e->limit + (e->w0 >> NV_DMA_ADJUST_SHIFT);
+
+        nv15_dmal[i].ok      = nv15_dma_addr(nv, inst, e->limit, &nv15_dmal[i].addr, &nv15_dmal[i].sys);
+        nv15_dmal[i].epoch   = nv->dmac_epoch;
+        nv15_dmal[i].inst    = inst;
+        nv15_dmal[i].w0      = e->w0;
+        nv15_dmal[i].limit   = e->limit;
+        nv15_dmal[i].w2      = e->w2;
+        nv15_dmal[i].pte_off = (!(e->w0 & NV_DMA_LINEAR) && (o >> NV_DMA_PAGE_SHIFT))
+                                 ? inst + NV_DMA_ADDR_OFF + ((o >> NV_DMA_PAGE_SHIFT) << 2) : ~0u;
+        nv15_dmal[i].pte     = (nv15_dmal[i].pte_off == ~0u) ? 0 : nv15_pri_raw(nv, nv15_dmal[i].pte_off);
+        nv15_dmal[i].valid   = 1;
+    }
+    *addr = nv15_dmal[i].addr;
+    *sys  = nv15_dmal[i].sys;
+    return nv15_dmal[i].ok;
 }
 
 /* DMA object accessors: offset through nv15_dma_addr to VRAM or system memory. */
@@ -1323,7 +1431,7 @@ nv15_dma_rd8(nv15_t *nv, uint32_t inst, uint32_t off, uint8_t *val)
     if (sys)
         dma_bm_read(a, val, 1, 1);
     else {
-        if (nv15_rb_busy)
+        if (nv15_rb_pending())
             nv15_rb_touch(nv, a & (nv->vram_size - 1), 1, RMM_DEV_R);
         *val = nv->svga.vram[a & (nv->vram_size - 1)];
     }
@@ -1467,6 +1575,15 @@ nv15_px_rd(nv15_t *nv, uint32_t a, int bpp)
     return (bpp == 1) ? v[0] : (bpp == 2) ? *(uint16_t *) v : *(uint32_t *) v;
 }
 
+/* 2D engine pixel read on the emulation thread: waits for the batches that write it first. */
+static uint32_t
+nv15_px_rd2d(nv15_t *nv, uint32_t a, int bpp)
+{
+    if (nv15_rb_pending())
+        nv15_rb_touch(nv, a & (nv->vram_size - 1), bpp, RMM_DEV_R);
+    return nv15_px_rd(nv, a, bpp);
+}
+
 static void
 nv15_px_wr(nv15_t *nv, uint32_t a, int bpp, uint32_t c)
 {
@@ -1533,7 +1650,7 @@ nv15_2d_put(nv15_t *nv, nv_2d_t *g, uint32_t op, int64_t base, int bpp, int x, i
         return;
     }
     if (op == NV_2D_OP_ROP_AND)
-        src = nv15_rop3(g->rop, nv15_patt(g, x, y), src, nv15_px_rd(nv, a, bpp));
+        src = nv15_rop3(g->rop, nv15_patt(g, x, y), src, nv15_px_rd2d(nv, a, bpp));
     nv15_px_wr(nv, a, bpp, src & m);
 }
 
@@ -1570,6 +1687,8 @@ nv15_2d_span(nv15_t *nv, nv_2d_t *g, uint32_t op, int64_t base, int bpp, int x0,
     }
     if (!keep)
         return;
+    if (nv15_rb_pending())
+        nv15_rb_touch(nv, a0, (int) (keep * bpp), RMM_DEV_W);
     v = &nv->svga.vram[a0];
     if (bpp == 1)
         memset(v, (int) c, keep);
@@ -1638,7 +1757,7 @@ nv15_2d_blit(nv15_t *nv, nv_2d_t *g, uint32_t size)
         for (int i = 0, x = x0; i < w; i++, x += xstep) {
             if (sx + x < 0 || sy + y < 0)
                 continue;
-            uint32_t c = nv15_px_rd(nv, (uint32_t) sb + (sy + y) * g->pitch_src + (sx + x) * bpp, bpp);
+            uint32_t c = nv15_px_rd2d(nv, (uint32_t) sb + (sy + y) * g->pitch_src + (sx + x) * bpp, bpp);
             nv15_2d_put(nv, g, g->blit_op, db, bpp, dx + x, dy + y, c);
         }
 }
@@ -1915,10 +2034,7 @@ nv15_sifm_texel(nv15_t *nv, nv_2d_t *g, int k, int sbpp, int sw, int sh, int pit
                         k == NV_CK_Y8 ? NV_CK_X8R8G8B8 : k, sbpp, NV_SURF_A8R8G8B8);
 }
 
-/* SIFM bilinear sample at source position u, v in 12.20 texels: the four texels around u - 1/2, v - 1/2, weighted
-   in 1/256 per axis, each channel rounded to nearest. With the centre origin the source point names a texel centre,
-   so the position is taken half a texel further back: Detonator's multisampling downfilter, point 1/2 and step 2,
-   then averages source texels 2x and 2x + 1 for destination pixel x, its own 2x2 block. */
+/* SIFM bilinear sample at source position u, v in 12.20 texels. NOTES: 2D classes */
 static uint32_t
 nv15_sifm_bilinear(nv15_t *nv, nv_2d_t *g, int k, int sbpp, int sw, int sh, int pitch, int64_t u, int64_t v, int half)
 {
@@ -1941,9 +2057,7 @@ nv15_sifm_bilinear(nv15_t *nv, nv_2d_t *g, int k, int sbpp, int sw, int sh, int 
     return r;
 }
 
-/* The context of SIFM object inst: its image DMA and whether its surface is the swizzled one. Each object keeps
-   its own, as hardware holds them in the object, so an upload object bound to the swizzled surface leaves a
-   multisampling object on the 2D surface. A new object replaces the oldest slot. */
+/* Per-object SIFM context: image DMA and whether its surface is the swizzled one. NOTES: 2D classes */
 static nv_sifm_obj_t *
 nv15_sifm_ctx(nv_2d_t *g, uint32_t inst)
 {
@@ -3147,6 +3261,7 @@ nv15_2d_method(nv15_t *nv, int chid, uint32_t cls, uint32_t mthd, uint32_t data)
 #define NV_NOTE_CLS_C3D_STATE 0x3d0
 
 /* Celsius method ranges from Mesa nv10_3d.xml.h, generated by geforce2_agp/puppet/gen_c3d_methods.py. */
+#define NV_C3D_KNOWN_MAP_END 0x2000 /* method offsets a pushbuffer header can name: 11 bits of words */
 static const uint16_t nv15_c3d_known[][2] = {
     { 0x0000, 0x0004 }, { 0x0100, 0x0104 }, { 0x0120, 0x0128 }, { 0x0180, 0x018c }, { 0x0194, 0x0198 },
     { 0x0200, 0x0234 }, { 0x0240, 0x0254 }, { 0x0260, 0x02a8 }, { 0x02b4, 0x02b4 }, { 0x02c0, 0x03f4 },
@@ -3186,6 +3301,18 @@ nv15_unorm8(float f)
 static int
 nv15_c3d_is_known(uint32_t mthd)
 {
+    /* one bit a method word below NV_C3D_KNOWN_MAP_END, filled from the table on first use */
+    static uint8_t map[NV_C3D_KNOWN_MAP_END >> 5];
+    static int     filled;
+
+    if (!filled) {
+        for (unsigned i = 0; i < sizeof(nv15_c3d_known) / sizeof(nv15_c3d_known[0]); i++)
+            for (uint32_t m = nv15_c3d_known[i][0] & ~3u; m <= nv15_c3d_known[i][1] && m < NV_C3D_KNOWN_MAP_END; m += 4)
+                map[m >> 5] |= 1u << ((m >> 2) & 7);
+        filled = 1;
+    }
+    if (mthd < NV_C3D_KNOWN_MAP_END)
+        return (map[mthd >> 5] >> ((mthd >> 2) & 7)) & 1;
     for (unsigned i = 0; i < sizeof(nv15_c3d_known) / sizeof(nv15_c3d_known[0]); i++)
         if (mthd >= nv15_c3d_known[i][0] && mthd <= nv15_c3d_known[i][1])
             return 1;
@@ -3482,9 +3609,7 @@ nv15_3d_pack(uint32_t fmt, const uint8_t *c)
     }
 }
 
-/* The render target. RT_FORMAT 11:8 is its layout: 1 LINEAR at the pitches of 20C, 2 SWIZZLED, a 2^lw by 2^lh
-   surface from LOG2_WIDTH 23:16 and LOG2_HEIGHT 31:24 whose pixel x, y sits at nv15_tex_swizzle (x, y, lw, lh), the
-   layout a texture of that size reads, as Direct3D render-to-texture draws it. Depth follows the colour's layout. */
+/* The render target, linear or swizzled by RT_FORMAT 11:8. NOTES: render target layout */
 typedef struct nv_rt_t {
     int64_t  cbase, zbase;
     uint32_t fmt, cpitch, zpitch;
@@ -4694,8 +4819,7 @@ nv15_3d_setup_tri(nv_3d_t *g, const nv_pre_t *pre, const nv_vtx_t *v0, const nv_
         return 0; /* reported at BEGIN */
     }
     zmax = (rt.zbpp == 2) ? NV_Z16_MAX : NV_Z24_MAX;
-    /* 290 bit 16, W-buffer: depth is the vertex w in depth-buffer units. Detonator scales the projection by
-       zmax / far w for it, and for transformed vertices sets the rhw scale 44C to far w / zmax. */
+    /* 290 bit 16, W-buffer: depth is the vertex w in depth-buffer units. NOTES: transform */
     t->wbuf  = (C3D(g, NV_C3D_WBUFFER_CTL) >> NV_WBUFFER_BIT) & 1;
     t->wz[0] = (zn < 0.0f) ? 0.0f : (zn > zmax) ? zmax : zn;
     t->wz[1] = (zf < t->wz[0]) ? t->wz[0] : (zf > zmax) ? zmax : zf;
@@ -4946,10 +5070,7 @@ nv15_census_add(const nv_dkey_t *kp, uint32_t h, uint64_t px)
     nv15_census_lost++;
 }
 
-/* Call census: every draw call's scene state counted at draw end, and every unmodelled state BEGIN met, written
-   whole with the pixel census to nv15_census.txt in the VM dir at most every 2 s and at close. Off with NV15_OPT
-   512. Texture sizes and mip counts are left out of the key. A call row holds calls, vertices, triangles and the
-   draw's pixels written, the render workers' share added when their batch is reaped. */
+/* Call census of draw-call scene state, written to nv15_census.txt in the VM dir. NOTES: measurement */
 #define NV_CC_SLOTS 4096
 #define NV_CC_WORDS 58
 #define NV_CC_DROPS 256
@@ -5085,8 +5206,7 @@ nv15_cc_write(void)
     rename(tmp, path);
 }
 
-/* Call census: count a finished draw call; rewrite the file when 2 s have passed. Returns its slot + 1, 0 when
-   uncounted, for the draw record whose reap adds the pixels the render workers finish later. */
+/* Call census: count a finished draw call; returns its slot + 1, 0 when uncounted. */
 static int
 nv15_cc_add(const nv_3d_t *g)
 {
@@ -5506,31 +5626,17 @@ typedef struct {
     int      cc; /* call census slot + 1, 0 none; the reap adds the draw's late pixels to it */
 } nv_rb_rec_t;
 
-/* Submit-thread wait counts by cause. NEXT_* = all slots out. */
-enum {
-    NV_RBW_NEXT_PUSH,
-    NV_RBW_NEXT_RT,
-    NV_RBW_NEXT_TEX,
-    NV_RBW_NEXT_WAR,
-    NV_RBW_NEXT_FULL,
-    NV_RBW_NEXT_GEO,
-    NV_RBW_NEXT_2D,
-    NV_RBW_METHOD,
-    NV_RBW_NOTIFY,
-    NV_RBW_FLIP,
-    NV_RBW_VRAM,
-    NV_RBW_DRAWEND,
-    NV_RBW_SERIAL,
-    NV_RBW_LOG,
-    NV_RBW_DEVICE,
-    NV_RBW_N
-};
 static const char *const nv15_rbw_name[NV_RBW_N] = { "next batch after pusher end", "next batch after target change",
                                                      "next batch after texture hazard", "next batch after target hazard",
                                                      "next batch after full batch",
                                                      "next batch after geometry switch",
                                                      "next batch after 2D switch", "non-3D method", "notify", "flip",
-                                                     "VRAM access", "draw end", "serial draw", "log", "device" };
+                                                     "VRAM access", "draw end", "serial draw",
+                                                     "serial draw to swizzled target",
+                                                     "serial draw sampling its target", "log", "device",
+                                                     "front end before non-3D method",
+                                                     "front end before register access",
+                                                     "front end before VRAM access", "front end before render state" };
 
 typedef struct nv_rb_worker_t {
     int       id;
@@ -5595,6 +5701,8 @@ typedef struct {
     int            pdone, rdone; /* compute backend: workers at the batch, workers past its triangle dispatch */
     int            gpu;          /* compute backend drew its triangles */
     int            gpu_async;    /* its dispatch is in flight; the completion thread finishes the batch */
+    uint64_t       tr_sub;       /* NV15_TRACE: ns at its dispatch submit */
+    uint32_t       tr_n;         /* NV15_TRACE: triangles in its dispatch */
     uint32_t      *gpu_pix;      /* pixel counts the dispatch adds to at completion */
     uint32_t       gpu_lo[2], gpu_len[2]; /* colour and depth extents it writes, marked changed at completion */
     uint8_t       *gv_buf[2];    /* triangle verify: kernel bytes of colour and depth extents, for the merge */
@@ -5688,6 +5796,68 @@ nv15_ns(void)
     return (uint64_t) ts.tv_sec * 1000000000u + (uint64_t) ts.tv_nsec;
 }
 
+/* Host time the emulation thread spends in the stub, by cause. NOTES: measurement */
+#define NV_PERF_TEXT_MAX 4096 /* bytes of the perf RMM space text, RMM's largest dev.read */
+static struct {
+    uint64_t t0;
+    uint64_t wait_ns[NV_RBW_N], wait_n[NV_RBW_N], stall_n[NV_RBW_N];
+    uint64_t reap_ns, pusher_ns, pusher_n;
+    uint64_t ring_yield_n; /* pusher stops on a full batch ring, NV15_OPT 1048576 */
+    uint64_t idle0[4]; /* the workers' idle totals at the reset */
+} nv15_perf;
+
+/* NV15_TRACE=1: timeline of the stub's threads, written as nv15.trace.json in the VM dir. NOTES: measurement */
+#define NV_TR_MAX        (1u << 19)
+#define NV_TR_PUSHER_MIN 5000 /* ns: shorter pusher runs are left out */
+enum { NV_TRL_EMU, NV_TRL_GPU, NV_TRL_DEV, NV_TRL_WORKER0 };
+enum { NV_TRK_NONE, NV_TRK_PUSHER, NV_TRK_WAIT, NV_TRK_MERGE, NV_TRK_SERIAL, NV_TRK_SUBMIT, NV_TRK_FLIP,
+       NV_TRK_DISPATCH, NV_TRK_DEVICE, NV_TRK_BATCH };
+typedef struct {
+    uint64_t t0, t1;
+    uint32_t arg, arg2;
+    uint8_t  lane, cause, kind; /* kind last, with release: 0 while the event is being written */
+} nv_tr_ev_t;
+static nv_tr_ev_t *nv15_tr;
+static uint32_t    nv15_tr_n;
+static int         nv15_tr_on = -1;
+
+static int
+nv15_tr_enabled(void)
+{
+    if (nv15_tr_on < 0) {
+        nv15_tr_on = getenv("NV15_TRACE") && atoi(getenv("NV15_TRACE"));
+        if (nv15_tr_on && !(nv15_tr = (nv_tr_ev_t *) calloc(NV_TR_MAX, sizeof(nv_tr_ev_t))))
+            nv15_tr_on = 0;
+    }
+    return nv15_tr_on;
+}
+
+/* One event; t1 == t0 is an instant. Any thread. */
+static void
+nv15_tr_add(int lane, int kind, int cause, uint64_t t0, uint64_t t1, uint32_t arg, uint32_t arg2)
+{
+    uint32_t    i;
+    nv_tr_ev_t *e;
+
+    if (nv15_tr_on <= 0)
+        return;
+    i = __atomic_fetch_add(&nv15_tr_n, 1, __ATOMIC_RELAXED);
+    if (i >= NV_TR_MAX)
+        return;
+    e = &nv15_tr[i];
+    __atomic_store_n(&e->kind, NV_TRK_NONE, __ATOMIC_RELAXED);
+    e->t0 = t0, e->t1 = t1, e->arg = arg, e->arg2 = arg2;
+    e->lane = (uint8_t) lane, e->cause = (uint8_t) cause;
+    __atomic_store_n(&e->kind, (uint8_t) kind, __ATOMIC_RELEASE);
+}
+
+static void
+nv15_tr_reset(void)
+{
+    if (nv15_tr_enabled())
+        __atomic_store_n(&nv15_tr_n, 0, __ATOMIC_RELEASE);
+}
+
 /* Barrier: wait for every worker on counter c; wait counted in idle count i. */
 static void
 nv15_rb_barrier(nv_rb_t *rb, nv_rb_worker_t *w, int *c, int i)
@@ -5707,9 +5877,7 @@ nv15_rb_barrier(nv_rb_t *rb, nv_rb_worker_t *w, int *c, int i)
     }
 }
 
-/* Batch s is done on every worker and, when its dispatch was in flight, on the device: done_all moves to it and
-   every worker but self, -1 for none, is woken. Every worker finishes every batch in order, and the one that
-   finishes s stores done_all before it starts s + 1, so done_all only moves forward. */
+/* Mark batch s done on every worker and wake the others. NOTES: render workers */
 static void
 nv15_rb_fin(nv_rb_t *rb, nv_rb_slot_t *q, uint64_t s, int self)
 {
@@ -5723,8 +5891,7 @@ nv15_rb_fin(nv_rb_t *rb, nv_rb_slot_t *q, uint64_t s, int self)
     thread_set_event(rb->done);
 }
 
-/* Before worker w writes rows of batch s on the CPU: while a dispatch of an earlier batch is in flight it may
-   write the same rows, so wait until every batch before s is done. */
+/* Before worker w writes rows of batch s on the CPU, wait for every earlier batch while a dispatch is in flight. */
 static void
 nv15_rb_gpu_behind(nv_rb_t *rb, nv_rb_worker_t *w, uint64_t s)
 {
@@ -5765,8 +5932,7 @@ nv15_rb_draw_cmds(nv_rb_t *rb, nv_rb_worker_t *w, const nv_rb_slot_t *q, const n
 
 /* Vulkan compute backend, NULL when off */
 static nv15_gpu_t *nv15_gpu;
-/* With the compute backend worker 0 fills a rect batch's every row, so the batch waits for all before it and the
-   batch after it waits for the rect batch: rows are no longer owned by worker y mod n across it. */
+/* With the compute backend a rect batch orders against the batches around it. NOTES: render workers */
 static int nv15_rb_gpu_fence;
 
 /* The batch's rects as the compute backend takes them. Returns 0 when one cannot go: a negative base or a base or
@@ -5793,9 +5959,7 @@ nv15_rb_gpu_rects(const nv_rb_slot_t *q)
     return nv15_gpu_rects(nv15_gpu, g, q->nrect);
 }
 
-/* Worker w fills its rows of the batch's solid rects, from row y0 + k with k = id - y0 mod n, every n rows. With
-   the compute backend worker 0 takes the whole batch and the others none; the CPU fills it all when the backend
-   declines or verifies. Dirty pages marked at reap. */
+/* Worker w fills its rows of the batch's solid rects. NOTES: render workers */
 static void
 nv15_rb_draw_rects(nv_rb_t *rb, nv_rb_worker_t *w, const nv_rb_slot_t *q)
 {
@@ -5880,7 +6044,8 @@ nv15_rb_gpu_tri(const nv_tri_t *t, uint32_t st, uint32_t rec, nv15_gpu_tri_t *o)
     if (rt->zbase >= 0
         && (rt->zbase > 0xffffffffLL || (rt->zbase % rt->zbpp) || (!rt->swz && (rt->zpitch % (uint32_t) rt->zbpp))))
         return 0;
-    o->area = t->area;
+    o->area  = t->area;
+    o->flags = 0;
     for (int i = 0; i < 3; i++) {
         o->dx[i]   = t->dx[i];
         o->dy[i]   = t->dy[i];
@@ -5895,8 +6060,24 @@ nv15_rb_gpu_tri(const nv_tri_t *t, uint32_t st, uint32_t rec, nv15_gpu_tri_t *o)
             for (int c = 0; c < 3; c++)
                 memcpy(&o->tw[6 * i + 3 * k + c], &t->tw[i][k][c], 8);
     }
+    for (int k = 0; k < 2; k++) {
+        int fuv = 1;
+
+        for (int i = 0; i < 3; i++)
+            for (int c = 0; c < 3; c++) {
+                double d = t->tw[i][k][c], a = fabs(d);
+                float  h = (float) d;
+                int    j = 6 * i + 3 * k + c;
+
+                o->twf[2 * j]     = h;
+                o->twf[2 * j + 1] = (float) (d - (double) h);
+                if (!(d == 0.0 || (a >= 0x1p-50 && a <= 0x1p50)))
+                    fuv = 0;
+            }
+        o->flags |= fuv ? (NV15_GPU_TRI_FUV0 << k) : 0;
+    }
     o->x0    = t->x0, o->x1 = t->x1, o->y0 = t->y0, o->y1 = t->y1;
-    o->flags = (t->flat ? NV15_GPU_TRI_FLAT : 0) | (t->wbuf ? NV15_GPU_TRI_WBUF : 0)
+    o->flags |= (t->flat ? NV15_GPU_TRI_FLAT : 0) | (t->wbuf ? NV15_GPU_TRI_WBUF : 0)
              | (t->tl[0] ? NV15_GPU_TRI_TL0 : 0) | (t->tl[1] ? NV15_GPU_TRI_TL0 << 1 : 0)
              | (t->tl[2] ? NV15_GPU_TRI_TL0 << 2 : 0) | ((rt->zbase < 0) ? NV15_GPU_TRI_NOZ : 0);
     o->st     = st;
@@ -5928,12 +6109,7 @@ nv15_rb_gpu_tri(const nv_tri_t *t, uint32_t st, uint32_t rec, nv15_gpu_tri_t *o)
     return 1;
 }
 
-/* Worker 0, the others held at a barrier: batch q's set-up triangles, every worker's list in order, on the
-   compute backend, in ring slot k_s's device buffers. Returns 1 when the dispatch is queued: the batch is then
-   finished by the completion thread, which adds the pixels to pix, so done_all reaches it only once the device
-   wrote its bytes, and every wait on the ring covers them. Returns 0 when the workers draw them: no triangle
-   kernel, a triangle it cannot take, the pixel probe, or verify, which waits, keeps the kernel's bytes in q for
-   the merge to compare and puts VRAM back. */
+/* Queue batch q's triangles on the compute backend; 0 when the workers draw them. NOTES: render workers */
 static int
 nv15_rb_gpu_tris(nv_rb_t *rb, nv_rb_slot_t *q, int k_s, uint32_t *pix)
 {
@@ -6009,6 +6185,8 @@ nv15_rb_gpu_tris(nv_rb_t *rb, nv_rb_slot_t *q, int k_s, uint32_t *pix)
         q->gpu_pix = pix;
         for (int k = 0; k < 2; k++)
             q->gpu_lo[k] = lo[k], q->gpu_len[k] = len[k];
+        q->tr_sub    = (nv15_tr_on > 0) ? nv15_ns() : 0;
+        q->tr_n      = n;
         q->gpu_async = 1;
         __atomic_add_fetch(&rb->gpu_pend, 1, __ATOMIC_ACQ_REL);
         rb->gq[rb->gq_head % NV_RB_SLOTS] = q->seq;
@@ -6063,6 +6241,13 @@ nv15_rb_gpu_reaper(void *priv)
             nv_rb_slot_t   *q   = &rb->q[s % NV_RB_SLOTS];
             const uint32_t *cnt = nv15_gpu_tris_wait(nv15_gpu, (int) (s % NV_RB_SLOTS));
 
+            if (q->tr_sub) {
+                uint64_t td = nv15_ns(), dev = nv15_gpu_device_ns(nv15_gpu, (int) (s % NV_RB_SLOTS));
+
+                nv15_tr_add(NV_TRL_GPU, NV_TRK_DISPATCH, 0, q->tr_sub, td, (uint32_t) s, q->tr_n);
+                if (dev && dev <= td)
+                    nv15_tr_add(NV_TRL_DEV, NV_TRK_DEVICE, 0, td - dev, td, (uint32_t) s, q->tr_n);
+            }
             for (uint32_t r = 0; r < q->nrec; r++)
                 q->gpu_pix[r] += cnt[r];
             for (int k = 0; k < 2; k++)
@@ -6124,6 +6309,7 @@ nv15_rb_worker(void *priv)
             if (!q->barrier || __atomic_load_n(&rb->done_all, __ATOMIC_ACQUIRE) + 1 >= s) {
                 int       k_s = (int) (s % NV_RB_SLOTS);
                 uint32_t *pix = w->pix[k_s];
+                uint64_t  tb  = (nv15_tr_on > 0) ? nv15_ns() : 0;
 
                 w->woke++;
                 nv15_dxt_gen = s;
@@ -6220,6 +6406,9 @@ nv15_rb_worker(void *priv)
                         nv15_rb_draw_cmds(rb, w, q, q->cmds, q->ncmd, pix);
                     }
                 }
+                if (tb)
+                    nv15_tr_add(NV_TRL_WORKER0 + w->id, NV_TRK_BATCH, q->nrect ? 2 : q->ngeo ? 1 : 0, tb, nv15_ns(),
+                                (uint32_t) s, q->nrect ? q->nrect : q->ncmd + q->ngeo);
                 __atomic_store_n(&w->fin, s, __ATOMIC_RELEASE);
                 nv15_rb_fin(rb, q, s, w->id);
                 continue;
@@ -6236,6 +6425,13 @@ nv15_rb_worker(void *priv)
         }
     }
 }
+
+/* Read gap cache: reads in lo..hi miss every batch submitted up to posted. */
+static struct {
+    uint64_t posted;
+    uint32_t lo, hi;
+    int      valid;
+} nv15_rbgap;
 
 /* Start the worker pool: Render threads option, NV15_OPT. */
 static void
@@ -6267,6 +6463,7 @@ nv15_rb_init(nv15_t *nv, int n, int verify)
     }
     rb->vin = (nv_rb_vin_t *) malloc(sizeof(nv_rb_vin_t) * NV_RB_MAX_VIN);
     rb->posted = rb->done_all = rb->reaped = nv15_rb_fill_seq - 1;
+    nv15_rbgap.valid = 0;
     rb->done   = thread_create_event();
     rb->t0     = nv15_ns();
     if (nv15_gpu) {
@@ -6286,6 +6483,133 @@ nv15_rb_init(nv15_t *nv, int n, int verify)
     }
 }
 
+/* The workers' idle totals by cause, summed over workers. */
+static void
+nv15_perf_idle(uint64_t tot[4])
+{
+    nv_rb_t *rb = nv15_rb;
+
+    for (int c = 0; c < 4; c++)
+        tot[c] = 0;
+    for (int i = 0; rb && i < rb->n; i++)
+        for (int c = 0; c < 4; c++)
+            tot[c] += __atomic_load_n(&rb->w[i].idle[c], __ATOMIC_RELAXED);
+}
+
+/* Zero the timing; the workers' idle totals are kept as the new base. */
+static void
+nv15_perf_reset(void)
+{
+    memset(&nv15_perf, 0, sizeof(nv15_perf));
+    __atomic_store_n(&nv15_a3d_busy_ns, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&nv15_a3d_n, 0, __ATOMIC_RELAXED);
+    nv15_perf_idle(nv15_perf.idle0);
+    nv15_perf.t0 = nv15_ns();
+    nv15_gpu_perf_reset(nv15_gpu);
+    nv15_tr_reset();
+}
+
+/* The timing since the last reset as key=value lines, cause names with _ for spaces. Returns the length. */
+static int
+nv15_perf_text(char *buf, int size)
+{
+    static const char *const iname[4] = { "no_batch", "barrier_batch", "vertex_barrier", "triangle_barrier" };
+    uint64_t                 idle[4];
+    int                      n = 0;
+
+    if (!nv15_perf.t0)
+        nv15_perf_reset();
+    nv15_perf_idle(idle);
+    n += snprintf(buf + n, size - n, "nv15.perf=1\nhost_ns=%llu\nnv15_opt=%d\nworkers=%d\npusher_ns=%llu\n"
+                                     "pusher_n=%llu\nreap_ns=%llu\nring_yield_n=%llu\n",
+                  (unsigned long long) (nv15_ns() - nv15_perf.t0), nv15_opt, nv15_rb ? nv15_rb->n : 0,
+                  (unsigned long long) nv15_perf.pusher_ns, (unsigned long long) nv15_perf.pusher_n,
+                  (unsigned long long) nv15_perf.reap_ns, (unsigned long long) nv15_perf.ring_yield_n);
+    for (int c = 0; c < NV_RBW_N && n < size; c++) {
+        char key[64];
+        int  k;
+
+        if (!nv15_perf.wait_n[c])
+            continue;
+        for (k = 0; nv15_rbw_name[c][k] && k < (int) sizeof(key) - 1; k++)
+            key[k] = (nv15_rbw_name[c][k] == ' ') ? '_' : nv15_rbw_name[c][k];
+        key[k] = 0;
+        n += snprintf(buf + n, size - n, "wait.%s.ns=%llu\nwait.%s.n=%llu\nwait.%s.stalled=%llu\n", key,
+                      (unsigned long long) nv15_perf.wait_ns[c], key, (unsigned long long) nv15_perf.wait_n[c], key,
+                      (unsigned long long) nv15_perf.stall_n[c]);
+    }
+    if (nv15_a3d_on && n < size)
+        n += snprintf(buf + n, size - n, "a3d_busy_ns=%llu\na3d_n=%llu\n",
+                      (unsigned long long) __atomic_load_n(&nv15_a3d_busy_ns, __ATOMIC_RELAXED),
+                      (unsigned long long) __atomic_load_n(&nv15_a3d_n, __ATOMIC_RELAXED));
+    for (int c = 0; c < 4 && n < size; c++)
+        n += snprintf(buf + n, size - n, "worker_idle.%s.ns=%llu\n", iname[c],
+                      (unsigned long long) (idle[c] - nv15_perf.idle0[c]));
+    if (n < size)
+        n += nv15_gpu_perf_text(nv15_gpu, buf + n, size - n);
+    return (n < size) ? n : size - 1;
+}
+
+/* NV15_TRACE: write nv15.trace.json, ts and dur in us from the perf reset. */
+static void
+nv15_tr_write(void)
+{
+    static const char *const kname[] = { "", "pusher", "wait", "merge", "serial draw", "submit", "flip",
+                                         "dispatch", "device", "batch" };
+    static const char *const bname[] = { "triangles", "geometry", "rects" };
+    char                     path[1024], tmp[1024];
+    FILE                    *f;
+    uint32_t                 n = __atomic_load_n(&nv15_tr_n, __ATOMIC_ACQUIRE), lost = 0;
+    uint64_t                 t0 = nv15_perf.t0;
+    int                      first = 1;
+
+    if (nv15_tr_on <= 0)
+        return;
+    if (n > NV_TR_MAX)
+        lost = n - NV_TR_MAX, n = NV_TR_MAX;
+    path_append_filename(path, usr_path, "nv15.trace.json");
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    if (!(f = plat_fopen(tmp, "w")))
+        return;
+    fprintf(f, "{\"displayTimeUnit\":\"ms\",\"otherData\":{\"nv15_opt\":%d,\"events\":%u,\"lost\":%u},"
+               "\"traceEvents\":[\n", nv15_opt, n, lost);
+#define NV_TR_SEP (first ? (first = 0, "") : ",\n")
+    fprintf(f, "%s{\"ph\":\"M\",\"pid\":1,\"tid\":%d,\"name\":\"thread_name\",\"args\":{\"name\":\"emulation thread\"}}",
+            NV_TR_SEP, NV_TRL_EMU);
+    fprintf(f, "%s{\"ph\":\"M\",\"pid\":1,\"tid\":%d,\"name\":\"thread_name\",\"args\":{\"name\":\"GPU dispatch, "
+               "submit to done\"}}", NV_TR_SEP, NV_TRL_GPU);
+    fprintf(f, "%s{\"ph\":\"M\",\"pid\":1,\"tid\":%d,\"name\":\"thread_name\",\"args\":{\"name\":\"GPU device time, "
+               "ending at completion\"}}", NV_TR_SEP, NV_TRL_DEV);
+    for (int i = 0; nv15_rb && i < nv15_rb->n; i++)
+        fprintf(f, "%s{\"ph\":\"M\",\"pid\":1,\"tid\":%d,\"name\":\"thread_name\",\"args\":{\"name\":\"render worker "
+                   "%d\"}}", NV_TR_SEP, NV_TRL_WORKER0 + i, i);
+    for (uint32_t i = 0; i < n; i++) {
+        const nv_tr_ev_t *e = &nv15_tr[i];
+        int               k = __atomic_load_n(&e->kind, __ATOMIC_ACQUIRE);
+        double            ts, dur;
+        const char       *name;
+
+        if (k == NV_TRK_NONE || k > NV_TRK_BATCH || e->t0 < t0 || e->t1 < e->t0)
+            continue;
+        ts  = (double) (e->t0 - t0) / 1e3;
+        dur = (double) (e->t1 - e->t0) / 1e3;
+        name = (k == NV_TRK_WAIT || k == NV_TRK_SUBMIT || k == NV_TRK_SERIAL) && e->cause < NV_RBW_N
+               ? nv15_rbw_name[e->cause] : (k == NV_TRK_BATCH && e->cause < 3) ? bname[e->cause] : kname[k];
+        if (k == NV_TRK_SUBMIT || k == NV_TRK_FLIP)
+            fprintf(f, "%s{\"ph\":\"i\",\"s\":\"t\",\"pid\":1,\"tid\":%d,\"ts\":%.3f,\"cat\":\"%s\",\"name\":\"%s %s\","
+                       "\"args\":{\"seq\":%u,\"n\":%u}}", NV_TR_SEP, e->lane, ts, kname[k], kname[k],
+                    (k == NV_TRK_SUBMIT) ? name : "", e->arg, e->arg2);
+        else
+            fprintf(f, "%s{\"ph\":\"X\",\"pid\":1,\"tid\":%d,\"ts\":%.3f,\"dur\":%.3f,\"cat\":\"%s\",\"name\":\"%s%s\","
+                       "\"args\":{\"seq\":%u,\"n\":%u}}", NV_TR_SEP, e->lane, ts, dur, kname[k],
+                    (k == NV_TRK_WAIT) ? "wait: " : (k == NV_TRK_SERIAL) ? "CPU raster: " : "", name, e->arg, e->arg2);
+    }
+#undef NV_TR_SEP
+    fprintf(f, "\n]}\n");
+    fclose(f);
+    rename(tmp, path);
+}
+
 /* TEST_DEBUG: Periodic worker stats log line. */
 static void
 nv15_rb_stats(void)
@@ -6300,6 +6624,23 @@ nv15_rb_stats(void)
                           (unsigned long long) rb->waits[c], (unsigned long long) rb->stalls[c]);
     nv15_logline("3D render workers: %llu batches, depth %d; waits by cause: %s\n", (unsigned long long) rb->submits,
                  rb->depth, n ? buf : "none");
+    {
+        /* emulation thread time since the perf reset: blocked by cause, merging, in the pusher */
+        uint64_t host = nv15_perf.t0 ? nv15_ns() - nv15_perf.t0 : 0, blocked = 0;
+
+        n = 0;
+        for (int c = 0; c < NV_RBW_N; c++)
+            if (nv15_perf.wait_n[c]) {
+                blocked += nv15_perf.wait_ns[c];
+                n += snprintf(buf + n, sizeof(buf) - n, "; %s %.1f ms", nv15_rbw_name[c],
+                              (double) nv15_perf.wait_ns[c] / 1e6);
+            }
+        if (host)
+            nv15_logline("3D perf: emulation thread over %.1f s: blocked %.1f%%, merging %.1f%%, in the pusher %.1f%%%s\n",
+                         (double) host / 1e9, 100.0 * (double) blocked / (double) host,
+                         100.0 * (double) nv15_perf.reap_ns / (double) host,
+                         100.0 * (double) nv15_perf.pusher_ns / (double) host, buf);
+    }
     nv15_gpu_stats(nv15_gpu);
     if (nv15_geocheck > 0)
         nv15_logline("3D geometry check: %llu triangles checked, %llu differed\n",
@@ -6587,7 +6928,8 @@ nv15_rb_reap(nv15_t *nv, uint64_t upto)
         nv15_rb_qu_build(rb);
     }
     nv15_rb_busy = rb->posted > rb->reaped;
-    if (rb->flip_pending && rb->reaped >= rb->flip_seq) {
+    /* the flip latch changes CRTC timing, so the 3D front end leaves it to the next vblank */
+    if (rb->flip_pending && rb->reaped >= rb->flip_seq && !nv15_on_a3d) {
         rb->flip_pending = 0;
         nv15_crtc_flip(nv, rb->flip_val, 0);
     }
@@ -6599,6 +6941,10 @@ nv15_rb_vblank(nv15_t *nv)
 {
     nv_rb_t *rb = nv15_rb;
 
+    /* only the emulation thread sets flip_pending */
+    if (!rb || !rb->flip_pending)
+        return;
+    nv15_a3d_drain(NV_RBW_A3D_OTHER);
     if (rb && rb->flip_pending && __atomic_load_n(&rb->done_all, __ATOMIC_ACQUIRE) >= rb->flip_seq)
         nv15_rb_reap(nv, rb->flip_seq);
 }
@@ -6609,15 +6955,31 @@ nv15_rb_wait_upto(nv15_t *nv, uint64_t seq, int cause)
 {
     nv_rb_t *rb = nv15_rb;
 
+    nv15_a3d_drain(NV_RBW_A3D_OTHER);
     if (!rb || !nv15_rb_busy || seq <= rb->reaped)
         return;
     if (seq > rb->posted)
         seq = rb->posted;
     rb->waits[cause]++;
-    if (__atomic_load_n(&rb->done_all, __ATOMIC_ACQUIRE) < seq)
+    if (__atomic_load_n(&rb->done_all, __ATOMIC_ACQUIRE) < seq) {
         rb->stalls[cause]++;
-    nv15_rb_wait_done(rb, seq, cause);
-    nv15_rb_reap(nv, seq);
+        nv15_perf.stall_n[cause]++;
+    }
+    {
+        uint64_t t = nv15_ns(), t1;
+
+        uint64_t t2;
+
+        nv15_rb_wait_done(rb, seq, cause);
+        t1 = nv15_ns();
+        nv15_rb_reap(nv, seq);
+        t2 = nv15_ns();
+        nv15_perf.wait_ns[cause] += t1 - t;
+        nv15_perf.wait_n[cause]++;
+        nv15_perf.reap_ns += t2 - t1;
+        nv15_tr_add(NV_TRL_EMU, NV_TRK_WAIT, cause, t, t1, (uint32_t) seq, 0);
+        nv15_tr_add(NV_TRL_EMU, NV_TRK_MERGE, 0, t1, t2, (uint32_t) seq, 0);
+    }
 }
 
 /* Waits for every submitted batch and merges them, so VRAM holds every submitted draw. */
@@ -6645,6 +7007,12 @@ nv15_rb_submit(nv15_t *nv, int cause)
 
     if (!rb || (!rb->ncmd && !rb->ngeo && !rb->nrec && !rb->nrect))
         return;
+    if (nv15_tr_on > 0) {
+        uint64_t t = nv15_ns();
+
+        nv15_tr_add(NV_TRL_EMU, NV_TRK_SUBMIT, cause, t, t, (uint32_t) nv15_rb_fill_seq,
+                    rb->nrect ? rb->nrect : rb->ncmd + rb->ngeo);
+    }
     if (rb->posted - rb->reaped >= (uint64_t) rb->depth)
         nv15_rb_wait_upto(nv, rb->posted - (uint64_t) rb->depth + 1, cause);
     nv15_rb_reap(nv, rb->posted);
@@ -6816,6 +7184,7 @@ nv15_rb_pusher_end(nv15_t *nv)
 static void
 nv15_rb_flush(nv15_t *nv, int cause)
 {
+    nv15_a3d_drain(NV_RBW_A3D_OTHER);
     nv15_rb_submit(nv, cause);
     nv15_rb_wait(nv, cause);
 }
@@ -6826,6 +7195,7 @@ nv15_rb_quiesce(void)
 {
     nv_rb_t *rb = nv15_rb;
 
+    nv15_a3d_drain(NV_RBW_A3D_OTHER);
     while (rb && __atomic_load_n(&rb->done_all, __ATOMIC_ACQUIRE) < __atomic_load_n(&rb->posted, __ATOMIC_ACQUIRE))
         plat_delay_ms(1);
 }
@@ -6896,39 +7266,89 @@ nv15_rb_ext_hits(const nv_rb_ext_t *x, uint32_t off, uint32_t end, int kind)
         || (kind == RMM_DEV_W && nv15_rb_ext_reads(x, off, end));
 }
 
-/* Host VRAM access: submit a held batch it hits, wait to the last hit batch. NV15_OPT 32768 tests the union first. */
+/* Narrow the gap lo..hi around off..end by write range a..b, hi exclusive. */
+static void
+nv15_rbgap_cut(uint32_t a, uint32_t b, uint32_t off, uint32_t end, uint32_t *lo, uint32_t *hi)
+{
+    if (b <= a)
+        return;
+    if (b <= off && b > *lo)
+        *lo = b;
+    if (a >= end && a < *hi)
+        *hi = a;
+}
+
+/* Host VRAM access: wait for the batches it overlaps. NOTES: render workers */
 static void
 nv15_rb_touch(nv15_t *nv, uint32_t off, int len, int kind)
 {
     nv_rb_t *rb  = nv15_rb;
     uint32_t end = off + (uint32_t) len;
     uint64_t hit = 0;
+    uint32_t glo = 0, ghi = 0xffffffff;
 
     /* workers write batch bytes through the same helpers */
     if (!rb || nv15_in_worker)
         return;
-    if (nv15_rb_held
-        && (nv15_rb_ext_hits(&rb->x, off, end, kind) || (rb->nrect && nv15_rb_ext_hits(&rb->rx, off, end, kind)))) {
-        nv15_rb_flush(nv, NV_RBW_VRAM);
-        return;
+    nv15_a3d_drain(NV_RBW_A3D_VRAM);
+    if (((rb->ncmd || rb->ngeo || rb->nrec) && nv15_rb_ext_hits(&rb->x, off, end, kind))
+        || (rb->nrect && nv15_rb_ext_hits(&rb->rx, off, end, kind))) {
+        if (nv15_rb_held) {
+            nv15_rb_flush(nv, NV_RBW_VRAM);
+            return;
+        }
+        nv15_rb_submit(nv, NV_RBW_VRAM);
     }
     if (!nv15_rb_busy)
         return;
     if ((nv15_opt & NV_OPT_VRAM_UNION_FIRST) && rb->qu_valid
         && ((kind == RMM_DEV_W) ? (off >= rb->qu_ahi || end <= rb->qu_alo) : (off >= rb->qu_whi || end <= rb->qu_wlo)))
         return;
-    for (uint64_t s = rb->reaped + 1; s <= rb->posted; s++)
-        if (nv15_rb_ext_hits(&rb->q[s % NV_RB_SLOTS].x, off, end, kind))
+    if (kind != RMM_DEV_W && nv15_rbgap.valid && nv15_rbgap.posted == rb->posted && off >= nv15_rbgap.lo
+        && end <= nv15_rbgap.hi)
+        return;
+    for (uint64_t s = rb->reaped + 1; s <= rb->posted; s++) {
+        const nv_rb_ext_t *x = &rb->q[s % NV_RB_SLOTS].x;
+
+        if (nv15_rb_ext_hits(x, off, end, kind))
             hit = s;
+        else if (kind != RMM_DEV_W && x->wr_valid) {
+            nv15_rbgap_cut(x->c_lo, x->c_hi, off, end, &glo, &ghi);
+            nv15_rbgap_cut(x->z_lo, x->z_hi, off, end, &glo, &ghi);
+        }
+    }
     if (hit)
         nv15_rb_wait_upto(nv, hit, NV_RBW_VRAM);
+    else if (kind != RMM_DEV_W) {
+        nv15_rbgap.posted = rb->posted;
+        nv15_rbgap.lo     = glo;
+        nv15_rbgap.hi     = ghi;
+        nv15_rbgap.valid  = 1;
+    }
 }
 
 /* Render work queued or in flight. */
 static int
 nv15_rb_pending(void)
 {
+    nv15_a3d_drain(NV_RBW_A3D_OTHER);
     return nv15_rb && (nv15_rb->ncmd || nv15_rb->ngeo || nv15_rb->nrec || nv15_rb->nrect || nv15_rb_busy);
+}
+
+/* No batch, open, filled or in flight, writes in PRAMIN, so PRAMIN reads need no batch wait. */
+static int
+nv15_rb_pramin_clear(nv15_t *nv)
+{
+    nv_rb_t *rb = nv15_rb;
+    uint32_t p  = nv->vram_size - NV_PRAMIN_SIZE;
+
+    if (!rb)
+        return 1;
+    if (rb->x.wr_valid && (rb->x.c_hi > p || rb->x.z_hi > p))
+        return 0;
+    if (rb->rx.wr_valid && (rb->rx.c_hi > p || rb->rx.z_hi > p))
+        return 0;
+    return !nv15_rb_busy || (rb->qu_valid && rb->qu_whi <= p);
 }
 
 /* VRAM bytes a texture unit can read, all levels, hi exclusive. */
@@ -7000,9 +7420,11 @@ nv15_rb_out_hits(const nv_rb_t *rb, const nv_tex_t *tx, const nv_rt_t *rt, uint3
         const nv_rb_slot_t *q = &rb->q[s % NV_RB_SLOTS];
         const nv_rb_ext_t  *x = &q->x;
 
+        /* a swizzled target never shares a rect's row layout */
         if (q->nrect
-            && (nv15_rb_rect_hits(q->rect, q->nrect, wc_lo, wc_hi, rt->cbase, rt->cpitch)
-                || (wz_lo < wz_hi && nv15_rb_rect_hits(q->rect, q->nrect, wz_lo, wz_hi, rt->zbase, rt->zpitch))))
+            && (nv15_rb_rect_hits(q->rect, q->nrect, wc_lo, wc_hi, rt->cbase, rt->swz ? ~0u : rt->cpitch)
+                || (wz_lo < wz_hi
+                    && nv15_rb_rect_hits(q->rect, q->nrect, wz_lo, wz_hi, rt->zbase, rt->swz ? ~0u : rt->zpitch))))
             return 1;
         if (x->wr_valid
             && (nv15_rb_tex_reads(&tx[0], x->c_lo, x->c_hi) || nv15_rb_tex_reads(&tx[0], x->z_lo, x->z_hi)
@@ -7031,6 +7453,68 @@ nv15_rb_flip_guard(nv15_t *nv, uint32_t lo, uint32_t hi)
     n = ((uint32_t) nv->svga.rowoffset << 3) * (uint32_t) nv->svga.dispend;
     if (lo < f + n && hi > f)
         nv15_rb_wait_upto(nv, rb->flip_seq, NV_RBW_FLIP);
+}
+
+/* Bytes set-up triangle t reads or writes in its target: colour rows, and depth rows when depth is tested. A
+   swizzled target is its whole 2^lw by 2^lh surface. w[2] == w[3] when depth is untouched. */
+static void
+nv15_rb_tri_ext(const nv_3d_t *g, const nv_tri_t *t, uint32_t w[4])
+{
+    const nv_rt_t *rt = &t->rt;
+    int            z  = C3D(g, NV_C3D_DEPTH_TEST_ENABLE) && rt->zbase >= 0;
+
+    if (rt->swz) {
+        uint32_t px = 1u << (rt->lw + rt->lh);
+
+        w[0] = (uint32_t) rt->cbase, w[1] = (uint32_t) rt->cbase + px * (uint32_t) rt->cbpp;
+        w[2] = z ? (uint32_t) rt->zbase : 0, w[3] = z ? (uint32_t) rt->zbase + px * (uint32_t) rt->zbpp : 0;
+    } else {
+        w[0] = (uint32_t) rt->cbase + (uint32_t) t->y0 * rt->cpitch;
+        w[1] = (uint32_t) rt->cbase + (uint32_t) (t->y1 + 1) * rt->cpitch;
+        w[2] = z ? (uint32_t) rt->zbase + (uint32_t) t->y0 * rt->zpitch : 0;
+        w[3] = z ? (uint32_t) rt->zbase + (uint32_t) (t->y1 + 1) * rt->zpitch : 0;
+    }
+}
+
+/* A draw of t with target bytes w must follow batch extents x: x writes what t samples or touches, or x samples
+   what t writes. */
+static int
+nv15_rb_serial_hits(const nv_rb_ext_t *x, const nv_tri_t *t, const uint32_t w[4])
+{
+    if (x->wr_valid)
+        for (int k = 0; k < NV_C3D_TEX_UNITS; k++)
+            if (nv15_rb_tex_reads(&t->tx[k], x->c_lo, x->c_hi) || nv15_rb_tex_reads(&t->tx[k], x->z_lo, x->z_hi))
+                return 1;
+    return nv15_rb_ext_hits(x, w[0], w[1], RMM_DEV_W) || (w[2] < w[3] && nv15_rb_ext_hits(x, w[2], w[3], RMM_DEV_W));
+}
+
+/* Wait for the batches triangle t must follow before it is drawn on the emulation thread. */
+static void
+nv15_rb_serial_guard(nv15_t *nv, const nv_3d_t *g, const nv_tri_t *t, int cause)
+{
+    nv_rb_t *rb  = nv15_rb;
+    uint64_t hit = 0;
+    uint32_t w[4];
+
+    if (!rb)
+        return;
+    if (!(nv15_opt & NV_OPT_SERIAL_SCOPED)) {
+        nv15_rb_flush(nv, cause);
+        return;
+    }
+    nv15_rb_tri_ext(g, t, w);
+    nv15_rb_flip_guard(nv, w[0], w[1]);
+    if ((rb->ncmd || rb->ngeo || rb->nrec) && nv15_rb_serial_hits(&rb->x, t, w))
+        nv15_rb_submit(nv, cause);
+    else if (rb->nrect && nv15_rb_serial_hits(&rb->rx, t, w))
+        nv15_rb_submit(nv, cause);
+    if (!nv15_rb_busy)
+        return;
+    for (uint64_t s = rb->reaped + 1; s <= rb->posted; s++)
+        if (nv15_rb_serial_hits(&rb->q[s % NV_RB_SLOTS].x, t, w))
+            hit = s;
+    if (hit)
+        nv15_rb_wait_upto(nv, hit, cause);
 }
 
 /* NV15_OPT 262144: queue a solid rect, returns 1; 0 = flushed, caller fills it.
@@ -7151,10 +7635,12 @@ nv15_rb_enqueue(nv15_t *nv, nv_3d_t *g, const nv_tri_t *t)
     uint64_t     frags = 0;
     int          zw    = C3D(g, NV_C3D_DEPTH_TEST_ENABLE) && C3D(g, NV_C3D_DEPTH_WRITE_ENABLE) && t->rt.zbase >= 0;
 
-    uint32_t     wc_lo = (uint32_t) t->rt.cbase + (uint32_t) t->y0 * t->rt.cpitch;
-    uint32_t     wc_hi = (uint32_t) t->rt.cbase + (uint32_t) (t->y1 + 1) * t->rt.cpitch;
-    uint32_t     wz_lo = zw ? (uint32_t) t->rt.zbase + (uint32_t) t->y0 * t->rt.zpitch : 0;
-    uint32_t     wz_hi = zw ? (uint32_t) t->rt.zbase + (uint32_t) (t->y1 + 1) * t->rt.zpitch : 0;
+    uint32_t     w[4], wc_lo, wc_hi, wz_lo, wz_hi;
+
+    /* write extents: the rows it covers, or the whole surface when the target is swizzled */
+    nv15_rb_tri_ext(g, t, w);
+    wc_lo = w[0], wc_hi = w[1];
+    wz_lo = zw ? w[2] : 0, wz_hi = zw ? w[3] : 0;
 
     /* self-sampling triangle: drawn serially */
     for (int k = 0; k < NV_C3D_TEX_UNITS; k++)
@@ -7164,9 +7650,14 @@ nv15_rb_enqueue(nv15_t *nv, nv_3d_t *g, const nv_tri_t *t)
             if (shown++ < NV_PROBE_WARN_MAX)
                 nv15_logline("3D render workers: draw %u samples its own target, unit %d base %08x, drawn serially\n",
                              g->draws, k, t->tx[k].base);
-            nv15_rb_flush(nv, NV_RBW_SERIAL);
+            uint64_t ts, f0 = nv->gpu_frags;
+
+            nv15_rb_serial_guard(nv, g, t, NV_RBW_SERIAL_SELF);
+            ts = nv15_ns();
             for (int y = t->y0; y <= t->y1; y++)
                 nv->gpu_frags += (uint64_t) nv15_3d_row(nv, g, t, y);
+            nv15_tr_add(NV_TRL_EMU, NV_TRK_SERIAL, NV_RBW_SERIAL_SELF, ts, nv15_ns(), g->draws,
+                        (uint32_t) (nv->gpu_frags - f0));
             return;
         }
     /* flush on RT change or batch hazard; a batch holds set-up or to-set-up triangles */
@@ -7221,12 +7712,9 @@ nv15_rb_enqueue(nv15_t *nv, nv_3d_t *g, const nv_tri_t *t)
         if (t->tx[k].fmt == NV_TEX_INDEX8)
             nv15_rb_read_add(&rb->x, t->tx[k].pal, t->tx[k].pal + NV_TEX_PALETTE_BYTES);
     }
-    nv15_rb_extend(&rb->x.c_lo, &rb->x.c_hi, rb->x.wr_valid, (uint32_t) t->rt.cbase + (uint32_t) t->y0 * t->rt.cpitch,
-                   (uint32_t) t->rt.cbase + (uint32_t) (t->y1 + 1) * t->rt.cpitch);
+    nv15_rb_extend(&rb->x.c_lo, &rb->x.c_hi, rb->x.wr_valid, wc_lo, wc_hi);
     if (zw)
-        nv15_rb_extend(&rb->x.z_lo, &rb->x.z_hi, rb->x.wr_valid && rb->x.z_hi > rb->x.z_lo,
-                       (uint32_t) t->rt.zbase + (uint32_t) t->y0 * t->rt.zpitch,
-                       (uint32_t) t->rt.zbase + (uint32_t) (t->y1 + 1) * t->rt.zpitch);
+        nv15_rb_extend(&rb->x.z_lo, &rb->x.z_hi, rb->x.wr_valid && rb->x.z_hi > rb->x.z_lo, wz_lo, wz_hi);
     if (!rb->x.wr_valid && !zw)
         rb->x.z_lo = rb->x.z_hi = 0;
     rb->x.wr_valid = 1;
@@ -7270,15 +7758,19 @@ nv15_3d_raster(nv15_t *nv, nv_3d_t *g, const nv_vtx_t *v0, const nv_vtx_t *v1, c
         nv15_fl.kept++;
     nv15_3d_dkey(g, &t, &k);
     h     = nv15_dkey_hash(&k);
-    /* the span JIT, the render workers and their write extents address linear targets only, so a swizzled one
-       draws here through the interpreter */
+    /* The span JIT addresses linear targets only. */
     t.jfn = (nv15_pixprobe_on || t.rt.swz) ? NULL : nv15_jit_get(&k, h);
-    if (nv15_rb && !NV15_DEV_WATCHING && !nv15_rowcheck && !nv15_pixprobe_on && !t.rt.swz) {
+    if (nv15_rb && !NV15_DEV_WATCHING && !nv15_rowcheck && !nv15_pixprobe_on) {
         nv15_rb_enqueue(nv, g, &t);
     } else {
-        nv15_rb_flush(nv, NV_RBW_SERIAL);
+        int      sc = NV_RBW_SERIAL;
+        uint64_t ts, f0 = nv->gpu_frags;
+
+        nv15_rb_flush(nv, sc);
+        ts = nv15_ns();
         for (int y = t.y0; y <= t.y1; y++)
             nv->gpu_frags += (uint64_t) nv15_3d_row(nv, g, &t, y);
+        nv15_tr_add(NV_TRL_EMU, NV_TRK_SERIAL, sc, ts, nv15_ns(), g->draws, (uint32_t) (nv->gpu_frags - f0));
         nv->dmac_epoch++;
     }
     /* draw-state census probe, off with NV15_OPT 512 */
@@ -7714,19 +8206,17 @@ static const uint32_t nv15_exp2_frac[16] = {
     1072289173u, 1073015252u, 1073378477u, 1073560135u, 1073650976u, 1073696399u, 1073719111u, 1073730468u
 };
 
-/* x^s fixed point: x Q16 0..1, s in 1/256, via log2 then exp2, truncating */
-static uint32_t
-nv15_pow_q16(uint32_t x, uint32_t s)
-{
-    uint64_t m = x, r = 1u << 30;
-    uint32_t n = 0, f = 0, t;
+/* -log2 of x Q16 below 1, in 1/65536, by 16 truncating squarings; 0 marks an entry not yet filled, since every value is at least 1 */
+static uint32_t nv15_log2_tab[65536];
+/* 2^-f for f in 1/65536 below 1, in 1/2^30; 0 marks an entry not yet filled. */
+static uint32_t nv15_exp2_tab[65536];
 
-    if (!s)
-        return 65536;
-    if (!x)
-        return 0;
-    if (x >= 65536)
-        return 65536;
+static uint32_t
+nv15_log2_q16(uint32_t x)
+{
+    uint64_t m = x;
+    uint32_t n = 0, f = 0;
+
     while (m < 65536) {
         m <<= 1;
         n++;
@@ -7739,13 +8229,42 @@ nv15_pow_q16(uint32_t x, uint32_t s)
             f |= 1;
         }
     }
-    t = (uint32_t) (((uint64_t) s * ((n << 16) - f)) >> 8);
-    if ((t >> 16) >= 17)
-        return 0;
+    return (n << 16) - f;
+}
+
+static uint32_t
+nv15_exp2_q16(uint32_t t)
+{
+    uint64_t r = 1u << 30;
+
     for (int j = 0; j < 16; j++)
         if (t & (1u << (15 - j)))
             r = (r * nv15_exp2_frac[j]) >> 30;
-    return (uint32_t) (r >> (14 + (t >> 16)));
+    return (uint32_t) r;
+}
+
+/* x^s fixed point: x Q16 0..1, s in 1/256, via log2 then exp2 tables filled on first use. */
+static uint32_t
+nv15_pow_q16(uint32_t x, uint32_t s)
+{
+    uint32_t l, t, r;
+
+    if (!s)
+        return 65536;
+    if (!x)
+        return 0;
+    if (x >= 65536)
+        return 65536;
+    l = nv15_log2_tab[x];
+    if (!l)
+        nv15_log2_tab[x] = l = nv15_log2_q16(x);
+    t = (uint32_t) (((uint64_t) s * l) >> 8);
+    if ((t >> 16) >= 17)
+        return 0;
+    r = nv15_exp2_tab[t & 0xffffu];
+    if (!r)
+        nv15_exp2_tab[t & 0xffffu] = r = nv15_exp2_q16(t & 0xffffu);
+    return r >> (14 + (t >> 16));
 }
 
 /* Float 0..1 -> Q16. */
@@ -8054,11 +8573,7 @@ nv15_3d_xform(nv_3d_t *g, const float *pos, const float *nor, const uint8_t *col
                                          + nv15_f(C3D(g, NV_C3D_PROJECTION(r, 2))) * pos[2] + nv15_f(C3D(g, NV_C3D_PROJECTION(r, 3))) * pos[3]
                                    : pos[r];
     if (C3D(g, NV_C3D_VIEW_MATRIX_ENABLE) & 1) {
-        /* D3D pretransformed XYZRHW: pixel position times the transformed-vertex scale 440 and 444, then the
-           half-pixel shift; 4th = rhw. Detonator's offsets 450 and 454 are -2047.53, the half pixel less the
-           window bias. z is Direct3D's 0..1 and takes the transformed-vertex depth scale 448 and offset 458 into
-           depth-buffer units; rhw takes the scale 44C, so w is in depth-buffer units for the W-buffer.
-           NOTES: transform */
+        /* D3D pretransformed XYZRHW to window position, depth and rhw. NOTES: transform */
         float rw = c[3] * nv15_f(C3D(g, NV_C3D_XFORM_RHW_SCALE));
 
         o->w = (rw > 0.0f) ? 1.0f / rw : 0.0f;
@@ -8285,6 +8800,7 @@ nv15_3d_fetch(nv15_t *nv, nv_3d_t *g, int s, uint32_t idx, float *out)
 static struct {
     uint64_t     gen;
     int          ok, flt;
+    int          fres; /* the address mod 4 that aligns every float slot; 4 when none does */
     uint32_t     base, stride, len;
     nv_rb_vfmt_t v;
 } nv15_vfc;
@@ -8324,9 +8840,16 @@ nv15_vfc_get(const nv_3d_t *g)
     }
     if (!any || hi - lo > NV_RB_RAW_MAX)
         return 0;
+    nv15_vfc.fres = -1;
     for (int s = 0; s < NV_C3D_VTXBUF_SLOTS; s++)
-        if ((nv15_vfc.v.fmt[s] >> 4) & 15)
+        if ((nv15_vfc.v.fmt[s] >> 4) & 15) {
             nv15_vfc.v.off[s] = (uint8_t) (C3D(g, NV_C3D_VTXBUF_OFFSET(s)) - (uint32_t) lo);
+            if ((nv15_vfc.v.fmt[s] & 15) == 2) {
+                int r = (4 - (nv15_vfc.v.off[s] & 3)) & 3;
+
+                nv15_vfc.fres = (nv15_vfc.fres < 0 || nv15_vfc.fres == r) ? r : 4;
+            }
+        }
     memcpy(nv15_vfc.v.cur_col, g->cur_col, 4);
     memcpy(nv15_vfc.v.cur_col2, g->cur_col2, 4);
     memcpy(nv15_vfc.v.cur_tc, g->cur_tc, sizeof(g->cur_tc));
@@ -8367,10 +8890,8 @@ nv15_3d_vin_raw(nv15_t *nv, nv_3d_t *g, uint32_t idx)
     else {
         if ((a0 & m) + n > nv->vram_size)
             return 0;
-        if (nv15_vfc.flt)
-            for (int s = 0; s < 8; s++)
-                if ((nv15_vfc.v.fmt[s] & 15) == 2 && ((nv15_vfc.v.fmt[s] >> 4) & 15) && ((a0 + nv15_vfc.v.off[s]) & 3))
-                    return 0;
+        if (nv15_vfc.flt && (int) (a0 & 3) != nv15_vfc.fres)
+            return 0;
         if (nv15_rb_busy || nv15_rb_held)
             nv15_rb_touch(nv, a0 & m, (int) n, RMM_DEV_R);
         memcpy(v->raw, &nv->svga.vram[a0 & m], n);
@@ -8626,8 +9147,7 @@ nv15_3d_begin_end(nv15_t *nv, nv_3d_t *g, uint32_t prim)
                          "pixels %u\n", rt[0], rt[1], rt[2], rt[3], rt[4], C3D(g, NV_C3D_ZETA_OFFSET), g->draws,
                          g->pixels);
             {
-                /* the state methods that changed since the previous target, so a target switch shows what the
-                   driver sets with it; vertex data and matrices beyond 0x1000 are left out */
+                /* The state methods that changed since the previous target. */
                 static uint32_t prev_m[NV_C3D_TARGET_DIFF_WORDS];
                 int             n = 0;
 
@@ -8802,6 +9322,286 @@ nv15_3d_method(nv15_t *nv, int chid, uint32_t cls, uint32_t mthd, uint32_t data)
     return 1;
 }
 
+/* 3D front end, NV15_OPT 4194304: runs the Celsius and 2D engine methods the pusher queues. NOTES: 3D front end */
+#define NV_A3D_RING 65536 /* queued methods */
+#define NV_A3D_EVQ  256   /* RMM events from the front end waiting for the emulation thread */
+#define NV_A3D_END  0xffffffffu /* method of the pusher end mark */
+#define NV_A3D_SPIN_NS 200000 /* host ns the front end and a wait for it poll before sleeping on an event */
+
+/* One poll of a spin loop. */
+static void
+nv15_a3d_pause(void)
+{
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#endif
+}
+
+typedef struct {
+    uint32_t mthd, data, inst;
+    uint16_t chid, cls;
+    uint8_t  subc;
+} nv_a3d_ent_t;
+
+typedef struct {
+    const char *name;
+    uint32_t    a, b;
+} nv_a3d_ev_t;
+
+typedef struct {
+    nv15_t      *nv;
+    thread_t    *thread;
+    event_t     *wake, *idle;
+    int          run, sleeping, want_room;
+    uint64_t     head, tail;
+    uint64_t     pace_ns;
+    uint32_t     ev_head, ev_tail, ev_lost;
+    nv_a3d_ev_t  ev[NV_A3D_EVQ];
+    nv_a3d_ent_t q[NV_A3D_RING];
+} nv_a3d_t;
+
+static nv_a3d_t *nv15_a3d;
+static uint64_t  nv15_a3d_pwait_ns; /* host ns the pusher waited for the front end, left out of its pace charge */
+
+/* Methods queued and not yet run; 0 on the front end itself. */
+static int
+nv15_a3d_busy(void)
+{
+    return nv15_a3d && !nv15_on_a3d && __atomic_load_n(&nv15_a3d->tail, __ATOMIC_ACQUIRE) != nv15_a3d->head;
+}
+
+#ifdef USE_RMM
+static void
+nv15_a3d_event(const char *name, uint32_t a, uint32_t b)
+{
+    nv_a3d_t *q = nv15_a3d;
+    uint32_t  h;
+
+    if (!q)
+        return;
+    h = q->ev_head;
+    if (h - __atomic_load_n(&q->ev_tail, __ATOMIC_ACQUIRE) >= NV_A3D_EVQ) {
+        q->ev_lost++;
+        return;
+    }
+    q->ev[h & (NV_A3D_EVQ - 1)].name = name;
+    q->ev[h & (NV_A3D_EVQ - 1)].a    = a;
+    q->ev[h & (NV_A3D_EVQ - 1)].b    = b;
+    __atomic_store_n(&q->ev_head, h + 1, __ATOMIC_RELEASE);
+}
+#endif
+
+/* Raise the front end's queued RMM events; emulation thread. */
+static void
+nv15_a3d_ev_flush(void)
+{
+#ifdef USE_RMM
+    nv_a3d_t *q = nv15_a3d;
+    uint32_t  t, h;
+
+    if (!q || nv15_on_a3d)
+        return;
+    t = q->ev_tail;
+    h = __atomic_load_n(&q->ev_head, __ATOMIC_ACQUIRE);
+    for (; t != h; t++)
+        if (rmm_dev_armed)
+            rmm_dev_event(q->ev[t & (NV_A3D_EVQ - 1)].name, q->ev[t & (NV_A3D_EVQ - 1)].a,
+                          q->ev[t & (NV_A3D_EVQ - 1)].b);
+    __atomic_store_n(&q->ev_tail, t, __ATOMIC_RELEASE);
+#endif
+}
+
+/* Wait until the front end has run every queued method; any thread but the front end. */
+static void
+nv15_a3d_drain(int cause)
+{
+    nv_a3d_t *q = nv15_a3d;
+    uint64_t  t, t1;
+
+    if (!q || nv15_on_a3d)
+        return;
+    if (__atomic_load_n(&q->tail, __ATOMIC_ACQUIRE) != q->head) {
+        t = nv15_ns();
+        if (__atomic_exchange_n(&q->sleeping, 0, __ATOMIC_SEQ_CST))
+            thread_set_event(q->wake);
+        while (__atomic_load_n(&q->tail, __ATOMIC_ACQUIRE) != q->head && nv15_ns() - t < NV_A3D_SPIN_NS)
+            nv15_a3d_pause();
+        for (;;) {
+            thread_reset_event(q->idle);
+            if (__atomic_load_n(&q->tail, __ATOMIC_ACQUIRE) == q->head)
+                break;
+            thread_set_event(q->wake);
+            thread_wait_event(q->idle, 10);
+        }
+        t1 = nv15_ns();
+        nv15_perf.wait_ns[cause] += t1 - t;
+        nv15_perf.wait_n[cause]++;
+        if (q->nv->in_pusher)
+            nv15_a3d_pwait_ns += t1 - t;
+        nv15_tr_add(NV_TRL_EMU, NV_TRK_WAIT, cause, t, t1, 0, 0);
+    }
+}
+
+/* Queue one method, or the pusher end mark; waits while the ring is full. */
+static void
+nv15_a3d_put(int chid, int subc, uint32_t cls, uint32_t inst, uint32_t mthd, uint32_t data)
+{
+    nv_a3d_t     *q = nv15_a3d;
+    uint64_t      h = q->head;
+    nv_a3d_ent_t *e;
+
+    if (h - __atomic_load_n(&q->tail, __ATOMIC_ACQUIRE) >= NV_A3D_RING) {
+        uint64_t t = nv15_ns(), t1;
+
+        __atomic_store_n(&q->want_room, 1, __ATOMIC_SEQ_CST);
+        thread_set_event(q->wake);
+        for (;;) {
+            thread_reset_event(q->idle);
+            if (h - __atomic_load_n(&q->tail, __ATOMIC_ACQUIRE) < NV_A3D_RING)
+                break;
+            thread_wait_event(q->idle, 10);
+        }
+        __atomic_store_n(&q->want_room, 0, __ATOMIC_RELAXED);
+        t1 = nv15_ns();
+        nv15_perf.wait_ns[NV_RBW_A3D_OTHER] += t1 - t;
+        nv15_perf.wait_n[NV_RBW_A3D_OTHER]++;
+        if (q->nv->in_pusher)
+            nv15_a3d_pwait_ns += t1 - t;
+    }
+    e       = &q->q[h & (NV_A3D_RING - 1)];
+    e->mthd = mthd;
+    e->data = data;
+    e->inst = inst;
+    e->chid = (uint16_t) chid;
+    e->cls  = (uint16_t) cls;
+    e->subc = (uint8_t) subc;
+    __atomic_store_n(&q->head, h + 1, __ATOMIC_SEQ_CST);
+    /* only the first method after the front end went to sleep wakes it */
+    if (__atomic_exchange_n(&q->sleeping, 0, __ATOMIC_SEQ_CST))
+        thread_set_event(q->wake);
+}
+
+/* Does method mthd on subchannel subc go to the front end? */
+static int
+nv15_a3d_takes(nv15_t *nv, const nv_chan_t *ch, int subc, uint32_t mthd)
+{
+    uint32_t cls = ch->subc_class[subc];
+
+    if (mthd < NV_MTHD_CLASS_FIRST || !ch->subc_engine[subc] || !cls || cls == NV_CLS_M2MF || NV15_DEV_WATCHING
+        || (nv15_opt & NV_OPT_RING_YIELD) || mthd == NV_MTHD_NOTIFY || mthd == NV_MTHD_DMA_NOTIFY)
+        return 0;
+    if (!NV_CLS_IS_CELSIUS(cls))
+        return 1;
+    /* only the emulation thread sets and clears notify_pending */
+    if (nv->c3d.notify_pending || (mthd >= NV_MTHD_DMA_NOTIFY && mthd <= NV_C3D_DMA_ZETA))
+        return 0;
+    return nv15_c3d_is_known(mthd);
+}
+
+/* One queued method, as nv15_method runs an engine method past its notify and M2MF cases. */
+static void
+nv15_a3d_run(nv15_t *nv, const nv_a3d_ent_t *e)
+{
+    uint32_t cls = e->cls, mthd = e->mthd;
+
+    if (mthd == NV_A3D_END) {
+        nv15_rb_pusher_end(nv);
+        return;
+    }
+    nv->chan[e->chid].g2d.cur_inst = e->inst;
+    if (NV_CLS_IS_CELSIUS(cls)) {
+        nv15_3d_method(nv, e->chid, cls, mthd, e->data);
+        return;
+    }
+    if (nv15_rb_pending()
+        && !((nv15_opt & NV_OPT_RECT_RING)
+             && (cls == NV_CLS_SURF2D_NV04 || cls == NV_CLS_SURF2D || cls == NV_CLS_CLIP || cls == NV_CLS_RECT))
+        && !(nv15_opt & NV_OPT_METHOD_SCOPED)) {
+        nv15_rbm_cnt[cls & 0xff][0]++;
+        nv15_rb_flush(nv, NV_RBW_METHOD);
+    }
+    if (nv15_2d_method(nv, e->chid, cls, mthd, e->data))
+        return;
+    nv15_mthd_note(nv, e->chid, e->subc, cls, mthd, e->data, "not modelled");
+    RMM_DEV_EVENT("nv15.fifo.unmodelled", (cls << 16) | mthd, e->data);
+}
+
+static void
+nv15_a3d_thread(void *priv)
+{
+    nv_a3d_t *q = (nv_a3d_t *) priv;
+    nv15_t   *nv = q->nv;
+
+    nv15_on_a3d = 1;
+    for (;;) {
+        uint64_t h = __atomic_load_n(&q->head, __ATOMIC_ACQUIRE), t = q->tail, c = h - t, t0, t1;
+
+        if (t == h) {
+            thread_set_event(q->idle);
+            if (!__atomic_load_n(&q->run, __ATOMIC_ACQUIRE))
+                break;
+            t0 = nv15_ns();
+            while (__atomic_load_n(&q->head, __ATOMIC_ACQUIRE) == t && __atomic_load_n(&q->run, __ATOMIC_ACQUIRE)
+                   && nv15_ns() - t0 < NV_A3D_SPIN_NS)
+                nv15_a3d_pause();
+            if (__atomic_load_n(&q->head, __ATOMIC_ACQUIRE) != t)
+                continue;
+            thread_reset_event(q->wake);
+            __atomic_store_n(&q->sleeping, 1, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&q->head, __ATOMIC_SEQ_CST) == t && __atomic_load_n(&q->run, __ATOMIC_ACQUIRE))
+                thread_wait_event(q->wake, -1);
+            __atomic_store_n(&q->sleeping, 0, __ATOMIC_RELAXED);
+            continue;
+        }
+        t0 = nv15_ns();
+        for (; t != h; t++) {
+            nv15_a3d_run(nv, &q->q[t & (NV_A3D_RING - 1)]);
+            __atomic_store_n(&q->tail, t + 1, __ATOMIC_RELEASE);
+            if (!((t + 1) & 1023) && __atomic_load_n(&q->want_room, __ATOMIC_SEQ_CST))
+                thread_set_event(q->idle);
+        }
+        t1 = nv15_ns();
+        __atomic_fetch_add(&q->pace_ns, t1 - t0, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&nv15_a3d_busy_ns, t1 - t0, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&nv15_a3d_n, c, __ATOMIC_RELAXED);
+    }
+}
+
+static void
+nv15_a3d_init(nv15_t *nv)
+{
+    nv_a3d_t *q = (nv_a3d_t *) calloc(1, sizeof(nv_a3d_t));
+
+    if (!q)
+        return;
+    q->nv   = nv;
+    q->run  = 1;
+    q->wake = thread_create_event();
+    q->idle = thread_create_event();
+    memset(nv15_a3d_dmac, 0, sizeof(nv15_a3d_dmac));
+    nv15_a3d    = q;
+    nv15_a3d_on = 1;
+    q->thread   = thread_create_named(nv15_a3d_thread, q, "nv15_3d_front");
+}
+
+static void
+nv15_a3d_close(void)
+{
+    nv_a3d_t *q = nv15_a3d;
+
+    if (!q)
+        return;
+    nv15_a3d_drain(NV_RBW_A3D_OTHER);
+    __atomic_store_n(&q->run, 0, __ATOMIC_RELEASE);
+    thread_set_event(q->wake);
+    thread_wait(q->thread);
+    thread_destroy_event(q->wake);
+    thread_destroy_event(q->idle);
+    nv15_a3d    = NULL;
+    nv15_a3d_on = 0;
+    free(q);
+}
+
 /* Software method, engine 0 or unbound subchannel: parks in CACHE1 at GET, PULL0 bit 8, CACHE_ERROR.
    Driver runs it; nv15_sw_resume continues. */
 static void
@@ -8884,14 +9684,24 @@ nv15_method(nv15_t *nv, int chid, int subc, uint32_t mthd, uint32_t data)
 
     if (!nv->in_pusher)
         nv->dmac_epoch++;
-    /* non-3D methods flush render batches; NV15_OPT 32, 128, 262144 exempt some. NOTES: render workers */
+    if (nv15_a3d) {
+        if (nv15_a3d_takes(nv, ch, subc, mthd)) {
+            nv15_a3d_put(chid, subc, ch->subc_class[subc], ch->subc_inst[subc], mthd, data);
+            return;
+        }
+        nv15_a3d_drain(NV_RBW_A3D_METHOD);
+        nv15_a3d_ev_flush();
+    }
+    /* Non-3D methods flush render batches unless an NV15_OPT bit exempts them. NOTES: render workers */
     if (nv15_rb_pending()) {
         cls = ch->subc_class[subc];
         if ((mthd < NV_MTHD_CLASS_FIRST && !(nv15_opt & NV_OPT_FAST_LOW_METHODS))
             || (mthd >= NV_MTHD_CLASS_FIRST && !ch->subc_engine[subc] && !(nv15_opt & NV_OPT_FAST_SW_METHODS))
             || (mthd >= NV_MTHD_CLASS_FIRST && ch->subc_engine[subc] && !NV_CLS_IS_CELSIUS(cls)
                 && !((nv15_opt & NV_OPT_RECT_RING) && mthd != NV_MTHD_NOTIFY && mthd != NV_MTHD_DMA_NOTIFY
-                     && (cls == NV_CLS_SURF2D_NV04 || cls == NV_CLS_SURF2D || cls == NV_CLS_CLIP || cls == NV_CLS_RECT)))) {
+                     && (cls == NV_CLS_SURF2D_NV04 || cls == NV_CLS_SURF2D || cls == NV_CLS_CLIP || cls == NV_CLS_RECT))
+                && !((nv15_opt & NV_OPT_METHOD_SCOPED) && mthd != NV_MTHD_NOTIFY && mthd != NV_MTHD_DMA_NOTIFY
+                     && cls != NV_CLS_M2MF))) {
             nv15_rbm_cnt[cls & 0xff][mthd < NV_MTHD_CLASS_FIRST]++;
             nv15_rb_flush(nv, NV_RBW_METHOD);
         }
@@ -8955,6 +9765,10 @@ nv15_method(nv15_t *nv, int chid, int subc, uint32_t mthd, uint32_t data)
 
 #define NV_GPU_SLICE_NS 20000.0
 
+/* NV15_OPT 1048576: pushbuffer words between full-ring checks, and emulated us until the pusher retries */
+#define NV_RING_CHECK_EVERY 16
+#define NV_RING_RETRY_US    100.0
+
 /* A pusher run under gpu_pace yields after this much host time, so the guest and the rest of the machine run
    between slices of stub work */
 #define NV_PACE_RUN_NS 1000000
@@ -8997,8 +9811,31 @@ nv15_pace_add(nv15_t *nv, uint64_t host_ns)
 {
     host_ns += nv15_pace_wait_ns;
     nv15_pace_wait_ns = 0;
+    if (nv15_a3d) {
+        host_ns -= (nv15_a3d_pwait_ns < host_ns) ? nv15_a3d_pwait_ns : host_ns;
+        nv15_a3d_pwait_ns = 0;
+        host_ns += __atomic_exchange_n(&nv15_a3d->pace_ns, 0, __ATOMIC_RELAXED);
+    }
     nv->gpu_host_ns += host_ns;
     nv->gpu_owed_ns += (double) host_ns * (double) nv->gpu_pace / 100.0;
+}
+
+/* NV15_OPT 1048576: 1 and gpu_timer started when a submit would block on a full ring. NOTES: render workers */
+static int
+nv15_rb_ring_yield(nv15_t *nv)
+{
+    nv_rb_t *rb = nv15_rb;
+
+    if (!(nv15_opt & NV_OPT_RING_YIELD) || !rb || (!rb->ncmd && !rb->ngeo && !rb->nrec && !rb->nrect)
+        || rb->posted - rb->reaped < (uint64_t) rb->depth)
+        return 0;
+    nv15_rb_reap(nv, rb->posted);
+    if (rb->posted - rb->reaped < (uint64_t) rb->depth)
+        return 0;
+    nv->gpu_busy = 1;
+    timer_on_auto(&nv->gpu_timer, NV_RING_RETRY_US);
+    nv15_perf.ring_yield_n++;
+    return 1;
 }
 
 /* Returns 1 and starts gpu_timer once a slice is owed. */
@@ -9089,7 +9926,8 @@ nv15_pb_word(nv15_t *nv, nv_pbrun_t *r, uint32_t inst, uint32_t get, uint32_t pu
         else {
             if ((a & 3) || (a & m) + 4 * n > nv->vram_size)
                 return 0;
-            if (nv15_rb_busy || nv15_rb_held)
+            /* batches from the 3D front end never draw into a pushbuffer */
+            if ((nv15_rb_busy || nv15_rb_held) && !nv15_a3d_busy())
                 nv15_rb_touch(nv, a & m, (int) (4 * n), RMM_DEV_R);
             memcpy(r->buf, &nv->svga.vram[a & m], 4 * n);
         }
@@ -9099,6 +9937,26 @@ nv15_pb_word(nv15_t *nv, nv_pbrun_t *r, uint32_t inst, uint32_t get, uint32_t pu
         r->ep   = nv15_pb_gen;
     }
     *w = r->buf[0];
+    return 1;
+}
+
+/* ELEMENT_U16 and ELEMENT_U32 words of the 3D object; returns 0 for nv15_method. */
+static int
+nv15_3d_element_fast(nv15_t *nv, nv_chan_t *ch, int chid, int subc, uint32_t mthd, uint32_t w)
+{
+    nv_3d_t *g = &nv->c3d;
+
+    if (mthd < NV_C3D_ELEMENT_U16 || mthd >= NV_C3D_BEGIN_END || !ch->subc_engine[subc]
+        || !NV_CLS_IS_CELSIUS(ch->subc_class[subc]) || g->chid != chid || g->notify_pending)
+        return 0;
+    ch->g2d.cur_inst = ch->subc_inst[subc];
+    if (!g->prim)
+        return 1;
+    if (mthd < NV_C3D_ELEMENT_U32) {
+        nv15_3d_vtxbuf_vertex(nv, g, w & 0xffff);
+        nv15_3d_vtxbuf_vertex(nv, g, w >> 16);
+    } else
+        nv15_3d_vtxbuf_vertex(nv, g, w);
     return 1;
 }
 
@@ -9112,9 +9970,13 @@ nv15_pusher(nv15_t *nv, int chid)
     nv_pbrun_t run;
     uint64_t   t0 = 0, tn;
 
+    uint64_t   tp;
+
     if (nv->in_pusher || nv->sw_stall || nv->gpu_busy)
         return;
     nv->in_pusher = 1;
+    tp            = nv15_ns();
+    nv15_a3d_ev_flush();
     if (nv->gpu_pace) {
         t0                  = plat_get_ns();
         nv15_pace_in_pusher = 1;
@@ -9123,6 +9985,8 @@ nv15_pusher(nv15_t *nv, int chid)
     run.n = 0;
     while (!nv->sw_stall && ch->get != ch->put && guard++ < NV_PUSHER_GUARD) {
         if (nv15_gpu_charge(nv))
+            break;
+        if ((guard & (NV_RING_CHECK_EVERY - 1)) == 1 && nv15_rb_ring_yield(nv))
             break;
         /* gpu_pace: yield once a run has taken NV_PACE_RUN_NS of host time */
         if (t0 && !(guard & (NV_PACE_CHECK_EVERY - 1)) && (tn = plat_get_ns()) - t0 >= NV_PACE_RUN_NS) {
@@ -9139,7 +10003,8 @@ nv15_pusher(nv15_t *nv, int chid)
         }
         ch->get += 4;
         if (ch->dcount) {
-            nv15_method(nv, chid, ch->subc, ch->mthd, w);
+            if (nv15_a3d || !nv15_3d_element_fast(nv, ch, chid, ch->subc, ch->mthd, w))
+                nv15_method(nv, chid, ch->subc, ch->mthd, w);
             if (!ch->nonincr)
                 ch->mthd += 4;
             ch->dcount--;
@@ -9168,12 +10033,20 @@ nv15_pusher(nv15_t *nv, int chid)
             break;
         }
     }
-    nv15_rb_pusher_end(nv);
+    if (nv15_a3d_busy())
+        nv15_a3d_put(0, 0, 0, 0, NV_A3D_END, 0);
+    else
+        nv15_rb_pusher_end(nv);
     if (t0) {
         nv15_pace_add(nv, plat_get_ns() - t0);
         nv15_pace_in_pusher = 0;
         nv15_gpu_wait_owed(nv);
     }
+    tn = nv15_ns();
+    nv15_perf.pusher_ns += tn - tp;
+    nv15_perf.pusher_n++;
+    if (tn - tp >= NV_TR_PUSHER_MIN)
+        nv15_tr_add(NV_TRL_EMU, NV_TRK_PUSHER, 0, tp, tn, (uint32_t) guard, 0);
     nv->in_pusher = 0;
 }
 
@@ -9293,6 +10166,8 @@ nv15_reg_read(nv15_t *nv, uint32_t a)
         return nv15_vram_l(nv, nv15_ramin_vram(nv, a - NV_PRAMIN_BASE));
     if (a >= NV_PBUS_PCI_BASE && a < NV_PBUS_PCI_END)
         return *(uint32_t *) &nv->pci_regs[a & 0xfc];
+    if (a != NV_PTIMER_TIME_0 && a != NV_PTIMER_TIME_1 && a != NV_PMC_INTR_0)
+        nv15_a3d_drain(NV_RBW_A3D_REG);
     if (a >= NV_USER_BASE)
         return nv15_user_read(nv, a);
     {
@@ -9351,6 +10226,11 @@ nv15_crtc_flip(nv15_t *nv, uint32_t val, int now)
 {
     uint32_t a = NV_PCRTC_START;
 
+    if (nv15_tr_on > 0) {
+        uint64_t t = nv15_ns();
+
+        nv15_tr_add(NV_TRL_EMU, NV_TRK_FLIP, 0, t, t, val, nv->c3d.draws);
+    }
     {
         /* flip timing probe: beam position at start write */
         static uint32_t flips;
@@ -9386,6 +10266,9 @@ nv15_reg_write(nv15_t *nv, uint32_t a, uint32_t val)
         nv15_vram_set_l(nv, nv15_ramin_vram(nv, a - NV_PRAMIN_BASE), val);
         return;
     }
+    /* a PUT write runs the pusher, which queues 3D methods behind the queued ones */
+    if (a < NV_USER_BASE || (a & NV_USER_OFF_MASK) != NV_USER_DMA_PUT)
+        nv15_a3d_drain(NV_RBW_A3D_REG);
     if (a >= NV_PBUS_PCI_BASE && a < NV_PBUS_PCI_END) {
         for (int i = 0; i < 4; i++)
             nv15_pci_write_reg(nv, (a & 0xfc) + i, (val >> (i * 8)) & 0xff);
@@ -9930,6 +10813,26 @@ nv15_rmm_crtc_poke(void *priv, uint32_t off, uint32_t val, UNUSED(int len))
     nv->svga.crtcreg = idx;
 }
 
+/* Perf RMM space: the timing text, rebuilt when a read starts at offset 0; any write resets the timing. */
+static char nv15_perf_buf[NV_PERF_TEXT_MAX];
+
+static uint32_t
+nv15_rmm_perf_peek(UNUSED(void *priv), uint32_t off, UNUSED(int len))
+{
+    if (!off) {
+        memset(nv15_perf_buf, 0, sizeof(nv15_perf_buf));
+        nv15_perf_text(nv15_perf_buf, sizeof(nv15_perf_buf));
+        nv15_tr_write();
+    }
+    return (uint8_t) nv15_perf_buf[off];
+}
+
+static void
+nv15_rmm_perf_poke(UNUSED(void *priv), UNUSED(uint32_t off), UNUSED(uint32_t val), UNUSED(int len))
+{
+    nv15_perf_reset();
+}
+
 /* Register RMM device spaces. */
 static void
 nv15_rmm_register(nv15_t *nv)
@@ -9943,6 +10846,11 @@ nv15_rmm_register(nv15_t *nv)
                                        "instance memory, the last 1 MB of VRAM, as BAR0 700000 maps it");
     nv->rmm_crtc   = rmm_dev_space_add("nv15.crtc", 256, 1, nv15_rmm_crtc_peek, nv15_rmm_crtc_poke, nv,
                                        "CRTC registers 00-FF; a write goes through the ports, CR1F locks apply");
+    nv->rmm_perf   = rmm_dev_space_add("nv15.perf", NV_PERF_TEXT_MAX, 1, nv15_rmm_perf_peek, nv15_rmm_perf_poke, nv,
+                                       "host timing since the last reset as key=value text, NUL padded: the "
+                                       "emulation thread blocked by wait cause, merging and in the pusher, render "
+                                       "worker idle time, GPU dispatch submit to done and device time; read from "
+                                       "offset 0, write any byte to reset");
     rmm_dev_event_declare("nv15.fifo.unmodelled", "a method with no model: a = class << 16 | method, b = data");
     rmm_dev_event_declare("nv15.dma.limit", "a DMA object accessed past its limit: a = instance, b = offset");
     rmm_dev_event_declare("nv15.crtc.read", "a guest read of an extended CRTC register, CR40 and up, which the stub "
@@ -9963,6 +10871,7 @@ nv15_rmm_unregister(nv15_t *nv)
     rmm_dev_space_remove(nv->rmm_vram);
     rmm_dev_space_remove(nv->rmm_pramin);
     rmm_dev_space_remove(nv->rmm_crtc);
+    rmm_dev_space_remove(nv->rmm_perf);
 }
 #endif
 
@@ -9994,6 +10903,7 @@ nv15_init(const device_t *info)
 
     video_inform(VIDEO_FLAG_TYPE_SPECIAL, &timing_nv15_agp);
     svga_init(info, &nv->svga, nv, nv->vram_size, nv15_recalctimings, nv15_in, nv15_out, NULL, NULL);
+    svga_scanout_async(&nv->svga);
     nv->svga.decode_mask = nv->vram_size - 1;
     nv->svga.vblank_start = nv15_vblank_start;
     timer_add(&nv->ptimer_alarm, nv15_alarm_fire, nv, 0);
@@ -10010,6 +10920,9 @@ nv15_init(const device_t *info)
         nv15_opt |= NV_OPT_DEEP_BATCHES | NV_OPT_RECT_RING;
     nv15_rb_init(nv, (nv15_jit_mode == NV_JIT_VERIFY) ? 1 : device_get_config_int("render_threads"),
                  device_get_config_int("render_verify"));
+    if ((nv15_opt & NV_OPT_ASYNC_3D) && nv15_rb && nv15_jit_mode != NV_JIT_VERIFY)
+        nv15_a3d_init(nv);
+    nv15_perf_reset();
     if (nv15_opt)
         nv15_logline("NV15_OPT %#x\n", nv15_opt);
 
@@ -10032,7 +10945,7 @@ nv15_init(const device_t *info)
     nv->i2c[1] = i2c_gpio_init("i2c_nv15_tv");
     nv->i2c[2] = i2c_gpio_init("i2c_nv15_2");
 
-    nv->rmm_bar0 = nv->rmm_vram = nv->rmm_pramin = nv->rmm_crtc = -1;
+    nv->rmm_bar0 = nv->rmm_vram = nv->rmm_pramin = nv->rmm_crtc = nv->rmm_perf = -1;
 #ifdef USE_RMM
     nv15_rmm_register(nv);
 #endif
@@ -10092,6 +11005,7 @@ nv15_close(void *priv)
     nv15_t *nv = (nv15_t *) priv;
 
     nv15_rb_flush(nv, NV_RBW_DEVICE);
+    nv15_a3d_close();
     nv15_rb_close();
     nv15_gpu_close(nv15_gpu, &nv->svga.vram, nv->vram_size);
     nv15_gpu = NULL;
@@ -10282,6 +11196,8 @@ nv15_rmm_snap(rmm_snap_t *s, void *priv)
     nv15_t *nv   = (nv15_t *) priv;
     svga_t *svga = &nv->svga;
 
+    svga_scanout_drain(svga);
+    nv15_a3d_drain(NV_RBW_DEVICE);
     nv15_rb_quiesce();
     /* restore replaces batch merge targets and held batch draws */
     if (rmm_snap_restoring(s) && nv15_rb) {
@@ -10317,8 +11233,13 @@ nv15_rmm_snap(rmm_snap_t *s, void *priv)
     rmm_snap_data(s);
     rmm_snap_raw(s, svga->vram, nv->vram_size);
     if (rmm_snap_restoring(s)) {
+        memset(nv15_a3d_dmac, 0, sizeof(nv15_a3d_dmac));
         nv->dmac_epoch++;
         nv15_pb_gen++;
+        /* the restored epoch may repeat one these caches saw */
+        memset(nv15_dmal, 0, sizeof(nv15_dmal));
+        nv15_vbpage.valid = 0;
+        nv15_rbgap.valid  = 0;
         memset(svga->changedvram, changeframecount, (nv->vram_size >> NV_VRAM_PAGE_SHIFT) + 1);
         svga->fullchange = changeframecount;
         nv15_update_mappings(nv);
