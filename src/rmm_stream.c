@@ -191,7 +191,7 @@ rs_listen_thread(void *priv)
             continue;
         }
         if (!rmm_peer_allowed(ntohl(addr.sin_addr.s_addr))) {
-            pclog("RMM stream: refused a client outside the allowed network\n");
+            always_log("RMM stream: refused a client outside the allowed network\n");
             rs_closesocket(s);
             continue;
         }
@@ -227,14 +227,14 @@ rs_listen_thread(void *priv)
             if (rs_send_all(s, (const uint8_t *) hello, sizeof(hello) - 1)) {
                 clients[slot].sock = s;
                 nclients++;
-                pclog("RMM stream: client connected, %d now\n", nclients);
+                always_log("RMM stream: client connected, %d now\n", nclients);
                 s = RS_BAD_SOCKET;
             }
         }
         thread_release_mutex(lock);
         if (s != RS_BAD_SOCKET) {
             if (slot < 0)
-                pclog("RMM stream: refused a client, %d viewers at most\n", RMM_STREAM_CLIENTS_MAX);
+                always_log("RMM stream: refused a client, %d viewers at most\n", RMM_STREAM_CLIENTS_MAX);
             rs_closesocket(s);
         }
     }
@@ -376,7 +376,7 @@ rs_send_thread(void *priv)
             if (!rs_send_all(cl->sock, z, RMM_STREAM_HDR + zn)) {
                 rs_close_client(cl);
                 nclients--;
-                pclog("RMM stream: client gone, %d left\n", nclients);
+                always_log("RMM stream: client gone, %d left\n", nclients);
                 continue;
             }
             if ((cl->prev_w * cl->prev_h) != (w * h) || !cl->prev) {
@@ -469,7 +469,7 @@ rmm_stream_start(int port, int fps, char *err)
     running  = 1;
     thread_create(rs_listen_thread, NULL);
     thread_create(rs_send_thread, NULL);
-    pclog("RMM stream: listening on port %d, %d fps at most\n", port, fps);
+    always_log("RMM stream: listening on port %d, %d fps at most\n", port, fps);
     return 0;
 }
 
@@ -492,7 +492,7 @@ rmm_stream_stop(void)
     nclients = 0;
     port_now = 0;
     thread_release_mutex(lock);
-    pclog("RMM stream: stopped\n");
+    always_log("RMM stream: stopped\n");
 }
 
 void

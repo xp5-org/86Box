@@ -123,6 +123,8 @@ static int            pause_auto    = 0; /* from pause-on-connect, not the clien
 static int            json_seen     = 0; /* this client has sent a JSON-RPC line */
 static int            quitting      = 0; /* machine.quit answered; power off after the reply */
 
+/* Listen, client and stream viewer lines go through always_log: a Release build compiles pclog
+   out, and launchers read 86box.log to tell whether a client got in. */
 #ifdef ENABLE_RMM_LOG
 int rmm_do_log = ENABLE_RMM_LOG;
 
@@ -6830,11 +6832,11 @@ rmm_server_thread(UNUSED(void *priv))
         }
 
         if (!rmm_client_allowed(ntohl(addr.sin_addr.s_addr))) {
-            pclog("RMM: refused client %u.%u.%u.%u (not in the allowed network)\n",
-                  (unsigned) (ntohl(addr.sin_addr.s_addr) >> 24) & 0xFF,
-                  (unsigned) (ntohl(addr.sin_addr.s_addr) >> 16) & 0xFF,
-                  (unsigned) (ntohl(addr.sin_addr.s_addr) >> 8) & 0xFF,
-                  (unsigned) ntohl(addr.sin_addr.s_addr) & 0xFF);
+            always_log("RMM: refused client %u.%u.%u.%u (not in the allowed network)\n",
+                       (unsigned) (ntohl(addr.sin_addr.s_addr) >> 24) & 0xFF,
+                       (unsigned) (ntohl(addr.sin_addr.s_addr) >> 16) & 0xFF,
+                       (unsigned) (ntohl(addr.sin_addr.s_addr) >> 8) & 0xFF,
+                       (unsigned) ntohl(addr.sin_addr.s_addr) & 0xFF);
             rmm_closesocket(sock);
             continue;
         }
@@ -6858,9 +6860,9 @@ rmm_server_thread(UNUSED(void *priv))
         }
 #endif
         client_socket = sock;
-        pclog("RMM: client connected\n");
+        always_log("RMM: client connected\n");
         rmm_client_session();
-        pclog("RMM: client disconnected\n");
+        always_log("RMM: client disconnected\n");
         client_socket = RMM_BAD_SOCKET;
         rmm_closesocket(sock);
     }
@@ -6878,7 +6880,7 @@ rmm_init(void)
         char why[128];
 
         if (rmm_stream_start(rmm_stream_port_cmdline, 0, why) != 0) {
-            pclog("RMM stream: %s\n", why);
+            always_log("RMM stream: %s\n", why);
             fprintf(stderr, "RMM stream: %s\n", why);
         }
     }
@@ -6893,7 +6895,7 @@ rmm_init(void)
 #endif
 
     if ((listen_socket = socket(AF_INET, SOCK_STREAM, 0)) == RMM_BAD_SOCKET) {
-        pclog("RMM: failed to create socket\n");
+        always_log("RMM: failed to create socket\n");
         return;
     }
 #ifdef _WIN32
@@ -6909,7 +6911,7 @@ rmm_init(void)
         if (rmm_parse_ipv4(rmm_listen_addr, &listen_ip))
             listen_s = rmm_listen_addr;
         else {
-            pclog("RMM: bad listen address '%s', using 127.0.0.1\n", rmm_listen_addr);
+            always_log("RMM: bad listen address '%s', using 127.0.0.1\n", rmm_listen_addr);
             listen_ip = INADDR_LOOPBACK;
         }
     }
@@ -6919,8 +6921,8 @@ rmm_init(void)
         .sin_port   = htons(port)
     };
     if (bind(listen_socket, (struct sockaddr *) &bind_addr, sizeof(bind_addr)) != 0) {
-        pclog("RMM: failed to bind %s:%d\n", listen_s, port);
-        /* pclog is silent without a log file; launchers also see stderr */
+        always_log("RMM: failed to bind %s:%d\n", listen_s, port);
+        /* the log is silent without a log file; launchers also see stderr */
         fprintf(stderr, "RMM: failed to bind %s:%d\n", listen_s, port);
         rmm_closesocket(listen_socket);
         listen_socket = RMM_BAD_SOCKET;
@@ -6930,7 +6932,7 @@ rmm_init(void)
     rmm_pending_reset_apply_lock = thread_create_mutex();
     video_rmm_capture_init();
     rmm_running = 1;
-    pclog("RMM: listening on %s:%d (pause on connect: %s, sticky pause: %s)\n", listen_s, port,
+    always_log("RMM: listening on %s:%d (pause on connect: %s, sticky pause: %s)\n", listen_s, port,
           (rmm_pause_on_connect && !rmm_port_cmdline) ? "yes" : "no", rmm_sticky_pause ? "yes" : "no");
     thread_create(rmm_server_thread, NULL);
 }
