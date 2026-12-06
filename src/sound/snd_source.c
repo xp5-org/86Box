@@ -833,3 +833,58 @@ sound_source_save_gains(void)
 
     sound_stream_extra_save_gains();
 }
+
+#ifdef USE_RMM
+#    include <86box/rmm_snap.h>
+
+void
+sound_source_rmm_snap(rmm_snap_t *s)
+{
+    uint32_t count = 0;
+    uint32_t saved;
+
+    for (const sound_source_t *src = first_sound_source; src != NULL; src = src->next)
+        count++;
+    saved = count;
+    rmm_snap_local(s, NULL);
+    rmm_snap_data(s);
+    RMM_SNAP_VAR(s, saved);
+    if (rmm_snap_restoring(s) && (saved != count)) {
+        rmm_snap_fail(s);
+        return;
+    }
+
+    for (sound_source_t *src = first_sound_source; src != NULL; src = src->next) {
+        void           *stream = src->src;
+        int32_t        *buf    = src->buf;
+        int16_t        *buf16  = src->buf16;
+        const int       rate   = src->sample_rate;
+        const int       size   = src->buffer_size;
+        const int       gain   = src->gain;
+        sound_source_t *prev   = src->prev;
+        sound_source_t *next   = src->next;
+
+        rmm_snap_raw(s, src, sizeof(sound_source_t));
+        if (!rmm_snap_restoring(s))
+            continue;
+
+        src->src   = stream;
+        src->buf   = buf;
+        src->buf16 = buf16;
+        src->gain  = gain;
+        src->prev  = prev;
+        src->next  = next;
+
+        if ((src->buffer_size != size) || (src->sample_rate != rate)) {
+            src->src = NULL;
+            sound_backend_close_source(stream);
+            if (src->buffer_size != size) {
+                free(src->buf16);
+                free(src->buf);
+                sound_source_alloc_buffers(src);
+            }
+            sound_source_do_init(src);
+        }
+    }
+}
+#endif

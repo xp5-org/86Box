@@ -33,6 +33,7 @@ typedef SOCKET rmm_socket_t;
 #    include <unistd.h>
 #    include <arpa/inet.h>
 #    include <netinet/in.h>
+#    include <netinet/tcp.h>
 #    include <sys/socket.h>
 #    include <sys/select.h>
 #    include <errno.h>
@@ -83,12 +84,14 @@ typedef int rmm_socket_t;
 #include <cJSON.h>
 
 #define RMM_VERSION  "0.1"
-/* Wire protocol, negotiated by rpc.hello. Bump RMM_PROTOCOL when methods or events are
-   added; raise RMM_PROTOCOL_MIN only when an older client can no longer work. */
 #define RMM_PROTOCOL     2
 #define RMM_PROTOCOL_MIN 1
 #define RMM_LINE_MAX 16384
-#define RMM_MEM_MAX  4096
+#define RMM_MEM_MAX  65536
+#define RMM_TEXT_MEM_MAX 4096
+#define RMM_XACT_MAX (8 << 20)
+#define RMM_REQ_MAX   (RMM_XACT_MAX * 2 + 65536)
+#define RMM_REQ_START 65536
 
 /* Application error codes, shared with the JSON-RPC dialect. */
 #define RMM_E_NOT_PAUSED 1
@@ -393,7 +396,7 @@ rmm_cmd_mem(char *args)
     char    *end;
     uint32_t addr;
     long     len;
-    char     hex[RMM_MEM_MAX * 2 + 1];
+    char     hex[RMM_TEXT_MEM_MAX * 2 + 1];
 
     if (!dopause) {
         rmm_send("ERR %d not paused", RMM_E_NOT_PAUSED);
@@ -405,8 +408,8 @@ rmm_cmd_mem(char *args)
     }
     addr = (uint32_t) strtoul(args, &end, 16);
     len  = strtol(end, NULL, 0);
-    if ((len <= 0) || (len > RMM_MEM_MAX)) {
-        rmm_send("ERR len must be 1..%d", RMM_MEM_MAX);
+    if ((len <= 0) || (len > RMM_TEXT_MEM_MAX)) {
+        rmm_send("ERR len must be 1..%d", RMM_TEXT_MEM_MAX);
         return;
     }
     for (long i = 0; i < len; i++)
@@ -459,7 +462,7 @@ rmm_cmd_memw(char *args)
     uint32_t addr;
     int      raw = 0;
     int      len;
-    uint8_t  data[RMM_MEM_MAX];
+    uint8_t  data[RMM_TEXT_MEM_MAX];
     int      took = 0;
     int      first_bad = -1;
 
@@ -489,8 +492,8 @@ rmm_cmd_memw(char *args)
             rmm_send("ERR hex data must be whole bytes");
             return;
         }
-        if (len >= RMM_MEM_MAX) {
-            rmm_send("ERR at most %d bytes per call", RMM_MEM_MAX);
+        if (len >= RMM_TEXT_MEM_MAX) {
+            rmm_send("ERR at most %d bytes per call", RMM_TEXT_MEM_MAX);
             return;
         }
         data[len] = (uint8_t) ((hi << 4) | lo);
@@ -5472,6 +5475,378 @@ rpc_snapshot_writer(cJSON *params, rmm_rpc_err_t *err)
 }
 
 static cJSON *rpc_discover(cJSON *params, rmm_rpc_err_t *err);
+/* -- mem.xact {writes?, wait?, reads?, enc?, timeout_ms?} ------------------------
+  data is hex or base64 with enc b64S */
+
+#define RMM_XACT_ITEMS 16
+
+typedef struct {
+    int      lin;
+    uint32_t addr;
+    uint32_t len;
+    uint8_t *data;
+    int      cap;     /* read: 0 none, 1 len_addr, 2 len_lin */
+    uint32_t cap_at;
+} rmm_xitem_t;
+
+typedef struct {
+    rmm_xitem_t w[RMM_XACT_ITEMS];
+    rmm_xitem_t r[RMM_XACT_ITEMS];
+    int         nw;
+    int         nr;
+    int         wait;
+    int         wait_lin;
+    uint32_t    wait_addr;
+    uint32_t    wait_eq;
+    int         phase;     /* 0 apply the writes, 1 look */
+    int         met;
+    int         bad;       /* -1, or the item whose page is not present */
+    uint32_t    bad_addr;
+    uint32_t    value;
+} rmm_xact_t;
+
+static int64_t
+rmm_xact_phys(int lin, uint32_t a)
+{
+    return lin ? rmm_lin_to_phys(a) : (int64_t) a;
+}
+
+/* Calls fn on each physically contiguous piece of the item's range; 0 at the first page not present. */
+static int
+rmm_xact_span(const rmm_xitem_t *it, uint32_t len, uint32_t *bad, void (*fn)(uint32_t phys, uint8_t *p, uint32_t n))
+{
+    for (uint32_t off = 0; off < len;) {
+        const uint32_t a = it->addr + off;
+        uint32_t       k = 0x1000 - (a & 0xfff);
+        const int64_t  p = rmm_xact_phys(it->lin, a);
+
+        if (k > len - off)
+            k = len - off;
+        if (p < 0) {
+            *bad = a;
+            return 0;
+        }
+        if (fn)
+            fn((uint32_t) p, it->data + off, k);
+        off += k;
+    }
+    return 1;
+}
+
+static void
+rmm_xact_put(uint32_t phys, uint8_t *p, uint32_t n)
+{
+    for (uint32_t i = 0; i < n; i++)
+        mem_rmm_writeb_phys(phys + i, p[i]);
+    mem_invalidate_range(phys, phys + n - 1);
+}
+
+static void
+rmm_xact_get(uint32_t phys, uint8_t *p, uint32_t n)
+{
+    for (uint32_t i = 0; i < n; i++)
+        p[i] = mem_rmm_readb_phys(phys + i);
+}
+
+static uint32_t
+rmm_xact_u32(int lin, uint32_t a, int *ok)
+{
+    uint32_t v = 0;
+
+    for (int i = 0; i < 4; i++) {
+        const int64_t p = rmm_xact_phys(lin, a + i);
+
+        if (p < 0) {
+            *ok = 0;
+            return 0;
+        }
+        v |= (uint32_t) mem_rmm_readb_phys((uint32_t) p) << (8 * i);
+    }
+    *ok = 1;
+    return v;
+}
+
+/* Runs on the CPU thread at a safe point, or inline when there is none. */
+static void
+rmm_xact_step(void *arg)
+{
+    rmm_xact_t *x = (rmm_xact_t *) arg;
+    int         ok;
+
+    if (x->phase == 0) {
+        for (int i = 0; i < x->nw; i++)
+            if (!rmm_xact_span(&x->w[i], x->w[i].len, &x->bad_addr, NULL)) {
+                x->bad = i;
+                return;
+            }
+        for (int i = 0; i < x->nw; i++)
+            rmm_xact_span(&x->w[i], x->w[i].len, &x->bad_addr, rmm_xact_put);
+        x->phase = 1;
+    }
+    if (x->wait) {
+        x->value = rmm_xact_u32(x->wait_lin, x->wait_addr, &ok);
+        if (!ok || (x->value != x->wait_eq))
+            return;
+    }
+    for (int i = 0; i < x->nr; i++) {
+        rmm_xitem_t *it = &x->r[i];
+
+        if (it->cap) {
+            const uint32_t n = rmm_xact_u32(it->cap == 2, it->cap_at, &ok);
+
+            if (ok && (n < it->len))
+                it->len = n;
+        }
+        if (!rmm_xact_span(it, it->len, &x->bad_addr, rmm_xact_get)) {
+            x->bad = x->nw + i;
+            return;
+        }
+    }
+    x->met = 1;
+}
+
+static int
+rmm_b64val(int ch)
+{
+    if ((ch >= 'A') && (ch <= 'Z'))
+        return ch - 'A';
+    if ((ch >= 'a') && (ch <= 'z'))
+        return ch - 'a' + 26;
+    if ((ch >= '0') && (ch <= '9'))
+        return ch - '0' + 52;
+    if (ch == '+')
+        return 62;
+    if (ch == '/')
+        return 63;
+    return -1;
+}
+
+/* Decodes hex or base64 text into a new buffer; NULL when it is not valid or is empty. */
+static uint8_t *
+rmm_xact_decode(const char *t, int b64, uint32_t *len)
+{
+    const size_t n = strlen(t);
+    uint8_t     *out;
+    uint32_t     o = 0;
+
+    if (!b64) {
+        if (!n || (n & 1))
+            return NULL;
+        if (!(out = malloc(n / 2)))
+            return NULL;
+        for (size_t i = 0; i < n; i += 2) {
+            const int hi = rmm_hexval(t[i]);
+            const int lo = rmm_hexval(t[i + 1]);
+
+            if ((hi < 0) || (lo < 0)) {
+                free(out);
+                return NULL;
+            }
+            out[o++] = (uint8_t) ((hi << 4) | lo);
+        }
+    } else {
+        uint32_t acc  = 0;
+        int      bits = 0;
+
+        if (!n || (n & 3))
+            return NULL;
+        if (!(out = malloc((n / 4) * 3)))
+            return NULL;
+        for (size_t i = 0; i < n; i++) {
+            int v;
+
+            if (t[i] == '=') {
+                if ((i < n - 2) || ((i == n - 2) && (t[n - 1] != '=')))
+                    break;
+                continue;
+            }
+            if ((v = rmm_b64val(t[i])) < 0) {
+                free(out);
+                return NULL;
+            }
+            acc = (acc << 6) | (uint32_t) v;
+            bits += 6;
+            if (bits >= 8) {
+                bits -= 8;
+                out[o++] = (uint8_t) (acc >> bits);
+            }
+        }
+        if (!o) {
+            free(out);
+            return NULL;
+        }
+    }
+    *len = o;
+    return out;
+}
+
+/* "addr" or "lin" of an item object into *lin and *a. */
+static int
+rmm_xact_where(cJSON *o, const char *phys_key, const char *lin_key, int *lin, uint32_t *a, rmm_rpc_err_t *err)
+{
+    const int has_p = cJSON_GetObjectItemCaseSensitive(o, phys_key) != NULL;
+    const int has_l = cJSON_GetObjectItemCaseSensitive(o, lin_key) != NULL;
+
+    if (has_p == has_l) {
+        rpc_fail(err, RPC_INVALID_PARAMS, "each item needs exactly one of '%s' and '%s'", phys_key, lin_key);
+        return 0;
+    }
+    *lin = has_l;
+    return rpc_uint(o, has_l ? lin_key : phys_key, 4294967295.0, a, 1, err);
+}
+
+static void
+rmm_xact_free(rmm_xact_t *x)
+{
+    for (int i = 0; i < x->nw; i++)
+        free(x->w[i].data);
+    for (int i = 0; i < x->nr; i++)
+        free(x->r[i].data);
+    free(x);
+}
+
+static cJSON *
+rpc_mem_xact(cJSON *params, rmm_rpc_err_t *err)
+{
+    cJSON      *writes = cJSON_GetObjectItemCaseSensitive(params, "writes");
+    cJSON      *reads  = cJSON_GetObjectItemCaseSensitive(params, "reads");
+    cJSON      *wait   = cJSON_GetObjectItemCaseSensitive(params, "wait");
+    const char *enc    = NULL;
+    uint32_t    timeout_ms = 20000;
+    uint64_t    total = 0;
+    uint64_t    t0;
+    int         b64, looks = 0;
+    rmm_xact_t *x;
+    cJSON      *reply, *arr, *it;
+
+    if (!rpc_opt_string(params, "enc", &enc, err) || !rpc_uint(params, "timeout_ms", 600000.0, &timeout_ms, 0, err))
+        return NULL;
+    b64 = enc && !strcmp(enc, "b64");
+    if (enc && !b64 && strcmp(enc, "hex"))
+        return rpc_fail(err, RPC_INVALID_PARAMS, "'enc' must be hex or b64");
+    if ((writes && !cJSON_IsArray(writes)) || (reads && !cJSON_IsArray(reads)) || (wait && !cJSON_IsObject(wait)))
+        return rpc_fail(err, RPC_INVALID_PARAMS, "'writes' and 'reads' are arrays, 'wait' an object");
+    if ((cJSON_GetArraySize(writes) > RMM_XACT_ITEMS) || (cJSON_GetArraySize(reads) > RMM_XACT_ITEMS))
+        return rpc_fail(err, RPC_INVALID_PARAMS, "at most %d writes and %d reads", RMM_XACT_ITEMS, RMM_XACT_ITEMS);
+    if (!(x = calloc(1, sizeof(rmm_xact_t))))
+        return rpc_fail(err, -32603, "out of memory");
+    x->bad = -1;
+
+    cJSON_ArrayForEach(it, writes) {
+        rmm_xitem_t *w = &x->w[x->nw];
+        const char  *t;
+
+        if (!cJSON_IsObject(it) || !rmm_xact_where(it, "addr", "lin", &w->lin, &w->addr, err) ||
+            !(t = rpc_string(it, "data", err))) {
+            if (!err->code)
+                rpc_fail(err, RPC_INVALID_PARAMS, "each write is an object");
+            rmm_xact_free(x);
+            return NULL;
+        }
+        if (!(w->data = rmm_xact_decode(t, b64, &w->len))) {
+            rmm_xact_free(x);
+            return rpc_fail(err, RPC_INVALID_PARAMS, "'data' must be non-empty %s", b64 ? "base64" : "hex digit pairs");
+        }
+        x->nw++;
+        total += w->len;
+        if (((uint64_t) w->addr + w->len) > 0x100000000ULL) {
+            rmm_xact_free(x);
+            return rpc_fail(err, RPC_INVALID_PARAMS, "range runs past the end of the 32-bit address space");
+        }
+    }
+    cJSON_ArrayForEach(it, reads) {
+        rmm_xitem_t *r = &x->r[x->nr];
+
+        if (!cJSON_IsObject(it) || !rmm_xact_where(it, "addr", "lin", &r->lin, &r->addr, err) ||
+            !rpc_uint(it, "len", RMM_XACT_MAX, &r->len, 1, err)) {
+            if (!err->code)
+                rpc_fail(err, RPC_INVALID_PARAMS, "each read is an object");
+            rmm_xact_free(x);
+            return NULL;
+        }
+        if (cJSON_GetObjectItemCaseSensitive(it, "len_addr") || cJSON_GetObjectItemCaseSensitive(it, "len_lin")) {
+            int lin;
+
+            if (!rmm_xact_where(it, "len_addr", "len_lin", &lin, &r->cap_at, err)) {
+                rmm_xact_free(x);
+                return NULL;
+            }
+            r->cap = lin ? 2 : 1;
+        }
+        if (!r->len || (((uint64_t) r->addr + r->len) > 0x100000000ULL)) {
+            rmm_xact_free(x);
+            return rpc_fail(err, RPC_INVALID_PARAMS, "each read needs len 1..%d inside the 32-bit address space",
+                            RMM_XACT_MAX);
+        }
+        if (!(r->data = malloc(r->len))) {
+            rmm_xact_free(x);
+            return rpc_fail(err, -32603, "out of memory");
+        }
+        x->nr++;
+        total += r->len;
+    }
+    if (total > RMM_XACT_MAX) {
+        rmm_xact_free(x);
+        return rpc_fail(err, RPC_INVALID_PARAMS, "at most %d bytes written plus read", RMM_XACT_MAX);
+    }
+    if (wait) {
+        if (!rmm_xact_where(wait, "addr", "lin", &x->wait_lin, &x->wait_addr, err) ||
+            !rpc_uint(wait, "eq", 4294967295.0, &x->wait_eq, 1, err)) {
+            rmm_xact_free(x);
+            return NULL;
+        }
+        x->wait = 1;
+    }
+
+    /* One safe point per look: each look lets the guest run about one quantum. */
+    t0 = plat_get_ticks();
+    for (;;) {
+        runctl_call_wait(rmm_xact_step, x);
+        looks++;
+        if (x->met || (x->bad >= 0) || !rmm_running || client_dead)
+            break;
+        if ((uint64_t) (plat_get_ticks() - t0) >= timeout_ms)
+            break;
+        if (dopause) /* parked: the guest cannot answer, so look once a millisecond */
+            plat_delay_ms(1);
+    }
+
+    if (x->bad >= 0) {
+        err->data = cJSON_CreateObject();
+        cJSON_AddNumberToObject(err->data, "item", x->bad);
+        cJSON_AddNumberToObject(err->data, "first_bad", x->bad_addr);
+        cJSON_AddBoolToObject(err->data, "written", x->phase == 1);
+        rpc_fail(err, RMM_E_NOT_MAPPED, "%s %08X is not mapped", "address", x->bad_addr);
+        rmm_xact_free(x);
+        return NULL;
+    }
+    reply = cJSON_CreateObject();
+    cJSON_AddBoolToObject(reply, "done", !!x->met);
+    cJSON_AddNumberToObject(reply, "value", x->value);
+    cJSON_AddNumberToObject(reply, "looks", looks);
+    cJSON_AddNumberToObject(reply, "ms", (double) (plat_get_ticks() - t0));
+    arr = cJSON_AddArrayToObject(reply, "reads");
+    for (int i = 0; x->met && (i < x->nr); i++) {
+        char *t;
+
+        if (b64)
+            t = rmm_base64(x->r[i].data, x->r[i].len);
+        else if ((t = malloc((size_t) x->r[i].len * 2 + 1)) != NULL) {
+            static const char hx[] = "0123456789abcdef";
+
+            for (uint32_t j = 0; j < x->r[i].len; j++) {
+                t[j * 2]     = hx[x->r[i].data[j] >> 4];
+                t[j * 2 + 1] = hx[x->r[i].data[j] & 15];
+            }
+            t[x->r[i].len * 2] = '\0';
+        }
+        cJSON_AddItemToArray(arr, cJSON_CreateString(t ? t : ""));
+        free(t);
+    }
+    rmm_xact_free(x);
+    return reply;
+}
+
 static cJSON *rpc_hello(cJSON *params, rmm_rpc_err_t *err);
 
 /* The method schema: rpc.discover publishes every column, so this table is the one place a
@@ -5618,6 +5993,13 @@ static const rmm_method_t rmm_methods[] = {
       .flags   = RMM_MF_PAUSED,
       .errors  = RMM_ERR(DROPPED),
       .doc     = "write physical RAM from hex bytes, read back to verify" },
+    { .name    = "mem.xact",
+      .fn      = rpc_mem_xact,
+      .params  = "writes:array? wait:object? reads:array? enc:string?=hex|b64 timeout_ms:int?",
+      .returns = "done value looks ms reads",
+      .errors  = RMM_ERR(NOT_MAPPED),
+      .doc     = "mailbox exchange without a pause: writes at one safe point, wait for a u32, reads at the "
+                 "safe point that saw it; items take addr or lin, up to limits.xact_max bytes" },
     { .name    = "input.key.send",
       .fn      = rpc_input_key_send,
       .params  = "combo:string",
@@ -6059,7 +6441,8 @@ rpc_hello(cJSON *params, rmm_rpc_err_t *err)
 
     lim = cJSON_CreateObject();
     cJSON_AddNumberToObject(lim, "mem_max", RMM_MEM_MAX);
-    cJSON_AddNumberToObject(lim, "line_max", RMM_LINE_MAX);
+    cJSON_AddNumberToObject(lim, "line_max", RMM_REQ_MAX);
+    cJSON_AddNumberToObject(lim, "xact_max", RMM_XACT_MAX);
     cJSON_AddItemToObject(reply, "limits", lim);
     return reply;
 }
@@ -6682,36 +7065,38 @@ rmm_session_wait(void)
     return 0;
 }
 
-/* Dispatches the complete lines in buf[0..*pos) and keeps the partial one.
-   Returns 0 when the client asked to end the session. */
+/* Dispatches the complete lines in buf[0..*pos) and keeps the partial one. Bytes before *scan are known to
+   hold no newline. Returns 0 when the client asked to end the session. */
 static int
-rmm_session_lines(char *buf, int *pos, int *discarding)
+rmm_session_lines(char *buf, int *pos, int *scan, int *discarding)
 {
     char *start = buf;
+    char *from  = buf + *scan;
     char *nl;
 
-    while ((nl = strchr(start, '\n')) != NULL) {
+    while ((nl = memchr(from, '\n', (size_t) ((buf + *pos) - from))) != NULL) {
         *nl = '\0';
         if (*discarding) { /* the end of the over-long line: already answered */
             *discarding = 0;
-            start       = nl + 1;
+            start = from = nl + 1;
             continue;
         }
         if ((nl > start) && (nl[-1] == '\r'))
             nl[-1] = '\0';
         if (!rmm_dispatch(start))
             return 0;
-        start = nl + 1;
+        start = from = nl + 1;
     }
     *pos -= (int) (start - buf);
     memmove(buf, start, *pos);
+    *scan = *pos;
     if (*discarding)
-        *pos = 0;
-    else if (*pos >= RMM_LINE_MAX - 1) {
+        *pos = *scan = 0;
+    else if (*pos >= RMM_REQ_MAX - 1) {
         /* One error for the line; the rest is dropped up to its newline. */
         rmm_send("ERR line too long");
-        *pos        = 0;
-        *discarding = 1;
+        *pos = *scan = 0;
+        *discarding  = 1;
     }
     return 1;
 }
@@ -6719,26 +7104,47 @@ rmm_session_lines(char *buf, int *pos, int *discarding)
 static void
 rmm_client_session(void)
 {
-    char buf[RMM_LINE_MAX];
-    int  pos        = 0;
-    int  discarding = 0; /* inside an over-long line: drop bytes up to its newline */
-    int  got;
-    int  ready;
+    int   cap        = RMM_REQ_START;
+    char *buf        = malloc(cap);
+    int   pos        = 0;
+    int   scan       = 0;
+    int   discarding = 0; /* inside an over-long line: drop bytes up to its newline */
+    int   got;
+    int   ready;
 
+    if (buf == NULL)
+        return;
     rmm_session_begin();
     while (rmm_running && !client_dead) {
         if ((ready = rmm_session_wait()) < 0)
             break;
         if (!ready)
             continue;
-        if ((got = recv(client_socket, buf + pos, sizeof(buf) - 1 - pos, 0)) <= 0)
+        if (((cap - 1 - pos) < 16384) && (cap < RMM_REQ_MAX)) {
+            int   ncap = (cap * 2 < RMM_REQ_MAX) ? cap * 2 : RMM_REQ_MAX;
+            char *nbuf = realloc(buf, ncap);
+
+            if (nbuf) {
+                buf = nbuf;
+                cap = ncap;
+            }
+        }
+        if ((got = recv(client_socket, buf + pos, cap - 1 - pos, 0)) <= 0)
             break;
         pos += got;
-        buf[pos] = '\0';
-        if (!rmm_session_lines(buf, &pos, &discarding))
+        if (!rmm_session_lines(buf, &pos, &scan, &discarding))
             break;
+        if ((pos == 0) && (cap > RMM_REQ_START)) { /* a big line is done: give the memory back */
+            char *nbuf = realloc(buf, RMM_REQ_START);
+
+            if (nbuf) {
+                buf = nbuf;
+                cap = RMM_REQ_START;
+            }
+        }
     }
     rmm_session_end();
+    free(buf);
 }
 
 int
@@ -6859,6 +7265,12 @@ rmm_server_thread(UNUSED(void *priv))
             setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, (const void *) &one, sizeof(one));
         }
 #endif
+        /* Replies and events are small writes back to back: without this, Nagle holds the second one
+           for the client's delayed ACK, about 40 ms on Linux, on every pause and resume. */
+        {
+            int one = 1;
+            setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, (const char *) &one, sizeof(one));
+        }
         client_socket = sock;
         always_log("RMM: client connected\n");
         rmm_client_session();

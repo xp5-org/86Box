@@ -64,6 +64,8 @@ extern void cdrom_rmm_snap(rmm_snap_t *s);
 /* After every visitor has run: rebuild memory lookups, drop translated code. */
 extern void mem_rmm_snap_done(void);
 extern void network_rmm_snap(rmm_snap_t *s);
+/* Every sound source: its timer and the clock its card reads. */
+extern void sound_source_rmm_snap(rmm_snap_t *s);
 
 /* Helpers for device visitors. */
 extern void io_trap_rmm_snap(rmm_snap_t *s, void *trap);

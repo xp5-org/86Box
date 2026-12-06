@@ -2180,6 +2180,7 @@ rmm_snap_all(rmm_snap_t *s, const rmm_snap_devref_t *devs, int ndevs)
     CORE("ppi", ppi_rmm_snap(s));
     CORE("nvr", nvr_rmm_snap(s));
     CORE("network", network_rmm_snap(s));
+    CORE("sound_source", sound_source_rmm_snap(s));
     CORE("keyboard", keyboard_rmm_snap(s));
     CORE("smram", smram_rmm_snap(s));
     CORE("fdd", fdd_rmm_snap(s));
