@@ -2628,13 +2628,115 @@ typedef struct {
 
 typedef struct {
     uint64_t lo, hi, off;
-    char     path[192];
+    char     path[192]; /* rmm_snap_mod_name() */
 } reloc_mod_t;
 
 typedef struct {
     uint32_t region, off, kind, target; /* kind: 0 other, 1 module, 2 region */
     uint64_t b;                         /* offset into the module or region */
 } reloc_ptr_t;
+
+
+#define RMM_APP_PREFIX "@app/"
+
+static char rmm_app_dir[4096];
+static int  rmm_app_dir_done;
+
+/* The folder of the running 86Box executable, "" when it cannot be found. */
+static const char *
+rmm_snap_app_dir(void)
+{
+    char  exe[4096] = "";
+    char *sep;
+
+    if (rmm_app_dir_done)
+        return rmm_app_dir;
+    rmm_app_dir_done = 1;
+#if defined(__linux__)
+    {
+        ssize_t el = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+
+        exe[(el > 0) ? el : 0] = 0;
+    }
+#elif defined(__APPLE__)
+    {
+        char     raw[4096];
+        uint32_t rawlen = sizeof(raw);
+
+        if (_NSGetExecutablePath(raw, &rawlen) || !realpath(raw, exe))
+            exe[0] = 0;
+    }
+#elif defined(_WIN32)
+    {
+        DWORD k = GetModuleFileNameA(NULL, exe, (DWORD) sizeof(exe));
+
+        if (!k || (k >= sizeof(exe)))
+            exe[0] = 0;
+    }
+#endif
+    sep = strrchr(exe, '/');
+#ifdef _WIN32
+    if (!sep || (strrchr(exe, '\\') > sep))
+        sep = strrchr(exe, '\\');
+#endif
+    if (!sep)
+        return rmm_app_dir;
+    *sep = 0;
+#ifdef __APPLE__
+    {
+        const char  *tail = "/Contents/MacOS";
+        const size_t tl = strlen(tail), el = strlen(exe);
+
+        if ((el > tl) && !strcmp(exe + el - tl, tail))
+            exe[el - tl] = 0;
+    }
+#endif
+    snprintf(rmm_app_dir, sizeof(rmm_app_dir), "%s", exe);
+    return rmm_app_dir;
+}
+
+/* The name a snapshot records for the mapped file at path. */
+static void
+rmm_snap_mod_name(const char *path, char *out, size_t n)
+{
+    const char  *app = rmm_snap_app_dir();
+    const size_t k   = strlen(app);
+    int          under;
+
+#ifdef _WIN32
+    under = k && !_strnicmp(path, app, k) && ((path[k] == '\\') || (path[k] == '/'));
+#else
+    under = k && !strncmp(path, app, k) && (path[k] == '/');
+#endif
+    if (!under) {
+        snprintf(out, n, "%s", path);
+        return;
+    }
+    snprintf(out, n, RMM_APP_PREFIX "%s", path + k + 1);
+#ifdef _WIN32
+    for (char *c = out; *c; c++)
+        if (*c == '\\')
+            *c = '/';
+#endif
+}
+
+/* The file a recorded name stands for in this process. */
+static void
+rmm_snap_mod_path(const char *name, char *out, size_t n)
+{
+    const size_t pl = strlen(RMM_APP_PREFIX);
+
+    if (strncmp(name, RMM_APP_PREFIX, pl)) {
+        snprintf(out, n, "%s", name);
+        return;
+    }
+    snprintf(out, n, "%s/%s", rmm_snap_app_dir(), name + pl);
+#ifdef _WIN32
+    for (char *c = out; *c; c++)
+        if (*c == '/')
+            *c = '\\';
+#endif
+}
 
 /* The blob: header, nreg regions, nmod modules, nptr pointers, a label index per
    region, then nlab labels. */
@@ -2789,7 +2891,7 @@ rmm_snap_reloc_build(size_t *outlen)
         m.lo  = scan_ranges[i].lo;
         m.hi  = scan_ranges[i].hi;
         m.off = scan_ranges[i].off;
-        snprintf(m.path, sizeof(m.path), "%s", scan_ranges[i].path);
+        rmm_snap_mod_name(scan_ranges[i].path, m.path, sizeof(m.path));
         memcpy(w + modidx[i] * sizeof(reloc_mod_t), &m, sizeof(m));
     }
     w += nmod * sizeof(reloc_mod_t);
@@ -2873,11 +2975,17 @@ rmm_reloc_open(const uint8_t *blob, size_t len, char *why, size_t n)
         rl->first[r + 1] += rl->first[r];
     }
     for (uint32_t m = 0; m < hdr.nmod; m++) {
-        for (int i = 0; i < scan_nranges; i++)
-            if (!strcmp(scan_ranges[i].path, rl->mods[m].path) && (scan_ranges[i].off == rl->mods[m].off)) {
+        for (int i = 0; i < scan_nranges; i++) {
+            char name[sizeof(rl->mods[0].path)];
+
+            if (!scan_ranges[i].path[0] || (scan_ranges[i].off != rl->mods[m].off))
+                continue;
+            rmm_snap_mod_name(scan_ranges[i].path, name, sizeof(name));
+            if (!strncmp(name, rl->mods[m].path, sizeof(name))) {
                 rl->modlive[m] = scan_ranges[i].lo;
                 break;
             }
+        }
         if (!rl->modlive[m]) {
             snprintf(why, n, "the snapshot was taken with a different build (%.150s is not mapped here)",
                      rl->mods[m].path);
@@ -3091,7 +3199,43 @@ rmm_snap_ident(const rmm_snap_devref_t *devs, int ndevs)
     return s;
 }
 
-/* The mapped files the pointer table needs, each with its size and mtime. */
+/* hash of a mapped file bytes */
+static uint64_t
+rmm_snap_file_hash(const char *path, uint64_t size, int64_t mtime)
+{
+    static struct {
+        char     path[4096];
+        uint64_t size, h;
+        int64_t  mtime;
+    } cache[8];
+    static int next;
+    uint8_t   *buf;
+    uint64_t   h = 0;
+    size_t     k;
+    FILE      *f;
+
+    for (int i = 0; i < 8; i++)
+        if (cache[i].path[0] && (cache[i].size == size) && (cache[i].mtime == mtime) && !strcmp(cache[i].path, path))
+            return cache[i].h;
+    if (!(f = plat_fopen(path, "rb")))
+        return 0;
+    if (!(buf = malloc(1u << 20))) {
+        fclose(f);
+        return 0;
+    }
+    while ((k = fread(buf, 1, 1u << 20, f)) > 0)
+        h = rmm_snap_hash(h, buf, k);
+    free(buf);
+    fclose(f);
+    snprintf(cache[next].path, sizeof(cache[next].path), "%s", path);
+    cache[next].size  = size;
+    cache[next].mtime = mtime;
+    cache[next].h     = h;
+    next              = (next + 1) & 7;
+    return h;
+}
+
+/* The mapped files the pointer table needs, each by its rmm_snap_mod_name(), size and rmm_snap_file_hash(). */
 static char *
 rmm_snap_build_text(const uint8_t *blob, size_t len)
 {
@@ -3111,26 +3255,45 @@ rmm_snap_build_text(const uint8_t *blob, size_t len)
         return NULL;
     for (uint32_t m = 0; m < hdr.nmod; m++) {
         struct stat st;
-        char        path[sizeof(mods[m].path) + 1];
+        char        name[sizeof(mods[m].path) + 1];
+        char        path[4096];
 
-        snprintf(path, sizeof(path), "%s", mods[m].path);
+        snprintf(name, sizeof(name), "%s", mods[m].path);
+        rmm_snap_mod_path(name, path, sizeof(path));
         if (stat(path, &st))
-            u += snprintf(s + u, n - u, "mod %s missing\n", path);
+            u += snprintf(s + u, n - u, "mod %s missing\n", name);
         else
-            u += snprintf(s + u, n - u, "mod %s %" PRIu64 " %" PRId64 "\n", path, (uint64_t) st.st_size,
-                          (int64_t) st.st_mtime);
+            u += snprintf(s + u, n - u, "mod %s %" PRIu64 " %016" PRIx64 "\n", name, (uint64_t) st.st_size,
+                          rmm_snap_file_hash(path, (uint64_t) st.st_size, (int64_t) st.st_mtime));
     }
     return s;
 }
 
-/* Paths are 86Box's, not the client's: a relative path depends on 86Box's working directory. */
+/* A snapshot file path as 86Box opens it */
 static int
-rmm_snap_path_ok(const char *path, char *why, size_t n)
+rmm_snap_path_resolve(const char *path, char *out, size_t on, char *why, size_t n)
 {
-    if (!path_abs((char *) path)) {
-        snprintf(why, n, "'%.200s' is not an absolute path", path);
+    size_t ul = strlen(usr_path);
+    int    sep;
+
+    if (!path || !path[0]) {
+        snprintf(why, n, "no path");
         return 0;
     }
+    if (path_abs((char *) path)) {
+        if (strlen(path) >= on) {
+            snprintf(why, n, "path too long");
+            return 0;
+        }
+        snprintf(out, on, "%s", path);
+        return 1;
+    }
+    sep = ul && ((usr_path[ul - 1] == '/') || (usr_path[ul - 1] == '\\'));
+    if (!ul || (ul + 1 + strlen(path) >= on)) {
+        snprintf(why, n, ul ? "path too long" : "'%.200s' is relative and this 86Box has no VM folder", path);
+        return 0;
+    }
+    snprintf(out, on, "%s%s%s", usr_path, sep ? "" : "/", path);
     return 1;
 }
 
@@ -3741,6 +3904,7 @@ rmm_snap_export(const char *tag, const char *path, int bases, char *why, size_t 
 {
     rmm_snapshot_t *snap;
     char            err[256] = "";
+    char            full[600];
     int             i        = rmm_snap_find(tag);
     int             rc;
 
@@ -3749,8 +3913,9 @@ rmm_snap_export(const char *tag, const char *path, int bases, char *why, size_t 
         return RMM_E_NO_SNAP;
     }
     snap = rmm_snaps[i];
-    if (!rmm_snap_path_ok(path, why, n))
+    if (!rmm_snap_path_resolve(path, full, sizeof(full), why, n))
         return RMM_E_CANNOT;
+    path = full;
     if (snap->unplaced[0]) {
         snprintf(why, n, "snapshot '%s' holds timers that live in no saved struct, which a file cannot place (callbacks: %s)",
                  tag, snap->unplaced);
@@ -3783,11 +3948,13 @@ rmm_snap_load(const char *path, const char *tag, int rebase, char *tag_out, size
     char             *ident = NULL, *build = NULL, *mine = NULL, *built = NULL;
     uint8_t          *reloc = NULL;
     void             *disks = NULL;
+    char              full[600];
     int               ndevs;
     int               rc = RMM_E_CANNOT;
 
-    if (!rmm_snap_path_ok(path, why, n) || rmm_snap_unsupported(why, n))
+    if (!rmm_snap_path_resolve(path, full, sizeof(full), why, n) || rmm_snap_unsupported(why, n))
         return RMM_E_CANNOT;
+    path = full;
     if (strlen(path) >= sizeof(snap->path)) {
         snprintf(why, n, "path too long");
         return RMM_E_CANNOT;
